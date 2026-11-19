@@ -7,6 +7,9 @@ rtc:
   tcp_port: 7881
   node_ip: 192.168.1.53
   # STUN disabled for local LAN testing (hosts on same network don't need NAT traversal)
+  # PRODUCTION: keep use_external_ip: false, set node_ip to the server's
+  # public IPv4, and never make startup depend on STUN — see DEPLOY.md
+  # section 8 and troubleshooting 19.7.
   stun_servers: []
 
 redis:

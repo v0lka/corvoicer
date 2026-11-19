@@ -47,7 +47,7 @@ Step-by-step guide for installing and configuring Corvoicer on a dedicated Linux
 
 ### Network Requirements
 
-- **Dedicated public IPv4 address** (NAT is not supported for the server)
+- **Dedicated public IPv4 address** (NAT is not supported for the server), assigned **directly to the server's network interface**. LiveKit and Ingress advertise this address statically via `node_ip` and must not depend on STUN: providers may block outgoing UDP to STUN ports, which makes LiveKit crash-loop at startup (see [Troubleshooting](#19-troubleshooting)).
 - **Domain name** (e.g., `voice.example.com`) pointing to the server IP
 
 ### Ports to be Used
@@ -522,15 +522,22 @@ rtc:
   # TCP port for fallback (when UDP is blocked)
   tcp_port: 7881
 
-  # IMPORTANT: use_external_ip allows the server to automatically
-  # detect and advertise its public IP
-  use_external_ip: true
-
-  # STUN servers for NAT traversal
-  # Allow clients behind NAT to connect to the server
-  stun_servers:
-    - stun.l.google.com:19302
-    - stun1.l.google.com:19302
+  # Public IPv4 of THIS server (the address assigned to its network
+  # interface). Static node_ip is deliberate:
+  #
+  # - Do NOT use use_external_ip: true. On every start LiveKit resolves
+  #   the external IP via STUN, and if outgoing UDP to STUN ports is
+  #   blocked at the provider level, the server crash-loops with
+  #   "could not validate RTC config: could not resolve external IP:
+  #   context deadline exceeded" (systemd Restart=always restarts it
+  #   forever).
+  # - Do NOT configure rtc.stun_servers. The field is only passed to
+  #   clients; clients behind NAT reach the server via its host
+  #   candidate (the public IP above) and do not need STUN for that.
+  #
+  # Note: the field is node_ip. In LiveKit 1.9.x rtc.ip does not exist
+  # (yaml error: "field ip not found").
+  node_ip: <SERVER_PUBLIC_IP>
 
 # Redis for session state storage
 redis:
@@ -540,6 +547,9 @@ redis:
 
 # Ingress URLs (for OBS streaming)
 ingress:
+  # rtmp_base_url is only needed for RTMP ingest (ffmpeg and similar).
+  # OBS streaming in Corvoicer uses WHIP and does not touch RTMP; if you
+  # do not need RTMP, remove this line and skip opening port 1935.
   rtmp_base_url: "rtmp://YOUR_DOMAIN:1935/live"
   whip_base_url: "https://YOUR_DOMAIN/whip"
 
@@ -624,13 +634,31 @@ rtc_config:
   port_range_start: 60000
   port_range_end: 60100
 
-  # Auto-detect public IP
-  use_external_ip: true
+  # Public IPv4 of this server (same address as rtc.node_ip in the
+  # LiveKit config). REQUIRED:
+  #
+  # - Do NOT use use_external_ip: true here: if STUN is unreachable the
+  #   ingress process exits shortly after startup (often silently, with
+  #   exit code 0).
+  # - Do NOT leave node_ip empty either. Ingress 1.4.x
+  #   (mediatransportutil) silently falls back to built-in default STUN
+  #   servers when node_ip is empty — even with use_external_ip: false —
+  #   and WHIP then fails with 503 "timed out while waiting for ICE
+  #   candidate gathering" whenever STUN is blocked. Removing
+  #   stun_servers from the config alone does NOT help.
+  # - Streamers do not need server-side STUN: OBS behind NAT connects to
+  #   the host candidate below (the public IP).
+  node_ip: <SERVER_PUBLIC_IP>
 
-  # STUN servers for NAT traversal for OBS streamers
-  stun_servers:
-    - stun.l.google.com:19302
-    - stun1.l.google.com:19302
+  # Advertise IPv4 candidates only. An IPv6 candidate in the SDP answer
+  # instantly kills WHIP sessions of libdatachannel/libjuice-based
+  # clients (OBS: PeerConnection Connecting -> Failed within ~50 ms, no
+  # media packets sent) when the streamer has no IPv6 connectivity.
+  # Browsers merely ignore the extra candidate, so only OBS-type
+  # clients are affected.
+  ips:
+    excludes:
+      - "::/0"
 
 # Redis
 redis:
@@ -1151,6 +1179,10 @@ ufw allow 7881/tcp
 # Ingress WHIP
 ufw allow 7985/tcp
 
+# RTMP ingest (optional: only if rtmp_base_url in the LiveKit config is
+# actually used; OBS streaming via WHIP does not need it)
+# ufw allow 1935/tcp
+
 # LiveKit WebRTC UDP
 ufw allow 50000:50100/udp
 
@@ -1274,6 +1306,12 @@ journalctl -u livekit-ingress -f
 
 # Corvoicer
 journalctl -u corvoicer -f
+```
+
+Watch for restart loops — a growing `NRestarts` counter on a unit with `Restart=always` means the service is crash-looping:
+
+```bash
+systemctl show livekit livekit-ingress corvoicer -p ActiveState,NRestarts
 ```
 
 ### 16.4. Check WebRTC Connection
@@ -1490,6 +1528,62 @@ certbot certificates
 ```bash
 systemctl restart redis-server livekit livekit-ingress corvoicer nginx
 ```
+
+### 19.7. LiveKit (and Ingress) Crash-Loop: "could not resolve external IP"
+
+**Symptom:** `livekit` restarts every ~30-40 seconds; through `Requires=livekit.service` in the ingress unit, `livekit-ingress` flaps too. `systemctl show livekit -p NRestarts` grows continuously. The journal shows:
+
+```
+could not validate RTC config: could not resolve external IP: context deadline exceeded
+```
+
+**Cause:** `rtc.use_external_ip: true` makes LiveKit resolve its public IP via STUN (UDP) on every startup. Some hosting providers block outgoing UDP to STUN ports (3478, 19302); startup then never succeeds. Nothing on the server itself needs to change for this to start happening.
+
+**Check STUN reachability:**
+
+```bash
+apt install -y stun-client
+stun stun.l.google.com:19302
+```
+
+A timeout (while other UDP traffic, e.g. DNS, works) indicates provider-level STUN filtering.
+
+**Fix — pin the public IP statically** (requires the address to be assigned directly to the network interface, as in section 1):
+
+1. In `/etc/livekit/config.yaml`, `rtc` section: replace `use_external_ip: true` with `node_ip: <SERVER_PUBLIC_IP>` and remove any `stun_servers`.
+2. In `/etc/livekit/ingress.yaml`, `rtc_config` section: the same `node_ip` (see 19.9 — an empty `node_ip` there is broken too).
+3. `systemctl restart livekit livekit-ingress corvoicer`.
+
+**Notes:**
+
+- In LiveKit 1.9.x the field is `rtc.node_ip`; `rtc.ip` fails with a yaml error ("field ip not found").
+- If configs are patched by a script, re-apply `chown root:livekit` and `chmod 640` afterwards: an atomic rewrite (temp file + rename) recreates the config owned by `root:root`, and the `livekit` user can no longer read it — the service then exits silently.
+- Alert on restart counters (`systemctl show ... -p ActiveState,NRestarts`): during the 2026-11-19 incident a ~37-second crash-loop ran for hours before anyone noticed.
+
+### 19.8. OBS WHIP Fails Instantly After Start (HTTP 201, then Connecting -> Failed)
+
+**Symptom:** OBS receives the WHIP `201` answer, but the connection fails within ~50 ms and no media packets are sent (`tcpdump -ni any udp portrange 60000-60100` stays empty during the attempt).
+
+**Cause:** the SDP answer contains an IPv6 host candidate while the streamer has no IPv6 connectivity. OBS's WHIP stack (libdatachannel/libjuice) fails the whole session on such a candidate; browsers just ignore it, so voice rooms keep working.
+
+**Fix — advertise IPv4 candidates only** in `/etc/livekit/ingress.yaml`:
+
+```yaml
+rtc_config:
+  ips:
+    excludes:
+      - "::/0"
+```
+
+Restart `livekit-ingress` and verify that a WHIP answer contains only IPv4 candidates.
+
+### 19.9. WHIP Returns 503 "timed out while waiting for ICE candidate gathering"
+
+**Symptom:** every WHIP request fails with `503` after ~5 seconds; OBS reports an error after a noticeable delay.
+
+**Cause:** ingress tries to gather server-reflexive candidates via STUN, but STUN is unreachable. In ingress 1.4.x this happens whenever `rtc_config.node_ip` is empty — even with `use_external_ip: false`, the `mediatransportutil` library silently substitutes built-in default STUN servers. Removing `stun_servers` from the config alone does NOT help.
+
+**Fix:** set `rtc_config.node_ip: <SERVER_PUBLIC_IP>` (section 9.2), restart `livekit-ingress`. WHIP should answer `201` in well under a second, with host candidates for the public IP in the SDP answer.
 
 ---
 

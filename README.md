@@ -174,6 +174,12 @@ For production deployment with a dedicated public IPv4 address, see [DEPLOY.md](
 - systemd service setup
 - Firewall configuration
 
+Production RTC configuration notes (details in DEPLOY.md sections 8-9 and troubleshooting 19.7-19.9):
+
+- LiveKit Server and Ingress are pinned to the server's public IPv4 via `node_ip`. Do not use `use_external_ip: true` and do not make startup depend on STUN: providers may block outgoing UDP to STUN ports, which crash-loops LiveKit and breaks WHIP.
+- Ingress advertises IPv4 candidates only (`rtc_config.ips.excludes: ["::/0"]`): an IPv6 candidate in the SDP answer instantly fails WHIP clients built on libdatachannel/libjuice (OBS) without IPv6 connectivity.
+- Clients behind NAT need no server-side STUN: they connect to the server's public-IP host candidate.
+
 ## API Reference
 
 Base URL: `http://localhost:8080`

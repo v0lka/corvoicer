@@ -14,6 +14,16 @@ rtc_config:
   # STUN enabled for LAN testing (allows hosts to discover their local network addresses)
   stun_servers: ["stun:stun.l.google.com:19302"]
 
+  # PRODUCTION WARNING (see DEPLOY.md section 9 and troubleshooting 19.7-19.9):
+  # - keep node_ip set to the server's public IPv4; an EMPTY node_ip makes
+  #   ingress 1.4.x silently fall back to built-in default STUN servers even
+  #   with use_external_ip: false, and WHIP then fails with 503 "timed out
+  #   while waiting for ICE candidate gathering" when STUN is blocked;
+  # - advertise IPv4 candidates only, so OBS (libdatachannel/libjuice) does
+  #   not fail instantly on an IPv6 candidate:
+  #   ips:
+  #     excludes: ["::/0"]
+
 redis:
   address: localhost:6379
 
