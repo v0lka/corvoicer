@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vkochetkov/corvoicer/server/internal/api"
 	"github.com/vkochetkov/corvoicer/server/internal/service"
 )
 
@@ -123,6 +124,28 @@ func TestWireTypesMatchTS(t *testing.T) {
 				"ingress_participant_identity": true,
 			},
 		},
+		{tsInterface: "StartStreamResult", goSample: service.StartStreamResult{}},
+		{tsInterface: "ValidateAdminTokenResult", goSample: validateAdminTokenResponse{}},
+		{tsInterface: "StopStreamResult", goSample: stopStreamResponse{}},
+		{tsInterface: "LeaveResult", goSample: leaveRoomResponse{}},
+		{tsInterface: "MuteResult", goSample: muteResponse{}},
+		{tsInterface: "SendMessageResult", goSample: service.SendMessageResult{}},
+		{tsInterface: "ChatHistoryResponse", goSample: getMessagesResponse{}},
+		{tsInterface: "ApiErrorBody", goSample: api.ErrorResponse{}},
+	}
+
+	// tsOnlyInterfaces are exported from web/src/types/index.ts but are not
+	// wire responses, so they have no Go counterpart to pin.
+	tsOnlyInterfaces := map[string]bool{"LiveKitParams": true}
+
+	covered := map[string]bool{}
+	for _, p := range pairs {
+		covered[p.tsInterface] = true
+	}
+	for name := range ts {
+		if !covered[name] && !tsOnlyInterfaces[name] {
+			t.Errorf("TS interface %q in %s is not covered: add a wire pair in TestWireTypesMatchTS or list it in tsOnlyInterfaces", name, tsTypesPath)
+		}
 	}
 
 	for _, p := range pairs {
@@ -165,7 +188,12 @@ func TestTSWireTypesPresent(t *testing.T) {
 	sort.Strings(names)
 	t.Logf("TS interfaces: %v", names)
 
-	for _, want := range []string{"RoomInfo", "JoinResult", "RejoinResult", "ChatMessage", "WhipInfo"} {
+	for _, want := range []string{
+		"RoomInfo", "JoinResult", "RejoinResult", "ChatMessage", "WhipInfo",
+		"StartStreamResult", "ValidateAdminTokenResult", "StopStreamResult",
+		"LeaveResult", "MuteResult", "SendMessageResult", "ChatHistoryResponse",
+		"ApiErrorBody", "LiveKitParams",
+	} {
 		if _, ok := ts[want]; !ok {
 			t.Errorf("expected TS interface %q in %s", want, tsTypesPath)
 		}

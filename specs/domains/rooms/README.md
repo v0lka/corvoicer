@@ -71,6 +71,8 @@ Transient LiveKit connection loss does not change `state`: `useLiveKitRoom` togg
 
 The client persists `{roomId, participantId, inviteToken, role, whipInfo, streamSessionId}` in `localStorage` under `corvoicer_session`; on mount it calls `rejoinRoom(participantId)` and restores connection state.
 
+Explicit leave (`web/src/hooks/useSessionActions.ts`, `handleLeave`): when the user is the owner and a stream is `LIVE`/`AWAITING_STREAM`, the client sets the stream state to `STOPPING` and calls `api.stopStream` before `api.leaveRoom`; viewers never call `stopStream`. Afterwards `resetRoom()`/`resetChat()`/`resetStream()` clear the stores and LiveKit params.
+
 ## Invariants
 
 - A room's `room_id` is a UUID v4 generated at creation; the LiveKit room name equals it.

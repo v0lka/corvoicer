@@ -52,7 +52,7 @@ components/        presentational React components (VideoPanel, ChatPanel, Parti
     │       └──► livekit-client SDK
     │
     ├──► stores/   Zustand stores
-    └──► types/    shared API/wire types (snake_case JSON shapes)
+    └──► types/    shared API/wire types and client types (snake_case JSON shapes, LiveKitParams)
 ```
 
 | Layer | Directory | Responsibility | May import |
@@ -61,7 +61,7 @@ components/        presentational React components (VideoPanel, ChatPanel, Parti
 | Hooks | `web/src/hooks` | LiveKit room wiring, session restore and session/stream/chat actions, mic control, device enumeration | `stores`, `services`, `types`, `utils`, `livekit-client` |
 | Services | `web/src/services/api.ts` | All Control API REST calls (`/api/v1/...`) | `fetch`, `types` |
 | Stores | `web/src/stores` | Shared client state (Zustand) | `types`, other stores (e.g. `streamStore` uses storage helpers from `roomStore`) |
-| Types | `web/src/types/index.ts` | Wire types matching Go JSON tags | — |
+| Types | `web/src/types/index.ts` | Wire types matching Go JSON tags plus shared client-only types (`LiveKitParams`) | — |
 | Utils | `web/src/utils` | Logging, notification sounds | — |
 | App | `web/src/App.tsx` | Composition root: wires hooks and components, holds LiveKit params and audio processing state, renders `LandingScreen` or the room layout | all of the above |
 

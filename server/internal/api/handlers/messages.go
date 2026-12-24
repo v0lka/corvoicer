@@ -38,8 +38,8 @@ func (h *MessageHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.ParticipantSessionID == "" || req.ClientMessageID == "" || req.Text == "" {
-		api.WriteError(w, http.StatusBadRequest, "MISSING_FIELDS", "participant_session_id, client_message_id, and text are required")
+	if req.ParticipantSessionID == "" || req.ClientMessageID == "" {
+		api.WriteError(w, http.StatusBadRequest, "MISSING_FIELDS", "participant_session_id and client_message_id are required")
 		return
 	}
 

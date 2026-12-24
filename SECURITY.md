@@ -91,7 +91,7 @@ prefer anonymity.
 
 - Environment variables read at startup (`server/internal/config/config.go`)
 - CLI arguments: none; all config via env vars
-- CI/CD: no GitHub Actions or CI/CD pipelines configured
+- CI/CD: `.github/workflows/ci.yml` (GitHub Actions). Go job: `gofmt -l`, `go vet ./...`, `go test ./...`, `go build ./cmd/server/`, `govulncheck ./...`. Web job: `npm ci`, `npx tsc --noEmit`, `npm run lint`, `npm test`, `npm run build`, `npm audit --audit-level=high`. The `govulncheck` and `npm audit` steps are blocking gates.
 - File system: SQLite database file (`DATABASE_PATH`, default `./corvoicer.db`)
 
 ### Trust Boundaries
@@ -422,9 +422,10 @@ The following actions are **FORBIDDEN** for any AI agent working on this reposit
 | `deploy/config/livekit.yaml`       | LiveKit server config (dev only)                                        |
 | `deploy/config/ingress.yaml`       | LiveKit ingress config (dev only)                                       |
 | `run.sh`                           | Local dev orchestrator with development default secrets (dev only)      |
+| `.github/workflows/ci.yml`         | CI gates: `gofmt`/`go vet`/`go test`/`go build`, `govulncheck`, `tsc`, `eslint`, `vitest`, `vite build`, `npm audit --audit-level=high` |
 | `.gitignore`                       | Prevents committing `.env`, `.cert/`, `.db`, IDE directories            |
 
-No automated security scanning configuration files (`gitleaks`, `trivy`, Dependabot, etc.) are present in this repository at this stage.
+Dependency vulnerabilities are scanned in CI (`.github/workflows/ci.yml`) with `govulncheck ./...` and `npm audit --audit-level=high`, both blocking. Secret and container scanning configuration files (`gitleaks`, `trivy`, Dependabot, CodeQL) are not present in this repository at this stage.
 
 ---
 
@@ -434,3 +435,4 @@ No automated security scanning configuration files (`gitleaks`, `trivy`, Dependa
 | ---------- | ------ | -------------------------------------------------------------------------------------------------------------------------- |
 | 2026-05-21 | @v0lka | Initial security policy generated from codebase analysis                                                                   |
 | 2026-12-24 | @v0lka | Re-derived from codebase: added webhook endpoint to attack surface, template disclaimer, agentic-omission note, dep counts |
+| 2026-12-25 | @v0lka | Synced CI/CD and dependency-scanning statements with `.github/workflows/ci.yml` |

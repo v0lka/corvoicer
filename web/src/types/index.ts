@@ -91,3 +91,11 @@ export interface ApiErrorBody {
     message?: string
   }
 }
+
+// LiveKitParams is the client-side connection tuple held by App and passed to
+// the LiveKit and session hooks (not part of the server wire contract).
+export interface LiveKitParams {
+  url: string
+  token: string
+  room_id: string
+}

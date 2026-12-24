@@ -1,15 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
+import type { LiveKitParams } from '../types'
 import { loadSessionFromStorage, useRoomStore } from '../stores/roomStore'
 import { useStreamStore } from '../stores/streamStore'
 import { api } from '../services/api'
 import { logger } from '../utils/logger'
-
-export interface LiveKitParams {
-  url: string
-  token: string
-  room_id: string
-}
 
 // useSessionRestore re-joins the participant session persisted in localStorage
 // on mount (page refresh/reload), restoring room and stream state.

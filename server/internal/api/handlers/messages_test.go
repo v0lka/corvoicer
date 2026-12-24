@@ -65,14 +65,34 @@ func TestSendMessageRejectsOversizeTextWith400(t *testing.T) {
 	}
 }
 
-func TestSendMessageRejectsMissingTextWith400(t *testing.T) {
+func TestSendMessageRejectsEmptyTextWith400(t *testing.T) {
 	mux := newMessageMux()
 
 	rec := postMessage(t, mux, `{"participant_session_id":"p1","client_message_id":"c1","text":""}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400, got %d (body: %s)", rec.Code, rec.Body.String())
 	}
-	if code := errorCode(t, rec); code != "MISSING_FIELDS" {
-		t.Fatalf("expected error code MISSING_FIELDS, got %q", code)
+	if code := errorCode(t, rec); code != "INVALID_MESSAGE" {
+		t.Fatalf("expected error code INVALID_MESSAGE, got %q", code)
+	}
+}
+
+func TestSendMessageRejectsMissingFieldsWith400(t *testing.T) {
+	mux := newMessageMux()
+
+	cases := map[string]string{
+		"missing participant_session_id": `{"client_message_id":"c1","text":"hello"}`,
+		"missing client_message_id":      `{"participant_session_id":"p1","text":"hello"}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := postMessage(t, mux, body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected HTTP 400, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			if code := errorCode(t, rec); code != "MISSING_FIELDS" {
+				t.Fatalf("expected error code MISSING_FIELDS, got %q", code)
+			}
+		})
 	}
 }

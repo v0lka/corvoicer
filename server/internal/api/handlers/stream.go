@@ -69,6 +69,10 @@ type stopStreamRequest struct {
 	StreamSessionID      string `json:"stream_session_id"`
 }
 
+type stopStreamResponse struct {
+	Stopped bool `json:"stopped"`
+}
+
 func (h *StreamHandler) StopStream(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("room_id")
 
@@ -96,5 +100,5 @@ func (h *StreamHandler) StopStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.WriteJSON(w, http.StatusOK, map[string]bool{"stopped": true})
+	api.WriteJSON(w, http.StatusOK, stopStreamResponse{Stopped: true})
 }

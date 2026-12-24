@@ -10,19 +10,27 @@ The production SPA is built by Vite into `web/dist` and embedded into the Go bin
 | --- | --- | --- | --- |
 | `webAssets embed.FS` + `fs.Sub(webAssets, "dist")` | `server/cmd/server/main.go` | `spaHandler` + `http.FileServer` | Serve embedded SPA assets |
 | `spaHandler(fileServer, distFS)` | `server/cmd/server/main.go` | `GET /` route | Serve file if present, else fall back to `index.html` |
-| `web/src/services/api.ts` | `web/src/services/api.ts` | hooks and `web/src/App.tsx` | All REST calls to `/api/v1/...` |
+| `web/src/services/api.ts` | `web/src/services/api.ts` | hooks (`useChat`, `useChatActions`, `useSessionActions`, `useSessionRestore`, `useStreamActions`) and `web/src/components/Participants.tsx` | All REST calls to `/api/v1/...` |
 | `web/src/types/index.ts` | `web/src/types/index.ts` | stores, hooks, components | Mirror Go response shapes |
 | Vite dev proxy | `web/vite.config.ts` | dev only | `/api` -> Control API, `/livekit` -> LiveKit WS |
 | `localStorage` key `corvoicer_session` | `web/src/stores/roomStore.ts` | session restore in `web/src/hooks/useSessionRestore.ts` | Persist room/participant/stream info across reloads |
 
 ### Wire shapes
 
-The Go response shapes consumed by the SPA are the structs named in
-[`http-api.md`](http-api.md) (`createRoomResponse`, `joinRoomResponse`,
-`rejoinRoomResponse`, `messageItem`, `service.StartStreamResult`); their TS
-counterparts (`RoomInfo`, `JoinResult`, `RejoinResult`, `ChatMessage`,
-`WhipInfo`) live in `web/src/types/index.ts`. Both sides are pinned by
-`TestWireTypesMatchTS`.
+The Go request/response structs named in [`http-api.md`](http-api.md) have TS
+counterparts in `web/src/types/index.ts`: `createRoomResponse` ↔ `RoomInfo`,
+`joinRoomResponse` ↔ `JoinResult`, `rejoinRoomResponse` ↔ `RejoinResult`,
+`getMessagesResponse` ↔ `ChatHistoryResponse`, `messageItem` ↔ `ChatMessage`,
+`service.StartStreamResult` ↔ `WhipInfo` and `StartStreamResult`,
+`validateAdminTokenResponse` ↔ `ValidateAdminTokenResult`,
+`stopStreamResponse` ↔ `StopStreamResult`, `leaveRoomResponse` ↔ `LeaveResult`,
+`muteResponse` ↔ `MuteResult`, `service.SendMessageResult` ↔ `SendMessageResult`,
+`api.ErrorResponse` ↔ `ApiErrorBody`. `TestWireTypesMatchTS` pins the top-level
+fields of every pair (apart from explicit client-only/server-only fields;
+nested object fields such as `active_stream` and `error` are matched by their
+parent field name only) and fails if an exported interface in
+`web/src/types/index.ts` is neither paired nor listed as client-only
+(`LiveKitParams`).
 
 ## Initialization
 
@@ -34,7 +42,7 @@ counterparts (`RoomInfo`, `JoinResult`, `RejoinResult`, `ChatMessage`,
 ## Data Flow Across Boundary
 
 - Browser fetch calls are relative (`/api/v1/...`), so the same code works against the embedded server and the dev proxy.
-- `web/src/services/api.ts` checks `response.ok`; on failure it reads `body.error.message` and throws `Error("<Action> failed: <msg>")`.
+- `web/src/services/api.ts` checks `response.ok`; on failure it reads `body.error.message` (falling back to `response.statusText` when the body is not the JSON envelope or the message is absent) and throws `Error("<Action> failed: <msg>")`.
 - `useLiveKitRoom` derives the LiveKit URL: `wss://${window.location.host}/livekit` on `https:` pages, else the server-provided `livekit_url`.
 - Session restore: `web/src/hooks/useSessionRestore.ts` reads `localStorage['corvoicer_session']` (`{roomId, participantId, inviteToken, role, whipInfo, streamSessionId}`), calls `api.rejoinRoom(participantId)`, restores room/stream state from the response, and clears storage on leave/reset.
 - `VideoPanel` persists volume in `localStorage['corvoicer-volume']`.
@@ -42,8 +50,8 @@ counterparts (`RoomInfo`, `JoinResult`, `RejoinResult`, `ChatMessage`,
 
 ## Error Propagation
 
-- Server errors use `{"error":{"code","message"}}`; `web/src/services/api.ts` surfaces `message` inside a thrown `Error`.
-- `web/src/hooks/useSessionActions.ts` (create/join) and `web/src/hooks/useStreamActions.ts` (stream) catch API errors, log via `logger`, and reset the corresponding store state (`NOT_CONNECTED`, `FAILED`, etc.). Create/join failures also store the error message (`sessionError`), rendered by `web/src/components/LandingScreen.tsx` with `role="alert"` (`ROOM_FULL`, `INVALID_TOKEN`, `INVALID_DISPLAY_NAME`, `ROOM_UNAVAILABLE`).
+- Server errors use `{"error":{"code","message"}}`; `web/src/services/api.ts` surfaces `message` (not `code`) inside a thrown `Error` whose text is `<Action> failed: <message>`.
+- `web/src/hooks/useSessionActions.ts` (create/join) and `web/src/hooks/useStreamActions.ts` (stream) catch API errors, log via `logger`, and reset the corresponding store state (`NOT_CONNECTED`, `FAILED`, etc.). Create/join failures also store the thrown message in `sessionError`, rendered by `web/src/components/LandingScreen.tsx` inside a `role="alert"` element (e.g. `Join room failed: Room is full`); the server error code (`ROOM_FULL`, `INVALID_TOKEN`, `INVALID_DISPLAY_NAME`, `ROOM_UNAVAILABLE`) is not shown in the UI.
 - `useChat` logs history/persist failures; persistence failure leaves the message with `not_persisted: true`.
 - TypeScript is the compile-time check for the contract: `npx tsc --noEmit` (and `npm run build`) must pass.
 

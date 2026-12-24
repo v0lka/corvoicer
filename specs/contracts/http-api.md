@@ -26,21 +26,22 @@ Clients (the SPA via `web/src/services/api.ts`, or any HTTP client) call the Go 
 ### Request / Response Details
 
 Payload shapes are the Go request/response structs named below (the compiler
-pins the field names; `TestWireTypesMatchTS` pins them to
-`web/src/types/index.ts`):
+pins the field names). The SPA's TypeScript counterparts in
+`web/src/types/index.ts` are pinned to the matching structs field by field by
+`TestWireTypesMatchTS` (see [`web-server.md`](web-server.md#wire-shapes)):
 
 | Endpoint | Request struct | Response struct |
 | --- | --- | --- |
 | `GET /health` | — | `{"status":"ok"}` |
-| `POST /api/v1/auth/validate-admin-token` | `validateAdminTokenRequest` | `{"valid": bool}` |
+| `POST /api/v1/auth/validate-admin-token` | `validateAdminTokenRequest` | `validateAdminTokenResponse` |
 | `POST /api/v1/rooms` | `createRoomRequest` | `createRoomResponse` (`201`) |
 | `POST /api/v1/rooms/join` | `joinRoomRequest` | `joinRoomResponse` |
 | `POST /api/v1/rooms/rejoin` | `rejoinRoomRequest` | `rejoinRoomResponse` |
 | `GET /api/v1/rooms/{room_id}` | — | `service.RoomInfo` |
-| `POST /api/v1/rooms/{room_id}/leave` | `leaveRoomRequest` | `{"left": true}` |
-| `POST .../participants/{participant_session_id}/mute` | `muteParticipantRequest` | `{"ok": true}` |
+| `POST /api/v1/rooms/{room_id}/leave` | `leaveRoomRequest` | `leaveRoomResponse` |
+| `POST .../participants/{participant_session_id}/mute` | `muteParticipantRequest` | `muteResponse` |
 | `POST .../stream/start` | `startStreamRequest` | `service.StartStreamResult` |
-| `POST .../stream/stop` | `stopStreamRequest` | `{"stopped": true}` |
+| `POST .../stream/stop` | `stopStreamRequest` | `stopStreamResponse` |
 | `POST .../messages` | `sendMessageRequest` | `service.SendMessageResult` (`201`) |
 | `GET .../messages` | — | `getMessagesResponse` |
 | `POST /api/v1/webhook/livekit` | LiveKit webhook payload | `200` (empty body) |
@@ -57,7 +58,7 @@ Validation and error codes per endpoint:
 - `POST .../participants/{participant_session_id}/mute`: `400 MISSING_ROOM_ID`, `400 MISSING_PARTICIPANT_ID`, `400 MISSING_REQUESTER_ID`, `403 NOT_OWNER`, `404 ROOM_NOT_FOUND`, `404 PARTICIPANT_NOT_FOUND`, `500 MUTE_FAILED`.
 - `POST .../stream/start`: `400 MISSING_SESSION_ID`, `403 NOT_OWNER`, `409 STREAM_SLOT_OCCUPIED`, `404 ROOM_NOT_FOUND`, `500 START_STREAM_FAILED`.
 - `POST .../stream/stop`: `400 MISSING_FIELDS`, `403 NOT_BROADCASTER`, `404 STREAM_NOT_FOUND`, `500 STOP_STREAM_FAILED`.
-- `POST .../messages`: `400 MISSING_FIELDS`, `400 INVALID_MESSAGE` (text is empty or longer than 2000 characters), `404 PARTICIPANT_NOT_FOUND` (sender is not an existing, active participant of this room), `500 SEND_FAILED` (also duplicate `client_message_id`).
+- `POST .../messages`: `400 MISSING_FIELDS` (`participant_session_id` or `client_message_id` is missing), `400 INVALID_MESSAGE` (text is empty or longer than 2000 characters), `404 PARTICIPANT_NOT_FOUND` (sender is not an existing, active participant of this room), `500 SEND_FAILED` (also duplicate `client_message_id`).
 - `GET .../messages`: query `limit` (1–100; absent or out-of-range -> 100) and `before` (message ID cursor); newest-first (`created_at DESC`) with `display_name` joined from `participant_sessions`; `500 GET_MESSAGES_FAILED`.
 - `POST /api/v1/webhook/livekit`: signature verified with `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; only `ingress_ended` for a `stream:` identity is processed (ends the stream, clears the slot); always `200`. Not called by the SPA.
 

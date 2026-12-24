@@ -42,7 +42,7 @@ Detailed specifications live in `specs/` — start at [`specs/INDEX.md`](specs/I
 | [LiveKit Server](https://docs.livekit.io/)            | 1.9 (verified with 1.9.2) | Real-time SFU                   |
 | [LiveKit Ingress](https://github.com/livekit/ingress) | 1.4+                     | Stream ingest (WHIP)             |
 | [Go](https://go.dev/dl/)                              | 1.26+ (`go.mod`: 1.26.8) | Server                           |
-| [Node.js](https://nodejs.org/)                        | 22 LTS (Vite 6: `^18 \|\| ^20 \|\| >=22`) | Frontend build (npm) |
+| [Node.js](https://nodejs.org/)                        | 22.22.2+ (22.x), 24.15+ (24.x) or 26+ (lint/test tooling: `^22.22.2 \|\| ^24.15.0 \|\| >=26`; Vite 6: `^18 \|\| ^20 \|\| >=22`) | Frontend build (npm) |
 | netcat (nc)                                           | any                      | Used by `run.sh` for port checks |
 
 **For production deployment**, see [DEPLOY.md](DEPLOY.md) for detailed server setup instructions.

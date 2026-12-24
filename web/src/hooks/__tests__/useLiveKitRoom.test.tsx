@@ -97,12 +97,24 @@ interface FakeRoomHandle {
   remoteParticipants: Map<string, unknown>
 }
 
+type EventHandler = (...args: unknown[]) => void
+
 interface FakeParticipantLike {
   identity: string
   name: string
   metadata?: string
-  trackPublications: Map<string, unknown>
-  on: () => void
+  trackPublications: Map<string, FakePublication>
+  handlers: Map<string, Set<EventHandler>>
+  on: (event: string, handler: EventHandler) => void
+  emit: (event: string, ...args: unknown[]) => void
+}
+
+interface FakePublication {
+  track?: { kind: string }
+  kind?: string
+  source?: string
+  isSubscribed?: boolean
+  trackSid?: string
 }
 
 const livekitMock = livekit as unknown as {
@@ -112,13 +124,42 @@ const livekitMock = livekit as unknown as {
 
 const lkParams = { url: 'ws://livekit.test', token: 'lk-token', room_id: 'room-1' }
 
-const makeParticipant = (identity: string, name: string): FakeParticipantLike => ({
-  identity,
-  name,
-  metadata: undefined,
-  trackPublications: new Map(),
-  on: () => {},
+const makeParticipant = (
+  identity: string,
+  name: string,
+  publications: FakePublication[] = [],
+): FakeParticipantLike => {
+  const handlers = new Map<string, Set<EventHandler>>()
+  const trackPublications = new Map<string, FakePublication>()
+  publications.forEach((pub, i) => {
+    trackPublications.set(`pub-${i}`, pub)
+  })
+  return {
+    identity,
+    name,
+    metadata: undefined,
+    trackPublications,
+    handlers,
+    on: (event, handler) => {
+      const set = handlers.get(event) ?? new Set<EventHandler>()
+      set.add(handler)
+      handlers.set(event, set)
+    },
+    emit: (event, ...args) => {
+      for (const handler of handlers.get(event) ?? []) {
+        handler(...args)
+      }
+    },
+  }
+}
+
+const makeTrack = (kind: 'video' | 'audio') => ({
+  kind,
+  attach: vi.fn(() => ({ autoplay: false, remove: vi.fn() })),
+  detach: vi.fn(),
 })
+
+const makePublication = (source: string) => ({ source })
 
 const streamParticipant = () => makeParticipant('stream:room-1', 'OBS Ingress')
 const voiceParticipant = () => makeParticipant('participant-2', 'Bob')
@@ -241,5 +282,111 @@ describe('useLiveKitRoom stream state transitions', () => {
     })
 
     expect(useStreamStore.getState().state).toBe('PROVISIONING')
+  })
+})
+
+describe('useLiveKitRoom stream track refs', () => {
+  it('sets the stream video track on TrackSubscribed and clears it on TrackUnsubscribed', async () => {
+    const { room, result } = await mountConnected()
+    const track = makeTrack('video')
+    const participant = streamParticipant()
+
+    act(() => {
+      room.emit('trackSubscribed', track, makePublication('camera'), participant)
+    })
+    expect(result.current.streamTrack).toBe(track)
+    expect(result.current.streamAudioTrack).toBeNull()
+
+    act(() => {
+      room.emit('trackUnsubscribed', track, makePublication('camera'), participant)
+    })
+    expect(result.current.streamTrack).toBeNull()
+  })
+
+  it('sets and clears the stream audio track without touching the video track', async () => {
+    const { room, result } = await mountConnected()
+    const video = makeTrack('video')
+    const audio = makeTrack('audio')
+    const participant = streamParticipant()
+
+    act(() => {
+      room.emit('trackSubscribed', video, makePublication('camera'), participant)
+      room.emit('trackSubscribed', audio, makePublication('microphone'), participant)
+    })
+    expect(result.current.streamTrack).toBe(video)
+    expect(result.current.streamAudioTrack).toBe(audio)
+
+    act(() => {
+      room.emit('trackUnsubscribed', audio, makePublication('microphone'), participant)
+    })
+    expect(result.current.streamAudioTrack).toBeNull()
+    expect(result.current.streamTrack).toBe(video)
+  })
+
+  it('compares against the latest track after resubscribe (the handlers are registered once)', async () => {
+    const { room, result } = await mountConnected()
+    const first = makeTrack('video')
+    const second = makeTrack('video')
+    const participant = streamParticipant()
+
+    act(() => {
+      room.emit('trackSubscribed', first, makePublication('camera'), participant)
+    })
+    act(() => {
+      room.emit('trackUnsubscribed', first, makePublication('camera'), participant)
+    })
+    expect(result.current.streamTrack).toBeNull()
+
+    act(() => {
+      room.emit('trackSubscribed', second, makePublication('camera'), participant)
+    })
+    expect(result.current.streamTrack).toBe(second)
+
+    // A late unsubscribe for the old track must not clear the new one.
+    act(() => {
+      room.emit('trackUnsubscribed', first, makePublication('camera'), participant)
+    })
+    expect(result.current.streamTrack).toBe(second)
+  })
+
+  it('unsubscribing a voice microphone track detaches its audio element without clearing stream tracks', async () => {
+    const { room, result } = await mountConnected()
+    const streamVideo = makeTrack('video')
+    const voiceTrack = makeTrack('audio')
+    const voice = voiceParticipant()
+
+    act(() => {
+      room.emit('trackSubscribed', streamVideo, makePublication('camera'), streamParticipant())
+      room.emit('trackSubscribed', voiceTrack, makePublication('microphone'), voice)
+    })
+    expect(result.current.streamTrack).toBe(streamVideo)
+    expect(voiceTrack.attach).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      room.emit('trackUnsubscribed', voiceTrack, makePublication('microphone'), voice)
+    })
+    expect(result.current.streamTrack).toBe(streamVideo)
+    expect(voiceTrack.detach).toHaveBeenCalledTimes(1)
+  })
+
+  it('picks up tracks already published by a stream participant present on connect', async () => {
+    const existingVideo = makeTrack('video')
+    const existingParticipant = makeParticipant('stream:room-1', 'OBS Ingress', [
+      { track: existingVideo },
+    ])
+    livekitMock.seedRemoteParticipants.push(existingParticipant)
+    useStreamStore.setState({ state: 'IDLE' })
+
+    const { result } = await mountConnected()
+
+    expect(useStreamStore.getState().state).toBe('LIVE')
+    expect(result.current.streamTrack).toBe(existingVideo)
+
+    // Tracks subscribed after connect on the existing participant are picked up too.
+    const lateAudio = makeTrack('audio')
+    act(() => {
+      existingParticipant.emit('trackSubscribed', lateAudio)
+    })
+    expect(result.current.streamAudioTrack).toBe(lateAudio)
   })
 })

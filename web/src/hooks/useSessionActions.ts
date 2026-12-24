@@ -1,14 +1,14 @@
 import { useCallback, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
+import type { LiveKitParams } from '../types'
 import { useRoomStore } from '../stores/roomStore'
 import { useStreamStore } from '../stores/streamStore'
 import { useChatStore } from '../stores/chatStore'
 import { api } from '../services/api'
 import { logger } from '../utils/logger'
-import type { LiveKitParams } from './useSessionRestore'
 
 // errorMessage extracts the API failure text so the landing screen can show it
-// to the user (e.g. ROOM_FULL, INVALID_TOKEN, INVALID_DISPLAY_NAME).
+// to the user in the format "<Action> failed: <server message>".
 function errorMessage(err: unknown): string {
   return err instanceof Error && err.message ? err.message : 'Something went wrong'
 }
@@ -18,6 +18,7 @@ function errorMessage(err: unknown): string {
 export function useSessionActions(setLkParams: Dispatch<SetStateAction<LiveKitParams | null>>) {
   const roomId = useRoomStore((s) => s.roomId)
   const participantId = useRoomStore((s) => s.participantId)
+  const role = useRoomStore((s) => s.role)
   const storedInviteToken = useRoomStore((s) => s.inviteToken)
   const setRoomState = useRoomStore((s) => s.setState)
   const setRoomInfo = useRoomStore((s) => s.setRoomInfo)
@@ -108,9 +109,11 @@ export function useSessionActions(setLkParams: Dispatch<SetStateAction<LiveKitPa
   const handleLeave = useCallback(async () => {
     try {
       if (roomId && participantId) {
-        // If user is the broadcaster and stream is active, stop the stream first
-        // This will end the stream for all users
-        if (streamSessionId && (streamState === 'LIVE' || streamState === 'AWAITING_STREAM')) {
+        // Only the room owner can be the stream broadcaster (enforced by
+        // StreamService.StartStream), so only the owner stops the stream on
+        // leave; viewers must not call stopStream (the server answers
+        // 403 NOT_BROADCASTER). Stopping first ends the stream for everyone.
+        if (role === 'owner' && streamSessionId && (streamState === 'LIVE' || streamState === 'AWAITING_STREAM')) {
           try {
             setStreamState('STOPPING')
             await api.stopStream(roomId, participantId, streamSessionId)
@@ -127,14 +130,23 @@ export function useSessionActions(setLkParams: Dispatch<SetStateAction<LiveKitPa
     resetRoom()
     resetChat()
     resetStream()
-  }, [roomId, participantId, streamSessionId, streamState, setStreamState, setLkParams, resetRoom, resetChat, resetStream])
+  }, [roomId, participantId, role, streamSessionId, streamState, setStreamState, setLkParams, resetRoom, resetChat, resetStream])
 
-  const handleCopyInvite = useCallback(() => {
+  const handleCopyInvite = useCallback(async () => {
     if (!storedInviteToken) return
-    navigator.clipboard.writeText(storedInviteToken).then(() => {
+    try {
+      if (!navigator.clipboard) {
+        throw new Error('Clipboard API is unavailable')
+      }
+      await navigator.clipboard.writeText(storedInviteToken)
       setCopied(true)
       setTimeout(() => setCopied(false), 2000)
-    })
+    } catch (err) {
+      // Copying can fail in non-secure contexts (http:// on a LAN IP) or when
+      // the clipboard permission is denied; report it instead of leaving an
+      // unhandled rejection.
+      logger.warn('Copy invite failed:', err)
+    }
   }, [storedInviteToken])
 
   return {

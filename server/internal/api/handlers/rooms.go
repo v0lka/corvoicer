@@ -263,6 +263,10 @@ type leaveRoomRequest struct {
 	ParticipantSessionID string `json:"participant_session_id"`
 }
 
+type leaveRoomResponse struct {
+	Left bool `json:"left"`
+}
+
 func (h *RoomHandler) LeaveRoom(w http.ResponseWriter, r *http.Request) {
 	var req leaveRoomRequest
 	if err := api.DecodeJSON(r, &req); err != nil {
@@ -284,11 +288,15 @@ func (h *RoomHandler) LeaveRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.WriteJSON(w, http.StatusOK, map[string]bool{"left": true})
+	api.WriteJSON(w, http.StatusOK, leaveRoomResponse{Left: true})
 }
 
 type validateAdminTokenRequest struct {
 	AdminToken string `json:"admin_token"`
+}
+
+type validateAdminTokenResponse struct {
+	Valid bool `json:"valid"`
 }
 
 func (h *RoomHandler) ValidateAdminToken(w http.ResponseWriter, r *http.Request) {
@@ -299,12 +307,16 @@ func (h *RoomHandler) ValidateAdminToken(w http.ResponseWriter, r *http.Request)
 	}
 
 	valid := subtle.ConstantTimeCompare([]byte(req.AdminToken), []byte(h.adminToken)) == 1
-	api.WriteJSON(w, http.StatusOK, map[string]bool{"valid": valid})
+	api.WriteJSON(w, http.StatusOK, validateAdminTokenResponse{Valid: valid})
 }
 
 type muteParticipantRequest struct {
 	ParticipantSessionID string `json:"participant_session_id"` // requester
 	Muted                bool   `json:"muted"`
+}
+
+type muteResponse struct {
+	OK bool `json:"ok"`
 }
 
 func (h *RoomHandler) MuteParticipant(w http.ResponseWriter, r *http.Request) {
@@ -348,5 +360,5 @@ func (h *RoomHandler) MuteParticipant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	api.WriteJSON(w, http.StatusOK, muteResponse{OK: true})
 }
