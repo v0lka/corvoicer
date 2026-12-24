@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+
+	"github.com/vkochetkov/corvoicer/server/internal/api"
 )
 
 func Recovery(next http.Handler) http.Handler {
@@ -15,7 +17,7 @@ func Recovery(next http.Handler) http.Handler {
 					"stack", string(debug.Stack()),
 					"path", r.URL.Path,
 				)
-				http.Error(w, `{"error":{"code":"INTERNAL_ERROR","message":"internal server error"}}`, http.StatusInternalServerError)
+				api.WriteError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
 			}
 		}()
 		next.ServeHTTP(w, r)

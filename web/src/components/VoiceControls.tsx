@@ -89,7 +89,7 @@ export function VoiceControls({
           <select
             value={selectedDeviceId}
             onChange={(e) => onDeviceChange(e.target.value)}
-            disabled={disabled || devicesLoading || micEnabled}
+            disabled={disabled || devicesLoading}
             className="px-2 py-1.5 bg-slate-800 border border-slate-600 rounded text-xs text-slate-200 focus:outline-none focus:border-slate-400 disabled:opacity-50 disabled:cursor-not-allowed max-w-[150px] truncate"
             title={audioDevices.find(d => d.deviceId === selectedDeviceId)?.label || 'Select microphone'}
           >

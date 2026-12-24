@@ -1,5 +1,7 @@
 # Security Policy
 
+> **This is a security *policy*, not an audit report.** It defines the project's threat model and the secure coding rules every contributor and coding agent must follow. It does **not** record whether the current codebase complies with these rules — compliance verification belongs in code review, audits, or the issue tracker, never in this file.
+
 ## Supported Versions
 
 The project is in early development. Currently only the `main` branch receives security updates.
@@ -61,20 +63,22 @@ prefer anonymity.
 
 #### REST API Endpoints (Go server, `server/internal/api/handlers/`)
 
-| Endpoint                                                                  | Auth                                     | Method                           | Risk                                                                                                                  |
-| ------------------------------------------------------------------------- | ---------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `GET /health`                                                             | None                                     | Any                              | Low — returns static JSON.                                                                                            |
-| `POST /api/v1/auth/validate-admin-token`                                  | None (validates admin token payload)     | Public                           | Medium — token oracle; uses constant-time compare but reveals validity. DoS risk without rate limiting.               |
-| `POST /api/v1/rooms`                                                      | Admin token (constant-time)              | Owner only                       | Medium — room creation with admin token.                                                                              |
-| `POST /api/v1/rooms/join`                                                 | Invite token (HMAC-signed)               | Member                           | Medium — room join with invite token.                                                                                 |
-| `POST /api/v1/rooms/rejoin`                                               | Participant session ID                   | Rejoining participant            | **High** — no additional authentication beyond knowing a UUID.                                                        |
-| `GET /api/v1/rooms/{room_id}`                                             | **None**                                 | Public                           | **High** — exposes room status, participant count, and active broadcaster session ID to anyone who knows the room ID. |
-| `POST /api/v1/rooms/{room_id}/leave`                                      | Participant session ID                   | Leaving participant              | Medium.                                                                                                               |
-| `POST /api/v1/rooms/{room_id}/participants/{participant_session_id}/mute` | Owner session ID check                   | Owner only                       | Medium — owner mutes/unmutes participants.                                                                            |
-| `POST /api/v1/rooms/{room_id}/stream/start`                               | Owner session ID check                   | Owner only                       | Medium — creates WHIP ingress.                                                                                        |
-| `POST /api/v1/rooms/{room_id}/stream/stop`                                | Broadcaster session ID check             | Broadcaster only                 | Medium — stops stream.                                                                                                |
-| `POST /api/v1/rooms/{room_id}/messages`                                   | Participant session ID (no verification) | Any valid participant session ID | **High** — anyone with a valid session ID can post messages to a room.                                                |
-| `GET /api/v1/rooms/{room_id}/messages`                                    | **None**                                 | Public                           | **High** — chat history is publicly readable by anyone who knows the room ID.                                         |
+| Endpoint                                                                  | Auth                                              | Method                           | Risk                                                                                                                  |
+| ------------------------------------------------------------------------- | ------------------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`                                                             | None                                              | Any                              | Low — returns static JSON.                                                                                            |
+| `POST /api/v1/auth/validate-admin-token`                                  | None (validates admin token payload)              | Public                           | Medium — token oracle; uses constant-time compare but reveals validity. DoS risk without rate limiting.               |
+| `POST /api/v1/rooms`                                                      | Admin token (constant-time)                       | Owner only                       | Medium — room creation with admin token.                                                                              |
+| `POST /api/v1/rooms/join`                                                 | Invite token (HMAC-signed)                        | Member                           | Medium — room join with invite token.                                                                                 |
+| `POST /api/v1/rooms/rejoin`                                               | Participant session ID                            | Rejoining participant            | **High** — no additional authentication beyond knowing a UUID.                                                        |
+| `GET /api/v1/rooms/{room_id}`                                             | **None**                                          | Public                           | **High** — exposes room status, participant count, and active broadcaster session ID to anyone who knows the room ID. |
+| `POST /api/v1/rooms/{room_id}/leave`                                      | Participant session ID                            | Leaving participant              | Medium.                                                                                                               |
+| `POST /api/v1/rooms/{room_id}/participants/{participant_session_id}/mute` | Owner session ID check                            | Owner only                       | Medium — owner mutes/unmutes participants.                                                                            |
+| `POST /api/v1/rooms/{room_id}/stream/start`                               | Owner session ID check                            | Owner only                       | Medium — creates WHIP ingress.                                                                                        |
+| `POST /api/v1/rooms/{room_id}/stream/stop`                                | Broadcaster session ID check                      | Broadcaster only                 | Medium — stops stream.                                                                                                |
+| `POST /api/v1/rooms/{room_id}/messages`                                   | Participant session ID (must be an active member) | Any valid participant session ID | **High** — anyone with a valid, active session ID of that room can post messages.                                     |
+| `GET /api/v1/rooms/{room_id}/messages`                                    | **None**                                          | Public                           | **High** — chat history is publicly readable by anyone who knows the room ID.                                         |
+| `POST /api/v1/webhook/livekit`                                            | LiveKit webhook JWT signature                     | LiveKit Server                   | Medium — inbound webhook; verifies signature via the LiveKit API secret before processing `ingress_ended` events.      |
+| `GET /` (and static asset paths)                                          | None                                              | Public                           | Low — serves the embedded SPA bundle; `spaHandler` falls back to `index.html` for unknown paths.                        |
 
 #### Real-time Channels
 
@@ -85,7 +89,7 @@ prefer anonymity.
 
 #### Other Entry Points
 
-- Environment variables read at startup (`server/internal/config/config.go:34-75`)
+- Environment variables read at startup (`server/internal/config/config.go`)
 - CLI arguments: none; all config via env vars
 - CI/CD: no GitHub Actions or CI/CD pipelines configured
 - File system: SQLite database file (`DATABASE_PATH`, default `./corvoicer.db`)
@@ -108,6 +112,7 @@ prefer anonymity.
 │  Corvoicer Control API Server (Go)                          │
 │  - REST handlers: authz checks, input validation            │
 │  - LiveKit SDK: token generation, ingress control           │
+│  - LiveKit webhook receiver (signature-verified)            │
 │  - SPA serving: embedded static files                      │
 └──────────────────────┬──────────────┬───────────────────────┘
                        │ SQLite       │ LiveKit API (internal)
@@ -125,14 +130,14 @@ prefer anonymity.
 | Risk                                                                | Severity | Rationale / Mitigation                                                                                                                                                                          |
 | ------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | No rate limiting on any endpoint                                    | High     | Accepted for MVP. Enables DoS via repeated auth attempts, message spam, room creation. Tracked as a priority hardening item.                                                                    |
-| CORS allows all origins (`*`)                                       | Medium   | Enables cross-origin requests from any domain. `server/internal/api/middleware/cors.go:7`. Acceptable for local dev; must be restricted in production.                                          |
+| CORS allows all origins (`*`)                                       | Medium   | Enables cross-origin requests from any domain. `server/internal/api/middleware/cors.go`. Acceptable for local dev; must be restricted in production.                                            |
 | Participant session IDs are UUIDs with no additional authentication | High     | Rejoin, leave, stream control, and chat posting rely solely on knowing a session ID. If a UUID leaks (e.g., browser devtools, logs, shared URLs), an attacker can impersonate that participant. |
 | Room info and chat history are publicly accessible                  | Medium   | Any attacker who obtains a room ID can enumerate room status, participant counts, and chat history.                                                                                             |
 | No request body size limits                                         | Medium   | The Go `http.Server` does not enforce body size limits on POST endpoints. Large payloads may cause memory pressure.                                                                             |
-| localStorage persists participant session data                      | Medium   | `web/src/stores/roomStore.ts:29-35`. Any script execution in the SPA context (XSS) can read session data and join/leave rooms.                                                                  |
-| Default LiveKit dev secrets in `run.sh`                             | Low      | `run.sh` uses `devkey`/`devsecret` for local development only. NOT for production.                                                                                                              |
-| No CSRF protection                                                  | Low      | The API uses JSON bodies (not form submissions), which is inherently CSRF-resistant, but a defense-in-depth measure (CSRF token or SameSite cookies) is advisable.                              |
-| Logging includes client IP addresses                                | Low      | `server/internal/api/middleware/logger.go:18` logs `remote` IP. Acceptable for operational purposes but note under privacy regulations.                                                         |
+| `localStorage` persists participant session data                    | Medium   | `web/src/stores/roomStore.ts` (`corvoicer_session`). Any script execution in the SPA context (XSS) can read session data and join/leave rooms.                                                  |
+| Default LiveKit dev secrets in `run.sh`                             | Low      | `run.sh` ships development defaults for local use only. NOT for production.                                                                                                                      |
+| No CSRF protection                                                  | Low      | The API uses JSON bodies (not form submissions), which is inherently CSRF-resistant, but a defense-in-depth measure (CSRF token or SameSite cookies) is advisable.                               |
+| Logging includes client IP addresses                                | Low      | `server/internal/api/middleware/logger.go` logs `remote` IP. Acceptable for operational purposes but note under privacy regulations.                                                          |
 | Single SQLite connection (`SetMaxOpenConns(1)`)                     | Low      | Acceptable for single-binary deployment but limits concurrent write throughput. Mitigated by WAL mode.                                                                                          |
 
 ---
@@ -141,19 +146,21 @@ prefer anonymity.
 
 ### Authentication & Authorization
 
-**Room creation** — Requires `admin_token` in request body, compared using `crypto/subtle.ConstantTimeCompare` to prevent timing attacks (`server/internal/api/handlers/rooms.go:64`). The admin token must be at least 8 characters (`server/internal/config/config.go:70`).
+**Room creation** — Requires `admin_token` in request body, compared using `crypto/subtle.ConstantTimeCompare` to prevent timing attacks (`server/internal/api/handlers/rooms.go`). The admin token must be at least 8 characters (`server/internal/config/config.go`).
 
-**Room joining** — Requires an invite token generated by the server. Tokens are HMAC-SHA256 signed with the `INVITE_TOKEN_SECRET` and embed an expiry timestamp. Token hashes are stored in the database, not raw tokens (`server/internal/service/invite.go:23-29`). The secret must be at least 32 bytes (`server/internal/config/config.go:63`).
+**Room joining** — Requires an invite token generated by the server. Tokens are HMAC-SHA256 signed with the `INVITE_TOKEN_SECRET` and embed an expiry timestamp. Token hashes are stored in the database, not raw tokens (`server/internal/service/invite.go`). The secret must be at least 32 bytes (`server/internal/config/config.go`).
 
 **Participant identification** — After joining, participants receive a UUID session ID used for all subsequent operations (rejoin, leave, stream control, chat). No additional Bearer token or session cookie is enforced.
 
 **Authorization model** — Two roles: `owner` and `member` (`server/internal/domain/participant.go`). The owner can mute other participants and start streams. The broadcaster (owner who started the stream) can stop it.
 
-**LiveKit authentication** — The server generates LiveKit JWT access tokens with 1-hour validity using the LiveKit API secret (`server/internal/livekit/tokens.go:20-33`). Tokens grant room join and video capabilities.
+**LiveKit authentication** — The server generates LiveKit JWT access tokens with 1-hour validity using the LiveKit API secret (`server/internal/livekit/tokens.go`). Tokens grant room join and video capabilities.
+
+**Webhook authentication** — `POST /api/v1/webhook/livekit` verifies the LiveKit webhook signature against `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET` before processing `ingress_ended` events (`server/cmd/server/main.go`, `webhook.ReceiveWebhookEvent`); invalid-signature payloads are ignored.
 
 ### Data Protection
 
-**Encryption in transit** — The server supports HTTPS when `TLS_CERT_PATH` and `TLS_KEY_PATH` are configured (`server/cmd/server/main.go:131-137`). In production, Nginx handles TLS termination with Let's Encrypt certificates (see `DEPLOY.md`).
+**Encryption in transit** — The server supports HTTPS when `TLS_CERT_PATH` and `TLS_KEY_PATH` are configured (`server/cmd/server/main.go`). In production, Nginx handles TLS termination with Let's Encrypt certificates (see `DEPLOY.md`).
 
 **Encryption at rest** — SQLite database is stored as a plain file. No field-level or file-level encryption is implemented. Secrets (invite token hashes, not tokens themselves) live in the same SQLite file.
 
@@ -196,7 +203,7 @@ openssl rand -base64 32   # LIVEKIT_API_KEY / LIVEKIT_API_SECRET
 
 ### Dependency Management
 
-**Go (**`server/go.mod`**):** 4 direct dependencies, 143 transitive. `go.sum` provides checksum verification.
+**Go (`server/go.mod`):** 4 direct dependencies and 75 indirect requirements in `go.mod`; `go list -m all` resolves 148 modules in the full build list. `go.sum` provides checksum verification.
 
 Direct dependencies:
 
@@ -205,20 +212,12 @@ Direct dependencies:
 - `github.com/livekit/server-sdk-go` v1.1.8 — LiveKit server SDK
 - `modernc.org/sqlite` v1.46.1 — Pure-Go SQLite driver
 
-**npm (**`web/package.json`**):** 6 direct dependencies (React, LiveKit client, Zustand, emoji-mart) + Vite toolchain devDeps. `package-lock.json` provides version pinning.
+**npm (`web/package.json`):** 6 direct dependencies (React, LiveKit client, Zustand, emoji-mart) + Vite/TypeScript/Tailwind toolchain devDependencies. `package-lock.json` provides version pinning.
 
-**Known issues:**
+**Supply-chain rules:**
 
-- npm audit: 1 moderate vulnerability in `postcss` (transitive via Tailwind CSS). Fix requires Tailwind v4 upgrade.
-- Go: `govulncheck` should be run regularly (see setup below).
-
-**Missing capabilities:**
-
-- No automated dependency scanning (Dependabot, Renovate, Snyk) is configured.
-- No regular `npm audit` or `govulncheck` runs in CI.
-- No process for evaluating new dependencies.
-
-**Recommended setup:**
+- All dependencies MUST be pinned with lockfiles (`go.sum`, `package-lock.json`).
+- Run vulnerability scanning before releases and on dependency changes:
 
 ```bash
 # Go vulnerability scanning
@@ -228,9 +227,13 @@ cd server && go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 cd web && npm audit
 ```
 
+- Review dependency changelogs before upgrading.
+- Prefer well-known, audited libraries for security-critical functions (LiveKit SDK, Go stdlib crypto).
+- Changes to `server/go.mod`, `server/go.sum`, `web/package.json`, or `web/package-lock.json` require review.
+
 ### Logging, Monitoring & Incident Response
 
-**Logging** — The server uses structured JSON logging via `log/slog` (`server/cmd/server/main.go:42-45`). The logger middleware records: HTTP method, path, status code, duration, and remote address (`server/internal/api/middleware/logger.go:14-20`). The panic recovery middleware logs stack traces on crash (`server/internal/api/middleware/recovery.go:13-19`).
+**Logging** — The server uses structured JSON logging via `log/slog` (`server/cmd/server/main.go`). The logger middleware records: HTTP method, path, status code, duration, and remote address (`server/internal/api/middleware/logger.go`). The panic recovery middleware logs stack traces on crash (`server/internal/api/middleware/recovery.go`).
 
 **What is logged:**
 
@@ -240,6 +243,7 @@ cd web && npm audit
 - Panic recovery with full stack traces
 - Cleanup operations (expired room/message deletions)
 - Stream start errors with room ID context
+- LiveKit webhook signature failures and dead-stream cleanup
 
 **What MUST NOT be logged:**
 
@@ -262,19 +266,25 @@ cd web && npm audit
 
 ---
 
+## Agentic Application Security
+
+Not applicable: Corvoicer contains no AI agents, tool/function-calling, LLM SDKs, MCP servers, or agent memory stores. The OWASP Top 10 for Agentic Applications (ASI01–ASI10) section is therefore omitted; AI coding agents contributing to this repository are governed by the **Rules for AI Coding Agents** section below.
+
+---
+
 ## Secure Coding Guidelines
 
 These guidelines apply to ALL contributors: human developers, code reviewers, and AI/LLM coding agents.
 
 ### Input Validation
 
-- Validate all external input at API boundaries. Use `api.DecodeJSON` which sets `DisallowUnknownFields` (`server/internal/api/request.go:8-12`).
-- Display names: 1–50 characters, validated in handler (`server/internal/api/handlers/rooms.go:59-61`, `server/internal/api/handlers/rooms.go:117-119`).
-- Message text: 1–2000 characters, validated in service layer (`server/internal/service/message.go:28-29`).
-- Chat message limit: max 100 per query, enforced in handler (`server/internal/api/handlers/messages.go:72`).
-- Admin token: minimum 8 characters at config load (`server/internal/config/config.go:70`).
-- Invite token secret: minimum 32 bytes at config load (`server/internal/config/config.go:63`).
-- Room default TTL: validates duration format, defaults to 24h (`server/internal/config/config.go:54-57`).
+- Validate all external input at API boundaries. Use `api.DecodeJSON` which sets `DisallowUnknownFields` (`server/internal/api/request.go`).
+- Display names: 1–50 characters, validated in handler (`server/internal/api/handlers/rooms.go`).
+- Message text: 1–2000 characters, validated in service layer (`server/internal/service/message.go`).
+- Chat message limit: max 100 per query, enforced in handler (`server/internal/api/handlers/messages.go`).
+- Admin token: minimum 8 characters at config load (`server/internal/config/config.go`).
+- Invite token secret: minimum 32 bytes at config load (`server/internal/config/config.go`).
+- Room default TTL: validates duration format, defaults to 24h (`server/internal/config/config.go`).
 - Never trust client-side validation alone.
 - Use allowlists over denylists wherever possible.
 
@@ -288,10 +298,11 @@ These guidelines apply to ALL contributors: human developers, code reviewers, an
 ### Authentication & Session Security
 
 - **Token comparison:** ALWAYS use `crypto/subtle.ConstantTimeCompare` for secret comparison — not `==` or `strings.EqualFold`.
-- **Token generation:** Use HMAC-SHA256 for invite token signing (`server/internal/service/invite.go:79-83`). Include expiry timestamps in signed payloads.
+- **Token generation:** Use HMAC-SHA256 for invite token signing (`server/internal/service/invite.go`). Include expiry timestamps in signed payloads. Compare HMAC signatures with `hmac.Equal`.
 - **Session IDs:** Participant session IDs are UUIDv4 from `github.com/google/uuid`. They serve as bearer-equivalent credentials. Future hardening should add a separate authentication mechanism.
-- **LiveKit tokens:** Generated with 1-hour validity (`server/internal/livekit/tokens.go:30`). Grant minimum necessary capabilities (room join + video).
+- **LiveKit tokens:** Generated with 1-hour validity (`server/internal/livekit/tokens.go`). Grant minimum necessary capabilities (room join + video).
 - **Invite tokens:** Signed with expiry. Token hash stored in DB, not the raw token.
+- **Webhook verification:** ALWAYS verify the LiveKit webhook signature before acting on webhook payloads.
 
 ### Cryptography
 
@@ -313,7 +324,7 @@ These guidelines apply to ALL contributors: human developers, code reviewers, an
 
 - NEVER commit secrets to version control. `.env` and `.env*` patterns are in `.gitignore`.
 - Use environment variables for all secrets. Config is loaded in `server/internal/config/config.go`.
-- `run.sh` uses hardcoded dev secrets (`devkey`/`devsecret`) for LOCAL DEVELOPMENT ONLY. These must never reach production.
+- `run.sh` uses development default secrets for LOCAL DEVELOPMENT ONLY. These must never reach production.
 - Rotate secrets on any suspected compromise.
 - Separate configuration per environment. Never reuse production secrets in development or staging.
 - `DEPLOY.md` section 7 documents proper secret generation with `openssl rand -base64`.
@@ -321,10 +332,10 @@ These guidelines apply to ALL contributors: human developers, code reviewers, an
 ### File & Resource Handling
 
 - **Database file:** The SQLite database path is configurable via `DATABASE_PATH`. Ensure the database file is stored outside the webroot.
-- **SPA assets:** Embedded via `go:embed` at build time (`server/cmd/server/main.go:32-33`). No runtime file serving from untrusted paths.
-- **SPA handler:** The `spaHandler` function uses `fs.Sub` to prevent path traversal. File existence is checked before serving (`server/cmd/server/main.go:159-177`).
-- **HTTP timeouts:** ReadTimeout 15s, WriteTimeout 15s, IdleTimeout 60s (`server/cmd/server/main.go:118-120`).
-- **Shutdown:** Graceful shutdown with 30-second timeout (`server/cmd/server/main.go:149-153`).
+- **SPA assets:** Embedded via `go:embed` at build time (`server/cmd/server/main.go`). No runtime file serving from untrusted paths.
+- **SPA handler:** The `spaHandler` function uses `fs.Sub` to prevent path traversal. File existence is checked before serving (`server/cmd/server/main.go`).
+- **HTTP timeouts:** ReadTimeout 15s, WriteTimeout 15s, IdleTimeout 60s (`server/cmd/server/main.go`).
+- **Shutdown:** Graceful shutdown with 30-second timeout (`server/cmd/server/main.go`).
 
 ### Dependency & Supply Chain Rules
 
@@ -365,6 +376,8 @@ The following actions are **FORBIDDEN** for any AI agent working on this reposit
 
 10. **No raw error exposure** — Do not return internal error messages, stack traces, or file paths to API clients. Use `api.WriteError` with appropriate error codes.
 
+11. **No unverified webhooks** — Do not add webhook handlers that skip signature verification; verify the LiveKit webhook signature before acting on the payload.
+
 ### Behavioral Guidelines for Agents
 
 - **Ask before acting on security boundaries** — If a change involves authentication flows, permission models, cryptographic operations, or network exposure, request human review before applying.
@@ -386,7 +399,7 @@ The following actions are **FORBIDDEN** for any AI agent working on this reposit
 **Go (server/):**
 
 - Use `crypto/subtle.ConstantTimeCompare` for all secret comparisons.
-- Use `hmac.Equal` for HMAC comparison (already used in `server/internal/service/invite.go:66`).
+- Use `hmac.Equal` for HMAC comparison (already used in `server/internal/service/invite.go`).
 - All database queries must use parameterized `?` placeholders.
 - Wrap errors with context: `fmt.Errorf("action: %w", err)`.
 - Context must be the first parameter of service and repository methods.
@@ -408,15 +421,16 @@ The following actions are **FORBIDDEN** for any AI agent working on this reposit
 | `web/vite.config.ts`               | Dev server proxy configuration (API → backend, LiveKit → WebSocket)     |
 | `deploy/config/livekit.yaml`       | LiveKit server config (dev only)                                        |
 | `deploy/config/ingress.yaml`       | LiveKit ingress config (dev only)                                       |
-| `run.sh`                           | Local dev orchestrator with hardcoded dev secrets (dev only)            |
+| `run.sh`                           | Local dev orchestrator with development default secrets (dev only)      |
 | `.gitignore`                       | Prevents committing `.env`, `.cert/`, `.db`, IDE directories            |
 
-There are no automated security scanning tools configured (`gitleaks`, `trivy`, `dependabot`, etc.) at this stage.
+No automated security scanning configuration files (`gitleaks`, `trivy`, Dependabot, etc.) are present in this repository at this stage.
 
 ---
 
 ## Revision History
 
-| Date       | Author | Change                                                   |
-| ---------- | ------ | -------------------------------------------------------- |
-| 2026-05-21 | @v0lka | Initial security policy generated from codebase analysis |
+| Date       | Author | Change                                                                                                                     |
+| ---------- | ------ | -------------------------------------------------------------------------------------------------------------------------- |
+| 2026-05-21 | @v0lka | Initial security policy generated from codebase analysis                                                                   |
+| 2026-12-24 | @v0lka | Re-derived from codebase: added webhook endpoint to attack surface, template disclaimer, agentic-omission note, dep counts |

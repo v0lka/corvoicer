@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/vkochetkov/corvoicer/server/internal/api"
+	"github.com/vkochetkov/corvoicer/server/internal/domain"
 	"github.com/vkochetkov/corvoicer/server/internal/service"
 )
 
@@ -43,6 +45,10 @@ func (h *MessageHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 
 	result, err := h.messageService.SendMessage(r.Context(), roomID, req.ParticipantSessionID, req.ClientMessageID, req.Text)
 	if err != nil {
+		if errors.Is(err, domain.ErrParticipantNotFound) {
+			api.WriteError(w, http.StatusNotFound, "PARTICIPANT_NOT_FOUND", "participant not found")
+			return
+		}
 		api.WriteError(w, http.StatusInternalServerError, "SEND_FAILED", "failed to persist message")
 		return
 	}

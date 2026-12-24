@@ -143,13 +143,15 @@ export function useLiveKitRoom(
 
     room.on(RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
       console.log('[LiveKit] ParticipantConnected:', participant.identity)
-      addParticipant(participantToStored(participant, false))
+      const isStreamParticipant = participant.identity.startsWith('stream:')
 
-      // Handle initial metadata for the joining participant
-      handleParticipantMetadata(participant)
+      if (!isStreamParticipant) {
+        addParticipant(participantToStored(participant, false))
 
-      // Play join sound for non-stream participants
-      if (!participant.identity.startsWith('stream:')) {
+        // Handle initial metadata for the joining participant
+        handleParticipantMetadata(participant)
+
+        // Play join sound for non-stream participants
         playJoinSound()
       }
 
@@ -217,7 +219,9 @@ export function useLiveKitRoom(
       // Initialize participants list
       const initial: StoredParticipant[] = [
         participantToStored(room.localParticipant, true),
-        ...Array.from(room.remoteParticipants.values()).map((p) => participantToStored(p, false)),
+        ...Array.from(room.remoteParticipants.values())
+          .filter((p) => !p.identity.startsWith('stream:'))
+          .map((p) => participantToStored(p, false)),
       ]
       setParticipants(initial)
 

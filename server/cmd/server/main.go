@@ -80,7 +80,7 @@ func main() {
 	inviteService := service.NewInviteService(cfg.InviteTokenSecret)
 	roomService := service.NewRoomService(roomRepo, participantRepo, streamRepo, inviteService, roomServiceClient, ingressService, cfg.RoomDefaultTTL, cfg.RoomMaxParticipants)
 	streamService := service.NewStreamService(roomRepo, streamRepo, ingressService, cfg.WHIPBaseURL)
-	messageService := service.NewMessageService(messageRepo, cfg.ChatMaxPerRoom)
+	messageService := service.NewMessageService(messageRepo, participantRepo, cfg.ChatMaxPerRoom)
 
 	// Router
 	mux := http.NewServeMux()

@@ -84,7 +84,7 @@ export function BroadcastControls({ streamState, whipInfo, onStartStream, onStop
         </div>
       )}
 
-      {isLive && (
+      {isLive && isOwner && (
         <button
           onClick={onStopStream}
           className="w-full py-1.5 rounded text-sm font-medium bg-red-600 hover:bg-red-700 text-white"

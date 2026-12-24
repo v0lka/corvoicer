@@ -55,6 +55,7 @@ function App() {
   const {
     inputDevices,
     selectedDeviceId,
+    permissionState,
     isLoading: devicesLoading,
     selectDevice,
     requestPermission,
@@ -73,12 +74,12 @@ function App() {
 
   // Request microphone permission when user first tries to unmute
   const handleToggleMic = useCallback(async () => {
-    // If permission not granted yet, request it first
-    if (!micEnabled && inputDevices.length === 0) {
+    // If microphone permission has not been granted yet, request it first
+    if (!micEnabled && permissionState !== 'granted' && permissionState !== 'denied') {
       await requestPermission()
     }
     toggleMic()
-  }, [micEnabled, inputDevices.length, requestPermission, toggleMic])
+  }, [micEnabled, permissionState, requestPermission, toggleMic])
 
   // Sync audio processing options between hook and room
   useEffect(() => {

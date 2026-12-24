@@ -57,7 +57,7 @@ Environment variables:
 Requirements:
     - Redis: brew install redis
     - LiveKit: Download from https://github.com/livekit/livekit/releases
-    - Ingress: built from source (see SETUP.md)
+    - Ingress: built from source (see DEPLOY.md section 5)
     - Go: brew install go
     - Node.js: brew install node
 
@@ -173,7 +173,7 @@ start_ingress() {
     log "Starting LiveKit Ingress..."
     
     if ! command -v ingress >/dev/null 2>&1; then
-        error "ingress binary not found. Build and install from source (see SETUP.md)."
+        error "ingress binary not found. Build and install from source (see DEPLOY.md section 5)."
         exit 1
     fi
     

@@ -1,0 +1,89 @@
+# Contract: Corvoicer <-> LiveKit
+
+## Boundary Rule
+
+The Control API talks to LiveKit only through the Go SDK (`github.com/livekit/server-sdk-go` and `github.com/livekit/protocol`) using `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; browsers talk to LiveKit only through `livekit-client` using a short-lived JWT minted by the Control API. Both sides depend on fixed naming conventions (room name, participant identity, metadata JSON, track sources); neither may invent alternatives.
+
+## Interfaces
+
+| Interface | Package / file | Consumed By | Purpose |
+| --- | --- | --- | --- |
+| `TokenService.GenerateToken` | `server/internal/livekit/tokens.go` | room join/create/rejoin handlers | Mint a 1-hour LiveKit JWT (`VideoGrant{RoomJoin, Room}`) |
+| `TokenService.GetURL` | `server/internal/livekit/tokens.go` | handlers | Return `livekit_url` |
+| `IngressService.CreateWHIPIngress` | `server/internal/livekit/ingress.go` | `StreamService.StartStream` | Create WHIP ingress with `BypassTranscoding` |
+| `IngressService.DeleteIngress` | `server/internal/livekit/ingress.go` | stream stop, broadcaster leave | Tear down ingress |
+| `RoomServiceClient.MuteParticipantTrack` | `server/internal/livekit/roomservice.go` | `RoomService.MuteParticipant` | Mute/unmute a participant's microphone track |
+| `RoomServiceClient.UpdateParticipantMetadata` | `server/internal/livekit/roomservice.go` | `RoomService.MuteParticipant` | Mirror `muted_by_owner` |
+| `webhook.ReceiveWebhookEvent` | `server/cmd/server/main.go` | LiveKit Server | Verify and decode `ingress_ended` |
+| `livekit-client` Room API | `web/src/hooks/useLiveKitRoom.ts`, `web/src/hooks/useChat.ts`, `web/src/hooks/useVoiceChat.ts` | SPA | Connect, subscribe tracks, send chat, mic control |
+
+
+### Naming and Data Conventions
+
+| Concept | Value |
+| --- | --- |
+| LiveKit room name | Corvoicer `room_id` (UUID) |
+| Participant identity | `participant_session_id` (UUID) |
+| Participant name | `display_name` |
+| Stream ingress identity | `stream:<room_id>` |
+| Stream ingress name | `stream-<room_id>` |
+| Stream ingress participant name | `Stream` |
+| Ingress input | `IngressInput_WHIP_INPUT` |
+| Ingress transcoding | `BypassTranscoding: true` (`enable_transcoding: false` in `deploy/config/ingress.yaml`) |
+| Participant metadata | JSON `{"muted_by_owner": <bool>}` |
+| Stream track sources | Video/Audio from identity `stream:*` |
+| Voice track source | `Track.Source.Microphone` from `participant_session_id` identities |
+
+## Initialization
+
+- `server/cmd/server/main.go` builds `lk.NewTokenService(key, secret, host)`, `lk.NewIngressService(host, key, secret)` and `lk.NewRoomServiceClient(host, key, secret)` from `LIVEKIT_HOST`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`.
+- The webhook handler gets `auth.NewSimpleKeyProvider(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret)` for signature verification.
+- Browser connection: `useLiveKitRoom` connects to `wss://<host>/livekit` when the page is `https:`, otherwise to the server-provided `livekit_url`, using the `livekit_token` returned by create/join/rejoin.
+- `livekit-client` `Room` is configured with `audioCaptureDefaults {noiseSuppression, echoCancellation, autoGainControl:true}`, `adaptiveStream: true`, `dynacast: true`.
+
+## Data Flow Across Boundary
+
+### Control API -> LiveKit (server side)
+
+- Join/create/rejoin: JWT `SetIdentity(participant_session_id)`, `SetName(displayName)`, `SetValidFor(time.Hour)`, `VideoGrant{RoomJoin:true, Room:roomID}`.
+- Stream start: `CreateIngressRequest{InputType: WHIP_INPUT, Name:"stream-<room>", RoomName: roomID, ParticipantIdentity:"stream:<room>", ParticipantName:"Stream", BypassTranscoding:true}` -> `{IngressId, StreamKey, Url}`; returned to the browser as `whip_bearer_token` and `whip_url` (or `WHIP_BASE_URL`).
+- Mute: `ListParticipants` -> find identity -> find track with `Source == MICROPHONE` -> `MutePublishedTrack(room, identity, trackSid, muted)` -> `UpdateParticipant(metadata JSON)`.
+- Webhook: LiveKit sends `ingress_ended`; handler checks signature, requires `event.Event == "ingress_ended"`, `ingress.ParticipantIdentity` prefixed `stream:`, looks up the stream by `ingress.IngressId` (`ended_at IS NULL`), then ends the stream and clears `rooms.active_stream_session_id`.
+
+### LiveKit -> Browser (client side)
+
+| Event | Effect in SPA |
+| --- | --- |
+| `TrackSubscribed` (identity `stream:*`) | video -> `streamTrack`, audio -> `streamAudioTrack` |
+| `TrackSubscribed` (mic, non-stream) | attach remote audio element for voice |
+| `ParticipantConnected` (`stream:*`) | if stream state is `AWAITING_STREAM` or `IDLE`, set `LIVE` |
+| `ParticipantDisconnected` (`stream:*`) | if state is `LIVE`/`AWAITING_STREAM` and not `STOPPING`, set `FAILED` |
+| `ChatMessage` | add message (skip own identity) |
+| `ParticipantMetadataChanged` | parse `muted_by_owner`, update participant store, force mic off |
+| `ActiveSpeakersChanged` | update speaking indicators |
+| `Reconnecting` / `Reconnected` | set/clear `reconnecting` in room store |
+| `Disconnected` | clear tracks, participants, reconnecting |
+
+### Browser -> LiveKit
+
+- `localParticipant.setMicrophoneEnabled(bool)` publishes the microphone track.
+- `localParticipant.sendChatMessage(text)` sends chat over the data channel.
+- `localParticipant.sendChatMessage` is not used for history; history comes from the Control API.
+
+## Error Propagation
+
+- SDK errors are wrapped with `fmt.Errorf("<action>: %w", err)` in `internal/livekit` and `internal/service`.
+- Stream start failures after ingress creation trigger compensation (delete ingress, end orphaned stream row).
+- Mute: a LiveKit failure rolls back `muted_by_owner` in SQLite before returning an error.
+- Webhook: signature or decode failure is logged and answered with `200` (no retries); cleanup failures are logged.
+- Client: `room.connect` failure is logged and leaves the room unconnected; state transitions are driven by LiveKit events, not errors thrown to the UI.
+
+## Breaking Change Checklist
+
+- Change room name or participant identity -> update `useLiveKitRoom` detection, `TokenService`, `IngressService`, and `docs`/specs.
+- Change the `stream:` identity prefix -> update ingress creation, webhook filter, client detection, `Participant` handling in `useLiveKitRoom`.
+- Change the metadata JSON shape (`muted_by_owner`) -> update `RoomService.MuteParticipant`, `useLiveKitRoom`, `useVoiceChat`, `participantStore`, `Participants`.
+- Change the JWT grant/validity -> re-check `useLiveKitRoom` connection and `SECURITY.md` token rules.
+- Change `BypassTranscoding` or ingress input type -> update `server/internal/livekit/ingress.go`, `deploy/config/ingress.yaml`, and the streaming spec.
+- Change webhook event handling or path -> update `server/cmd/server/main.go`, LiveKit webhook configuration, and the HTTP API contract.
+- Change track sources (microphone/video) -> update `useLiveKitRoom`, `useVoiceChat`, `server/internal/livekit/roomservice.go` (mute lookup), and `VideoPanel`.

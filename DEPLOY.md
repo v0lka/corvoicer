@@ -49,6 +49,7 @@ Step-by-step guide for installing and configuring Corvoicer on a dedicated Linux
 
 - **Dedicated public IPv4 address** (NAT is not supported for the server), assigned **directly to the server's network interface**. LiveKit and Ingress advertise this address statically via `node_ip` and must not depend on STUN: providers may block outgoing UDP to STUN ports, which makes LiveKit crash-loop at startup (see [Troubleshooting](#19-troubleshooting)).
 - **Domain name** (e.g., `voice.example.com`) pointing to the server IP
+- **HTTPS reachability from the server itself** — LiveKit Server reports ingress lifecycle events to `https://YOUR_DOMAIN/api/v1/webhook/livekit` (section 8.2); without this webhook a dead OBS stream keeps the stream slot occupied
 
 ### Ports to be Used
 
@@ -247,16 +248,18 @@ Ingress does not have pre-built binaries. Must be built from source.
 
 ### 5.1. Install Go
 
+Go is used to build both LiveKit Ingress (this section) and the Corvoicer server (section 6.5). `server/go.mod` requires Go **1.25** (`go 1.25.7`), so install 1.25.7 or newer.
+
 ```bash
-# Download Go (replace version with current)
+# Download Go (replace version with current; use linux-arm64 on aarch64)
 cd /tmp
-wget https://go.dev/dl/go1.23.4.linux-amd64.tar.gz
+wget https://go.dev/dl/go1.25.7.linux-amd64.tar.gz
 
 # Remove previous version (if exists)
 rm -rf /usr/local/go
 
 # Install
-tar -C /usr/local -xzf go1.23.4.linux-amd64.tar.gz
+tar -C /usr/local -xzf go1.25.7.linux-amd64.tar.gz
 
 # Add to PATH
 echo 'export PATH=$PATH:/usr/local/go/bin' >> /etc/profile.d/go.sh
@@ -269,7 +272,7 @@ go version
 Expected output:
 
 ```
-go version go1.23.4 linux/amd64
+go version go1.25.7 linux/amd64
 ```
 
 ### 5.2. Set GOPATH
@@ -363,11 +366,11 @@ npm --version
 
 ```bash
 cd /opt
-git clone https://github.com/YOUR_ORG/corvoicer.git
+git clone https://github.com/v0lka/corvoicer.git
 cd corvoicer
 ```
 
-Replace `YOUR_ORG/corvoicer` with your actual repository URL.
+The upstream repository is `v0lka/corvoicer`; replace the URL with your fork if you deploy your own copy.
 
 ### 6.3. Build Frontend
 
@@ -392,12 +395,14 @@ rm -rf /opt/corvoicer/server/cmd/server/dist/*
 cp -r /opt/corvoicer/web/dist/* /opt/corvoicer/server/cmd/server/dist/
 ```
 
+`server/cmd/server/dist` is git-ignored and embedded with `//go:embed all:dist`, so it must not be empty before the next step — `go build` fails with `pattern all:dist: no matching files found` otherwise.
+
 ### 6.5. Build Backend Server
 
 ```bash
 cd /opt/corvoicer/server
 
-# Build
+# Build (requires Go 1.25+, see section 5.1)
 go build -o /opt/corvoicer/server-bin ./cmd/server/
 
 # Set permissions
@@ -558,6 +563,17 @@ ingress:
 keys:
   <LIVEKIT_API_KEY>: "<LIVEKIT_API_SECRET>"
 
+# Webhook: REQUIRED. Corvoicer exposes POST /api/v1/webhook/livekit, which
+# handles ingress_ended events (OBS crash, network loss) and frees the stream
+# slot so the broadcaster can start a new stream. Without this block a dead
+# stream keeps the slot occupied until the room expires or the broadcaster
+# leaves. api_key must be one of the keys above; the request signature is
+# verified with the matching secret.
+webhook:
+  api_key: <LIVEKIT_API_KEY>
+  urls:
+    - https://YOUR_DOMAIN/api/v1/webhook/livekit
+
 # Logging
 logging:
   level: info
@@ -585,6 +601,15 @@ Then the `keys` section will be:
 ```yaml
 keys:
   corvoicer_prod: "kF2x9vBzN3mQ8pR5tY7wE1aD4gJ6hL0S9uI2oP5qW8e="
+```
+
+And the `webhook` section:
+
+```yaml
+webhook:
+  api_key: corvoicer_prod
+  urls:
+    - https://voice.example.com/api/v1/webhook/livekit
 ```
 
 And the `ingress` section:
@@ -720,6 +745,14 @@ Corvoicer is configured via environment variables. Values are set in the systemd
 | `ROOM_DEFAULT_TTL`    | `24h`                             | Room lifetime                         |
 | `LOG_LEVEL`           | `info`                            | Log level                             |
 
+Notes:
+
+- `INVITE_TOKEN_SECRET` must be at least 32 bytes and `ADMIN_TOKEN` at least 8 characters; the server exits at startup if either is missing or too short, or if `ROOM_DEFAULT_TTL` is not a valid Go duration.
+- `WHIP_BASE_URL` is optional: when unset, the WHIP URL returned by LiveKit Ingress is used.
+- `TLS_CERT_PATH`/`TLS_KEY_PATH` are not used in this setup — TLS terminates at Nginx (section 12).
+- Not configurable by environment (constants in the server): max 16 participants per room, chat retention 30 days, max 5000 chat messages per room.
+- Schema migrations are embedded in the binary and applied automatically on startup; no separate migration step is required when deploying a new version (section 18).
+
 ---
 
 ## 11. systemd Services Setup
@@ -812,7 +845,7 @@ Content (replace `<...>` with your values):
 ```ini
 [Unit]
 Description=Corvoicer Control API
-Documentation=https://github.com/YOUR_ORG/corvoicer
+Documentation=https://github.com/v0lka/corvoicer
 After=network.target livekit.service livekit-ingress.service
 Requires=livekit.service
 
@@ -1026,6 +1059,8 @@ rm -f /etc/nginx/sites-enabled/default
 ```
 
 Configuration references SSL certificates that will be created in section 13.
+
+The LiveKit webhook path `/api/v1/webhook/livekit` is already covered by `location /` (proxied to `corvoicer_api`), so LiveKit can reach it at `https://YOUR_DOMAIN/api/v1/webhook/livekit` from section 8.2.
 
 ### 12.5. Create Directory for Certbot
 
@@ -1331,7 +1366,23 @@ In OBS:
 1. Settings → Stream
 2. Service: WHIP
 3. Server: `https://YOUR_DOMAIN/whip`
-4. Bearer Token: (get via API)
+4. Bearer Token: the `whip_bearer_token` returned by `POST /api/v1/rooms/{room_id}/stream/start`
+
+### 16.6. Check the LiveKit Webhook Endpoint
+
+The webhook handler always answers `200`, even for an unsigned request (signature/decoding failures are logged and ignored):
+
+```bash
+curl -i -X POST https://YOUR_DOMAIN/api/v1/webhook/livekit
+```
+
+Expect `HTTP/2 200`. To confirm the whole chain, start a stream, kill OBS, and check that the slot is freed:
+
+```bash
+journalctl -u corvoicer -f | grep webhook
+```
+
+A line `webhook: cleaned up dead stream` means LiveKit delivered `ingress_ended` and the slot was released. If nothing appears, re-check the `webhook:` block in `/etc/livekit/config.yaml` (section 8.2) and see troubleshooting 19.10.
 
 ---
 
@@ -1438,6 +1489,8 @@ go build -o /opt/corvoicer/server-bin ./cmd/server/
 ```bash
 systemctl restart corvoicer
 ```
+
+Schema migrations embedded in the rebuilt binary are applied automatically during startup (`schema_migrations` records applied versions), so old databases are upgraded in place — back up the database first (section 17).
 
 ### 18.6. Verify
 
@@ -1585,6 +1638,41 @@ Restart `livekit-ingress` and verify that a WHIP answer contains only IPv4 candi
 
 **Fix:** set `rtc_config.node_ip: <SERVER_PUBLIC_IP>` (section 9.2), restart `livekit-ingress`. WHIP should answer `201` in well under a second, with host candidates for the public IP in the SDP answer.
 
+### 19.10. Stream Slot Stays Occupied After OBS Stops
+
+**Symptom:** the broadcaster cannot start a new stream — `409 STREAM_SLOT_OCCUPIED` — although OBS is closed; the room still reports an active stream.
+
+**Cause:** the stream slot is released by `stream/stop`, by the broadcaster leaving, or by the LiveKit `ingress_ended` webhook. If the webhook is not configured (or LiveKit cannot reach it), an OBS crash or network loss leaves the slot occupied until the room expires or the broadcaster leaves.
+
+**Check:**
+
+```bash
+# server side
+journalctl -u corvoicer -f | grep webhook
+# livekit -> corvoicer delivery
+journalctl -u livekit -f | grep -i webhook
+# webhook block present in the LiveKit config
+grep -A4 '^webhook:' /etc/livekit/config.yaml
+```
+
+**Fix:** add the `webhook:` block from section 8.2 (with `api_key` matching an entry in `keys:` and `urls: ["https://YOUR_DOMAIN/api/v1/webhook/livekit"]`), restart `livekit`, and verify with section 16.6.
+
+### 19.11. Corvoicer Exits at Startup With a Config Error
+
+**Symptom:** the unit restarts repeatedly and the journal shows one of:
+
+```
+INVITE_TOKEN_SECRET is required
+INVITE_TOKEN_SECRET must be at least 32 bytes
+ADMIN_TOKEN is required
+ADMIN_TOKEN must be at least 8 characters
+invalid ROOM_DEFAULT_TTL "..."
+```
+
+**Cause:** the server validates its configuration in `config.Load` and refuses to start on a missing/too-short secret or an unparsable duration.
+
+**Fix:** correct the `Environment=` lines in `/etc/systemd/system/corvoicer.service` (section 11.3): both secrets are mandatory, the invite secret needs ≥ 32 bytes and the admin token ≥ 8 characters, and `ROOM_DEFAULT_TTL` must be a Go duration such as `24h`. Then `systemctl daemon-reload && systemctl restart corvoicer`.
+
 ---
 
 ## Checklist
@@ -1593,6 +1681,7 @@ After completing all steps, verify:
 
 - [ ] All services running: `systemctl status redis-server livekit livekit-ingress corvoicer nginx`
 - [ ] Health endpoint responds: `curl https://YOUR_DOMAIN/health`
+- [ ] LiveKit `webhook:` points at `https://YOUR_DOMAIN/api/v1/webhook/livekit` and responds `200` (section 16.6)
 - [ ] HTTPS works: browser shows no certificate warnings
 - [ ] Autostart enabled: `systemctl is-enabled redis-server livekit livekit-ingress corvoicer nginx`
 - [ ] Firewall active: `ufw status`

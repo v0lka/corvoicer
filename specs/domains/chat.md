@@ -1,0 +1,92 @@
+# Chat
+
+## Purpose
+
+Provides room text chat: real-time delivery between connected participants via LiveKit's chat API, historical persistence in SQLite through the Control API, and retention limits.
+
+## Key Files
+
+- `web/src/hooks/useChat.ts` — send via LiveKit, receive `RoomEvent.ChatMessage`, load history
+- `web/src/stores/chatStore.ts` — message list, dedupe, `not_persisted` reconciliation
+- `web/src/components/ChatPanel.tsx` — chat UI (emoji picker, autoscroll)
+- `web/src/App.tsx` — `handleSendChat` (send + persist)
+- `web/src/services/api.ts` — `sendChatMessage`, `getChatHistory`
+- `server/internal/service/message.go` — `MessageService.SendMessage`, `GetHistory`
+- `server/internal/api/handlers/messages.go` — message handlers
+- `server/internal/domain/message.go` — `ChatMessage` entity
+- `server/internal/repository/sqlite/messages.go` — message SQL, dedupe, retention
+- `web/src/utils/sounds.ts` — notification sounds (join, leave, new chat message)
+- `server/internal/repository/sqlite/cleanup.go` — periodic retention cleanup
+
+## Core Types
+
+- `domain.ChatMessage` — `server/internal/domain/message.go`.
+- `ChatMessage` (wire type) — `web/src/types/index.ts`; pinned to `messageItem` by `TestWireTypesMatchTS` (handlers suite).
+
+## Flow
+
+```
+Send:
+  ChatPanel -> App.handleSendChat
+    1. useChat.sendMessage(text)
+         clientMessageId = crypto.randomUUID()
+         add optimistic local message { not_persisted: true }
+         room.localParticipant.sendChatMessage(text)  -> other participants (RoomEvent.ChatMessage)
+    2. POST /api/v1/rooms/{room_id}/messages
+         {participant_session_id, client_message_id, text}
+         -> MessageService.SendMessage:
+              validate text 1..2000 characters (UTF-8 runes)
+              require the participant exists, belongs to this room, and is active (left_at IS NULL)
+              INSERT chat_messages (UNIQUE(room_id, client_message_id))
+              if count > 5000: delete oldest keeping newest 5000
+              return {message_id, persisted_at}
+    3. chatStore.markPersisted(clientMessageId)  // clears not_persisted
+
+Receive (real-time):
+  RoomEvent.ChatMessage -> skip own identity -> addMessage (dedupe by client_message_id) -> playChatSound()
+
+History:
+  On CONNECTED -> useChat.loadHistory
+     GET /api/v1/rooms/{room_id}/messages (limit default/max 100, optional ?before=<message_id>)
+     server returns ORDER BY created_at DESC, joined with participant display_name
+     chatStore.loadMessages reverses to chronological order
+```
+
+## Invariants
+
+- Real-time delivery uses LiveKit's built-in chat API; persistence uses the Control API.
+- Each outgoing message carries a `client_message_id` (UUID) that is unique per room — `TestChatMessageUniquePerRoom` (sqlite suite).
+- Message text is 1–2000 characters counted as UTF-8 runes — `TestSendMessageCountsCharactersNotBytes` (service suite).
+- A message can only be persisted by an existing, active participant of that room — `TestSendMessageRejectsParticipantFromOtherRoom`, `TestSendMessageRejectsInactiveParticipant`, `TestSendMessageAllowsActiveParticipantOfRoom` (service suite).
+- History is returned newest-first by the server (max 100 per page) and rendered oldest-first by the client.
+- The client deduplicates messages by `client_message_id` and clears `not_persisted` only after the persist API succeeds.
+- If persistence fails, the message remains delivered in real time and is marked `not_persisted` in the UI (`*`).
+- Per-room message count is capped at 5000 by deleting the oldest messages after insert.
+- Messages older than 30 days are deleted by the cleanup job (every 5 minutes).
+- History responses include `display_name` resolved from `participant_sessions`.
+
+## Configuration
+
+| Parameter | Source | Default | Notes |
+| --- | --- | --- | --- |
+| `ChatMaxPerRoom` | constant in `config.Load` | `5000` | Enforced after each insert |
+| `ChatRetentionDays` | constant in `config.Load` | `30` | Deleted by cleanup job |
+| history page limit | `MessageService.GetHistory` / handler | `100` (max 100) | Query param `limit` |
+| message max length | `MessageService.SendMessage` | `2000` | Validation |
+| cleanup interval | `server/cmd/server/main.go` | `5m` | `CleanupRunner.Start` |
+
+The two `config.Load` constants are enforced by `TestConfigConstants` (config suite); the text-length limit by `TestSendMessageCountsCharactersNotBytes` (service suite).
+
+## Extension Points
+
+- Add message fields (e.g. reactions) via a migration on `chat_messages` and matching structs on both sides.
+- Add server-side search by extending `MessageRepository` and `MessageService`.
+- Adjust retention limits by changing the `config.Load` constants (expose as env vars if operational tuning is needed).
+- Add UI features in `ChatPanel` without changing transport: all sends still go through `App.handleSendChat`.
+
+## Related Specs
+
+- [HTTP API](../contracts/http-api.md) — message endpoints
+- [Persistence](../contracts/persistence.md) — `chat_messages` schema and retention
+- [Data Flow](../architecture/data-flow.md) — chat flow overview
+- [ADR-003](../decisions/003-sqlite-single-node.md) — SQLite persistence

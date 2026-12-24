@@ -6,8 +6,10 @@
 .env.*
 !.env.example
 
-# Database files
+# Database files (SQLite runs in WAL mode — see internal/repository/sqlite/connection.go)
 *.db
+*.db-wal
+*.db-shm
 *.db-journal
 
 # IDE

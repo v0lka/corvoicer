@@ -1,0 +1,70 @@
+# Participants
+
+## Purpose
+
+The Participants domain manages participant sessions within a room: who joined, their role (`owner` or `member`), whether they have left, their owner-mute state, and their LiveKit identity. A participant session is the bearer credential used for all post-join actions.
+
+## Key Files
+
+- `server/internal/domain/participant.go` — `ParticipantSession` entity
+- `server/internal/service/room.go` — session creation (join), clearing `left_at` (rejoin), setting `left_at` (leave), `MuteParticipant`
+- `server/internal/api/handlers/rooms.go` — join / rejoin / leave / mute handlers
+- `server/internal/repository/sqlite/participants.go` — participant SQL
+- `server/internal/livekit/roomservice.go` — LiveKit mute + metadata update
+- `web/src/stores/participantStore.ts` — client participant list state
+- `web/src/hooks/useLiveKitRoom.ts` — LiveKit participant events, metadata, speaking, sounds
+
+## Core Types
+
+- `domain.ParticipantSession` — `server/internal/domain/participant.go`.
+- `Participant` (client list entry) — `web/src/stores/participantStore.ts`.
+
+## Flow
+
+```
+Create room -> INSERT participant_sessions(role='owner', left_at=NULL)
+Join        -> INSERT participant_sessions(role='member', left_at=NULL, muted_by_owner=0)
+              -> LiveKit token identity = participant_session_id, name = display_name
+Rejoin      -> clear left_at (participant is active again)
+Leave       -> set left_at = now
+```
+
+In the LiveKit room, the client tracks participants from LiveKit events:
+
+- `ParticipantConnected` / `ParticipantDisconnected` -> add/remove non-`stream:` participants in `participantStore`; join/leave sounds for non-`stream:` identities.
+- `ActiveSpeakersChanged` -> `updateSpeaking`.
+- `ParticipantMetadataChanged` -> parse `{"muted_by_owner": bool}` into the store.
+- The ingress participant identity starts with `stream:` and is excluded from voice/join/leave handling and from `participantStore` (it is not shown in the participants list).
+
+Participant list is sorted local-first, then alphabetically by display name.
+
+## Invariants
+
+- `participant_session_id` is the participant's identity in LiveKit and the credential for rejoin, leave, stream and chat calls.
+- A participant has exactly one role, `owner` or `member`; only the creator is `owner` — `TestCreateRoomInitialState` (service suite).
+- A participant is active while `left_at IS NULL`; room capacity counts only active participants — `TestJoinRoomRejectsFullRoom` (service suite).
+- Display names are 1–50 characters (validated at create/join).
+- `muted_by_owner` is persisted (`participant_sessions.muted_by_owner`, default 0 — `TestMutedByOwnerDefaultsToZero`, sqlite suite) and mirrored into LiveKit participant metadata — `TestMuteMirrorsMetadata` (service suite).
+- The `stream:<room_id>` participant is an ingress identity, not a user participant.
+
+## Configuration
+
+| Parameter | Source | Default | Notes |
+| --- | --- | --- | --- |
+| `RoomMaxParticipants` | constant in `config.Load` | `16` | Cap on active participants per room |
+| display name length | validation in handlers | 1–50 chars | Applies to owner and member |
+
+The cap is enforced by `TestConfigConstants` (config suite).
+
+## Extension Points
+
+- Add participant attributes via a migration on `participant_sessions` and a matching field on `domain.ParticipantSession`.
+- Extend the metadata JSON (`web/src/hooks/useLiveKitRoom.ts` / `RoomService.MuteParticipant`) for new per-participant flags.
+- New owner-only actions belong in `RoomService` with an ownership check.
+
+## Related Specs
+
+- [Moderation](moderation.md) — owner mute/unmute controls
+- [Rooms](../rooms/README.md) — session creation, leave, rejoin
+- [Voice](../voice.md) — microphone state and owner-mute enforcement on the client
+- [LiveKit Contract](../../contracts/livekit.md) — identity and metadata conventions

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
@@ -13,11 +14,12 @@ import (
 
 type MessageService struct {
 	messages     repository.MessageRepository
+	participants repository.ParticipantRepository
 	maxPerRoom   int
 }
 
-func NewMessageService(messages repository.MessageRepository, maxPerRoom int) *MessageService {
-	return &MessageService{messages: messages, maxPerRoom: maxPerRoom}
+func NewMessageService(messages repository.MessageRepository, participants repository.ParticipantRepository, maxPerRoom int) *MessageService {
+	return &MessageService{messages: messages, participants: participants, maxPerRoom: maxPerRoom}
 }
 
 type SendMessageResult struct {
@@ -26,8 +28,17 @@ type SendMessageResult struct {
 }
 
 func (s *MessageService) SendMessage(ctx context.Context, roomID, participantSessionID, clientMessageID, text string) (*SendMessageResult, error) {
-	if text == "" || len(text) > 2000 {
+	if text == "" || utf8.RuneCountInString(text) > 2000 {
 		return nil, fmt.Errorf("message text must be 1-2000 characters")
+	}
+
+	// The sender must be a participant of this room and still active.
+	participant, err := s.participants.GetByID(ctx, participantSessionID)
+	if err != nil {
+		return nil, fmt.Errorf("get participant: %w", err)
+	}
+	if participant.RoomID != roomID || participant.LeftAt != nil {
+		return nil, domain.ErrParticipantNotFound
 	}
 
 	now := time.Now().UTC()
