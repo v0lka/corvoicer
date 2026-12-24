@@ -25,6 +25,18 @@ export function useLiveKitRoom(
   const roomRef = useRef<Room | null>(null)
   const [streamTrack, setStreamTrack] = useState<RemoteTrack | null>(null)
   const [streamAudioTrack, setStreamAudioTrack] = useState<RemoteTrack | null>(null)
+  // Latest stream tracks kept in refs so the LiveKit event handlers registered
+  // once inside connect() can compare against them without stale closures.
+  const streamTrackRef = useRef<RemoteTrack | null>(null)
+  const streamAudioTrackRef = useRef<RemoteTrack | null>(null)
+  const updateStreamTrack = useCallback((track: RemoteTrack | null) => {
+    streamTrackRef.current = track
+    setStreamTrack(track)
+  }, [])
+  const updateStreamAudioTrack = useCallback((track: RemoteTrack | null) => {
+    streamAudioTrackRef.current = track
+    setStreamAudioTrack(track)
+  }, [])
   const [connected, setConnected] = useState(false)
   // Store remote participant voice audio elements
   const voiceAudioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map())
@@ -66,7 +78,7 @@ export function useLiveKitRoom(
     roomRef.current = room
 
     room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) => {
-      console.log('[LiveKit] TrackSubscribed:', {
+      logger.debug('[LiveKit] TrackSubscribed:', {
         participantIdentity: participant.identity,
         trackKind: track.kind,
         trackSource: pub.source,
@@ -75,11 +87,11 @@ export function useLiveKitRoom(
       if (participant.identity.startsWith('stream:')) {
         // Handle OBS stream tracks (ingress)
         if (track.kind === Track.Kind.Video) {
-          console.log('[LiveKit] Setting stream video track')
-          setStreamTrack(track)
+          logger.debug('[LiveKit] Setting stream video track')
+          updateStreamTrack(track)
         } else if (track.kind === Track.Kind.Audio) {
-          console.log('[LiveKit] Setting stream audio track')
-          setStreamAudioTrack(track)
+          logger.debug('[LiveKit] Setting stream audio track')
+          updateStreamAudioTrack(track)
         }
       } else if (track.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone) {
         // Handle voice chat audio from other participants
@@ -90,10 +102,10 @@ export function useLiveKitRoom(
     })
 
     room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) => {
-      if (track === streamTrack) {
-        setStreamTrack(null)
-      } else if (track === streamAudioTrack) {
-        setStreamAudioTrack(null)
+      if (track === streamTrackRef.current) {
+        updateStreamTrack(null)
+      } else if (track === streamAudioTrackRef.current) {
+        updateStreamAudioTrack(null)
       } else if (track.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone && !participant.identity.startsWith('stream:')) {
         // Clean up voice audio element
         const audioEl = voiceAudioElementsRef.current.get(participant.identity)
@@ -114,8 +126,8 @@ export function useLiveKitRoom(
 
     room.on(RoomEvent.Disconnected, () => {
       setConnected(false)
-      setStreamTrack(null)
-      setStreamAudioTrack(null)
+      updateStreamTrack(null)
+      updateStreamAudioTrack(null)
       setReconnecting(false)
       resetParticipants()
       // Clean up all voice audio elements
@@ -142,7 +154,7 @@ export function useLiveKitRoom(
     }
 
     room.on(RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
-      console.log('[LiveKit] ParticipantConnected:', participant.identity)
+      logger.debug('[LiveKit] ParticipantConnected:', participant.identity)
       const isStreamParticipant = participant.identity.startsWith('stream:')
 
       if (!isStreamParticipant) {
@@ -157,7 +169,7 @@ export function useLiveKitRoom(
 
       // Detect ingress participant joining -> stream is LIVE
       if (participant.identity.startsWith('stream:')) {
-        console.log('[LiveKit] Stream participant detected, checking tracks:',
+        logger.debug('[LiveKit] Stream participant detected, checking tracks:',
           Array.from(participant.trackPublications.values()).map(pub => ({
             kind: pub.kind,
             source: pub.source,
@@ -173,7 +185,7 @@ export function useLiveKitRoom(
     })
 
     room.on(RoomEvent.ParticipantMetadataChanged, (metadata: string | undefined, participant: Participant) => {
-      console.log('[LiveKit] ParticipantMetadataChanged:', participant.identity, metadata)
+      logger.debug('[LiveKit] ParticipantMetadataChanged:', participant.identity, metadata)
       const meta = parseParticipantMetadata(metadata)
       const mutedByOwner = meta.muted_by_owner ?? false
       useParticipantStore.getState().setMutedByOwner(participant.identity, mutedByOwner)
@@ -210,7 +222,7 @@ export function useLiveKitRoom(
 
     try {
       await room.connect(getLiveKitUrl(params.url), params.token)
-      console.log('[LiveKit] Connected to room, remote participants:',
+      logger.debug('[LiveKit] Connected to room, remote participants:',
         Array.from(room.remoteParticipants.values()).map(p => p.identity)
       )
       setConnected(true)
@@ -232,8 +244,8 @@ export function useLiveKitRoom(
       // Check if ingress participant is already in the room with tracks
       for (const p of room.remoteParticipants.values()) {
         if (p.identity.startsWith('stream:')) {
-          console.log('[LiveKit] Found existing stream participant:', p.identity)
-          console.log('[LiveKit] Track publications:',
+          logger.debug('[LiveKit] Found existing stream participant:', p.identity)
+          logger.debug('[LiveKit] Track publications:',
             Array.from(p.trackPublications.values()).map(pub => ({
               trackSid: pub.trackSid,
               kind: pub.kind,
@@ -253,19 +265,19 @@ export function useLiveKitRoom(
             if (pub.track) {
               const track = pub.track as RemoteTrack
               if (track.kind === Track.Kind.Video) {
-                setStreamTrack(track)
+                updateStreamTrack(track)
               } else if (track.kind === Track.Kind.Audio) {
-                setStreamAudioTrack(track)
+                updateStreamAudioTrack(track)
               }
             }
           })
 
           // Also set up listener for tracks that might subscribe later
-          p.on('trackSubscribed', (track: RemoteTrack, pub: RemoteTrackPublication) => {
+          p.on('trackSubscribed', (track: RemoteTrack) => {
             if (track.kind === Track.Kind.Video) {
-              setStreamTrack(track)
+              updateStreamTrack(track)
             } else if (track.kind === Track.Kind.Audio) {
-              setStreamAudioTrack(track)
+              updateStreamAudioTrack(track)
             }
           })
 
@@ -276,18 +288,18 @@ export function useLiveKitRoom(
       logger.error('LiveKit connect failed:', err)
       roomRef.current = null
     }
-  }, [params, setReconnecting, participantToStored, setParticipants, addParticipant, removeParticipant, updateSpeaking, resetParticipants])
+  }, [params, setReconnecting, participantToStored, setParticipants, addParticipant, removeParticipant, updateSpeaking, resetParticipants, audioProcessing.noiseSuppression, audioProcessing.echoCancellation, updateStreamTrack, updateStreamAudioTrack])
 
   const disconnect = useCallback(() => {
     if (roomRef.current) {
       roomRef.current.disconnect()
       roomRef.current = null
       setConnected(false)
-      setStreamTrack(null)
+      updateStreamTrack(null)
       setReconnecting(false)
       resetParticipants()
     }
-  }, [setReconnecting, resetParticipants])
+  }, [setReconnecting, resetParticipants, updateStreamTrack])
 
   useEffect(() => {
     if (roomState === 'CONNECTED' && params && !roomRef.current) {

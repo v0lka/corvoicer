@@ -203,13 +203,13 @@ openssl rand -base64 32   # LIVEKIT_API_KEY / LIVEKIT_API_SECRET
 
 ### Dependency Management
 
-**Go (`server/go.mod`):** 4 direct dependencies and 75 indirect requirements in `go.mod`; `go list -m all` resolves 148 modules in the full build list. `go.sum` provides checksum verification.
+**Go (`server/go.mod`):** 4 direct dependencies and 79 indirect requirements in `go.mod`; `go list -m all` resolves 219 modules in the full build list. `go.sum` provides checksum verification.
 
 Direct dependencies:
 
 - `github.com/google/uuid` v1.6.0 — UUID generation
-- `github.com/livekit/protocol` v1.9.7 — LiveKit protocol definitions
-- `github.com/livekit/server-sdk-go` v1.1.8 — LiveKit server SDK
+- `github.com/livekit/protocol` v1.56.0 — LiveKit protocol definitions
+- `github.com/livekit/server-sdk-go/v2` v2.20.1 — LiveKit server SDK
 - `modernc.org/sqlite` v1.46.1 — Pure-Go SQLite driver
 
 **npm (`web/package.json`):** 6 direct dependencies (React, LiveKit client, Zustand, emoji-mart) + Vite/TypeScript/Tailwind toolchain devDependencies. `package-lock.json` provides version pinning.

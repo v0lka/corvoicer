@@ -43,7 +43,7 @@ Participant list is sorted local-first, then alphabetically by display name.
 - `participant_session_id` is the participant's identity in LiveKit and the credential for rejoin, leave, stream and chat calls.
 - A participant has exactly one role, `owner` or `member`; only the creator is `owner` — `TestCreateRoomInitialState` (service suite).
 - A participant is active while `left_at IS NULL`; room capacity counts only active participants — `TestJoinRoomRejectsFullRoom` (service suite).
-- Display names are 1–50 characters (validated at create/join).
+- Display names are 1–50 UTF-8 runes, validated at create/join before any service call — `TestCreateRoomDisplayNameLengthCountsRunes`, `TestJoinRoomDisplayNameLengthCountsRunes` (handlers suite).
 - `muted_by_owner` is persisted (`participant_sessions.muted_by_owner`, default 0 — `TestMutedByOwnerDefaultsToZero`, sqlite suite) and mirrored into LiveKit participant metadata — `TestMuteMirrorsMetadata` (service suite).
 - The `stream:<room_id>` participant is an ingress identity, not a user participant.
 
@@ -52,7 +52,7 @@ Participant list is sorted local-first, then alphabetically by display name.
 | Parameter | Source | Default | Notes |
 | --- | --- | --- | --- |
 | `RoomMaxParticipants` | constant in `config.Load` | `16` | Cap on active participants per room |
-| display name length | validation in handlers | 1–50 chars | Applies to owner and member |
+| display name length | validation in handlers | 1–50 UTF-8 runes | Applies to owner and member; counted with `utf8.RuneCountInString` |
 
 The cap is enforced by `TestConfigConstants` (config suite).
 

@@ -9,7 +9,7 @@ Provides room text chat: real-time delivery between connected participants via L
 - `web/src/hooks/useChat.ts` — send via LiveKit, receive `RoomEvent.ChatMessage`, load history
 - `web/src/stores/chatStore.ts` — message list, dedupe, `not_persisted` reconciliation
 - `web/src/components/ChatPanel.tsx` — chat UI (emoji picker, autoscroll)
-- `web/src/App.tsx` — `handleSendChat` (send + persist)
+- `web/src/hooks/useChatActions.ts` — `handleSendChat` (send + persist)
 - `web/src/services/api.ts` — `sendChatMessage`, `getChatHistory`
 - `server/internal/service/message.go` — `MessageService.SendMessage`, `GetHistory`
 - `server/internal/api/handlers/messages.go` — message handlers
@@ -27,7 +27,7 @@ Provides room text chat: real-time delivery between connected participants via L
 
 ```
 Send:
-  ChatPanel -> App.handleSendChat
+  ChatPanel -> onSend -> useChatActions.handleSendChat
     1. useChat.sendMessage(text)
          clientMessageId = crypto.randomUUID()
          add optimistic local message { not_persisted: true }
@@ -35,7 +35,8 @@ Send:
     2. POST /api/v1/rooms/{room_id}/messages
          {participant_session_id, client_message_id, text}
          -> MessageService.SendMessage:
-              validate text 1..2000 characters (UTF-8 runes)
+              validate text 1..2000 characters (UTF-8 runes); violations return
+              domain.ErrMessageEmpty / domain.ErrMessageTooLong -> 400 INVALID_MESSAGE
               require the participant exists, belongs to this room, and is active (left_at IS NULL)
               INSERT chat_messages (UNIQUE(room_id, client_message_id))
               if count > 5000: delete oldest keeping newest 5000
@@ -56,7 +57,7 @@ History:
 
 - Real-time delivery uses LiveKit's built-in chat API; persistence uses the Control API.
 - Each outgoing message carries a `client_message_id` (UUID) that is unique per room — `TestChatMessageUniquePerRoom` (sqlite suite).
-- Message text is 1–2000 characters counted as UTF-8 runes — `TestSendMessageCountsCharactersNotBytes` (service suite).
+- Message text is 1–2000 characters counted as UTF-8 runes — `TestSendMessageCountsCharactersNotBytes` (service suite). Out-of-range text fails with `domain.ErrMessageEmpty` or `domain.ErrMessageTooLong` and maps to `400 INVALID_MESSAGE` — `TestSendMessageRejectsOversizeTextWith400` (handlers suite).
 - A message can only be persisted by an existing, active participant of that room — `TestSendMessageRejectsParticipantFromOtherRoom`, `TestSendMessageRejectsInactiveParticipant`, `TestSendMessageAllowsActiveParticipantOfRoom` (service suite).
 - History is returned newest-first by the server (max 100 per page) and rendered oldest-first by the client.
 - The client deduplicates messages by `client_message_id` and clears `not_persisted` only after the persist API succeeds.
@@ -82,7 +83,7 @@ The two `config.Load` constants are enforced by `TestConfigConstants` (config su
 - Add message fields (e.g. reactions) via a migration on `chat_messages` and matching structs on both sides.
 - Add server-side search by extending `MessageRepository` and `MessageService`.
 - Adjust retention limits by changing the `config.Load` constants (expose as env vars if operational tuning is needed).
-- Add UI features in `ChatPanel` without changing transport: all sends still go through `App.handleSendChat`.
+- Add UI features in `ChatPanel` without changing transport: all sends still go through `useChatActions.handleSendChat` (wired as `onSend` in `App.tsx`).
 
 ## Related Specs
 

@@ -101,7 +101,7 @@ Client-side, `useLiveKitRoom` maps the `stream:<room_id>` participant appearing 
 
 ```
 Send:
-  ChatPanel -> App.handleSendChat
+  ChatPanel -> onSend -> useChatActions.handleSendChat
     1. useChat.sendMessage: optimistic local message (not_persisted: true), client_message_id = crypto.randomUUID()
     2. room.localParticipant.sendChatMessage(text)  ── LiveKit data channel ──► other participants (RoomEvent.ChatMessage)
     3. POST /api/v1/rooms/{id}/messages {participant_session_id, client_message_id, text}

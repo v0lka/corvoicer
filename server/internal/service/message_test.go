@@ -137,9 +137,27 @@ func TestSendMessageCountsCharactersNotBytes(t *testing.T) {
 		t.Fatalf("expected 2000-character message to be accepted, got %v", err)
 	}
 
-	// 2001 characters must be rejected.
+	// 2001 characters must be rejected with a typed domain error.
 	tooLong := strings.Repeat("я", 2001)
-	if _, err := svc.SendMessage(context.Background(), "room-a", "p1", "c2", tooLong); err == nil {
-		t.Fatal("expected 2001-character message to be rejected")
+	if _, err := svc.SendMessage(context.Background(), "room-a", "p1", "c2", tooLong); !errors.Is(err, domain.ErrMessageTooLong) {
+		t.Fatalf("expected ErrMessageTooLong for 2001-character message, got %v", err)
+	}
+	if len(msgs.created) != 1 {
+		t.Fatalf("expected only the valid message to be persisted, got %d", len(msgs.created))
+	}
+}
+
+func TestSendMessageRejectsEmptyText(t *testing.T) {
+	msgs := &fakeMessageRepo{}
+	participants := &fakeParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"p1": activeParticipant("p1", "room-a"),
+	}}
+	svc := NewMessageService(msgs, participants, 5000)
+
+	if _, err := svc.SendMessage(context.Background(), "room-a", "p1", "c1", ""); !errors.Is(err, domain.ErrMessageEmpty) {
+		t.Fatalf("expected ErrMessageEmpty, got %v", err)
+	}
+	if len(msgs.created) != 0 {
+		t.Fatalf("expected no message persisted, got %d", len(msgs.created))
 	}
 }

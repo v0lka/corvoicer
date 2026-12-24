@@ -28,7 +28,10 @@ export const useStreamStore = create<StreamStore>((set) => ({
   error: null,
   whipInfo: null,
   streamSessionId: null,
-  setState: (state) => set({ state, error: state === 'IDLE' ? null : undefined }),
+  // error is cleared only on IDLE (reset/stop) and on a new start attempt
+  // (PROVISIONING); every other transition keeps the last failure reason.
+  setState: (state) =>
+    set((s) => ({ state, error: state === 'IDLE' || state === 'PROVISIONING' ? null : s.error })),
   setError: (error) => set({ error }),
   setWhipInfo: (whipInfo) => {
     const { streamSessionId } = useStreamStore.getState()

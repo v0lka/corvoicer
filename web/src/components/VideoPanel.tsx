@@ -15,6 +15,8 @@ export function VideoPanel({ streamTrack, streamAudioTrack }: Props) {
     const saved = localStorage.getItem('corvoicer-volume')
     return saved ? parseFloat(saved) : 1.0
   })
+  // Latest volume without re-running the attach effects on every slider move.
+  const volumeRef = useRef(volume)
   const [audioBlocked, setAudioBlocked] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [isStreamPaused, setIsStreamPaused] = useState(false)
@@ -35,7 +37,7 @@ export function VideoPanel({ streamTrack, streamAudioTrack }: Props) {
       el.style.height = '100%'
       el.style.objectFit = 'contain'
       if (el instanceof HTMLVideoElement) {
-        el.volume = volume
+        el.volume = volumeRef.current
         // Disable native controls and context menu
         el.controls = false
         el.oncontextmenu = (e) => e.preventDefault()
@@ -59,7 +61,7 @@ export function VideoPanel({ streamTrack, streamAudioTrack }: Props) {
 
     const audioEl = streamAudioTrack.attach()
     if (audioEl instanceof HTMLAudioElement) {
-      audioEl.volume = volume
+      audioEl.volume = volumeRef.current
       audioEl.autoplay = true
       audioRef.current = audioEl
       // Add to DOM to ensure audio playback works reliably
@@ -105,6 +107,7 @@ export function VideoPanel({ streamTrack, streamAudioTrack }: Props) {
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = parseFloat(e.target.value)
     setVolume(val)
+    volumeRef.current = val
     localStorage.setItem('corvoicer-volume', val.toString())
 
     // Apply to existing video element

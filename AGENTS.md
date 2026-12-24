@@ -4,7 +4,7 @@ Guide for autonomous coding agents working in this repository.
 
 ## Repo Overview
 
-- `server/` — Go control API (`net/http` ServeMux, SQLite via `modernc.org/sqlite`, LiveKit SDKs, embedded SPA). Requires **Go 1.25+** (`server/go.mod` declares `go 1.25.7`).
+- `server/` — Go control API (`net/http` ServeMux, SQLite via `modernc.org/sqlite`, LiveKit SDKs, embedded SPA). Requires **Go 1.26+** (`server/go.mod` declares `go 1.26.8`).
 - `web/` — React 18 + TypeScript + Vite 6 + Tailwind 3 SPA (`zustand` stores, `livekit-client`).
 - `deploy/config/` — local dev configs: `livekit.yaml`, `ingress.yaml`.
 - `specs/` — specification tree (architecture, domain, contract, ADR documents). Start at `specs/INDEX.md`.
@@ -64,11 +64,12 @@ Run from `web/`:
 - Build (typecheck + build): `npm run build` (runs `tsc && vite build`)
 - Preview prod build: `npm run preview`
 - Typecheck only: `npx tsc --noEmit`
+- Lint: `npm run lint` (`eslint src`, flat config in `web/eslint.config.js`)
+- Tests: `npm test` (`vitest run`, jsdom + `@testing-library/react`, config in `web/vitest.config.ts`)
 
 Notes:
 
-- No dedicated lint/test scripts are defined in `web/package.json`.
-- Vite 6 requires Node `^18.0.0 || ^20.0.0 || >=22.0.0`; `DEPLOY.md` installs Node 22 LTS.
+- Vite 6 requires Node `^18.0.0 || ^20.0.0 || >=22.0.0`; the lint/test tooling (eslint 10, vitest 5, jsdom 31) requires Node `^22.13.0 || >=24`; CI runs Node 24, `DEPLOY.md` installs Node 22 LTS.
 - The Vite dev server only enables HTTPS when `web/.cert/cert.pem` and `web/.cert/key.pem` exist; otherwise it falls back to HTTP with a warning.
 
 ## Code Style Guidelines

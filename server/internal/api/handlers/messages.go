@@ -49,6 +49,14 @@ func (h *MessageHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 			api.WriteError(w, http.StatusNotFound, "PARTICIPANT_NOT_FOUND", "participant not found")
 			return
 		}
+		if errors.Is(err, domain.ErrMessageTooLong) {
+			api.WriteError(w, http.StatusBadRequest, "INVALID_MESSAGE", "message text must be 1-2000 characters")
+			return
+		}
+		if errors.Is(err, domain.ErrMessageEmpty) {
+			api.WriteError(w, http.StatusBadRequest, "INVALID_MESSAGE", "message text is empty")
+			return
+		}
 		api.WriteError(w, http.StatusInternalServerError, "SEND_FAILED", "failed to persist message")
 		return
 	}

@@ -58,12 +58,12 @@ components/        presentational React components (VideoPanel, ChatPanel, Parti
 | Layer | Directory | Responsibility | May import |
 | --- | --- | --- | --- |
 | Components | `web/src/components` | Rendering and local UI state; no direct `fetch` | `hooks`, `stores`, `services`, `types`, `utils`, type-only `livekit-client`, UI libraries |
-| Hooks | `web/src/hooks` | LiveKit room wiring, chat transport, mic control, device enumeration | `stores`, `services`, `types`, `utils`, `livekit-client` |
+| Hooks | `web/src/hooks` | LiveKit room wiring, session restore and session/stream/chat actions, mic control, device enumeration | `stores`, `services`, `types`, `utils`, `livekit-client` |
 | Services | `web/src/services/api.ts` | All Control API REST calls (`/api/v1/...`) | `fetch`, `types` |
 | Stores | `web/src/stores` | Shared client state (Zustand) | `types`, other stores (e.g. `streamStore` uses storage helpers from `roomStore`) |
 | Types | `web/src/types/index.ts` | Wire types matching Go JSON tags | — |
 | Utils | `web/src/utils` | Logging, notification sounds | — |
-| App | `web/src/App.tsx` | Top-level orchestration: create/join, session restore, stream actions, layout | all of the above |
+| App | `web/src/App.tsx` | Composition root: wires hooks and components, holds LiveKit params and audio processing state, renders `LandingScreen` or the room layout | all of the above |
 
 ## Invariants
 

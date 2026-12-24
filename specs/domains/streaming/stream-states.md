@@ -7,7 +7,7 @@ Defines the client-side stream state machine and the server-side stream session 
 ## Key Files
 
 - `web/src/stores/streamStore.ts` — `State` + `StreamState` store
-- `web/src/App.tsx` — transitions around start/stop API calls
+- `web/src/hooks/useStreamActions.ts` — transitions around start/stop API calls
 - `web/src/hooks/useLiveKitRoom.ts` — transitions driven by LiveKit participant/track events
 - `server/internal/service/stream.go` — creates session in `starting`
 - `server/internal/repository/sqlite/streams.go` — `End` sets state `stopped`
@@ -44,7 +44,7 @@ Transition triggers:
 
 | From | To | Trigger |
 | --- | --- | --- |
-| `IDLE` | `PROVISIONING` | `App.handleStartStream` sets it before the API call |
+| `IDLE` | `PROVISIONING` | `useStreamActions.handleStartStream` sets it before the API call |
 | `PROVISIONING` | `AWAITING_STREAM` | `startStream` returned WHIP info; stored via `setStreamStartInfo` |
 | `PROVISIONING` | `FAILED` | `startStream` threw (error stored in `streamStore.error`) |
 | `AWAITING_STREAM` | `LIVE` | `useLiveKitRoom`: `stream:` participant connected or already present |
@@ -79,6 +79,7 @@ stream_sessions.state: "starting"  --End()-->  "stopped"
 
 - `PROVISIONING` and `STOPPING` are transient states that only the local broadcaster client enters.
 - `FAILED` is cleared only by a new start attempt ("Try Again" → `PROVISIONING`) or by `reset()` → `IDLE`.
+- `streamStore.error` survives every transition except `IDLE` and `PROVISIONING`, which clear it.
 - Viewers never enter `PROVISIONING`/`STOPPING`; they move `IDLE <-> LIVE <-> FAILED`.
 - The server is authoritative for slot occupancy (`rooms.active_stream_session_id`); the client state is a projection — slot release on stop enforced by `TestStopStreamEndsSessionAndFreesSlot`, on broadcaster leave by `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite).
 - A stream session row is created only after the ingress exists, and the ingress is deleted if the row or slot update fails.

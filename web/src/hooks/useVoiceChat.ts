@@ -23,14 +23,15 @@ export function useVoiceChat(
   }, [micEnabled])
 
   // Sync audioOptions from prop changes (e.g. parent updates mode)
+  const { noiseSuppression, echoCancellation } = options
   useEffect(() => {
     setAudioOptions((prev) => {
-      if (prev.noiseSuppression === options.noiseSuppression && prev.echoCancellation === options.echoCancellation) {
+      if (prev.noiseSuppression === noiseSuppression && prev.echoCancellation === echoCancellation) {
         return prev // no change needed, avoid unnecessary re-render
       }
-      return { ...options }
+      return { noiseSuppression, echoCancellation }
     })
-  }, [options.noiseSuppression, options.echoCancellation])
+  }, [noiseSuppression, echoCancellation])
   const [isMutedByOwner, setIsMutedByOwner] = useState(false)
   const participantId = room?.localParticipant?.identity
   const isMutedByOwnerFromStore = useParticipantStore(

@@ -5,17 +5,28 @@ import (
 	"fmt"
 
 	"github.com/livekit/protocol/livekit"
-	lksdk "github.com/livekit/server-sdk-go"
+	lksdk "github.com/livekit/server-sdk-go/v2"
 )
 
+// ingressClient is the subset of *lksdk.IngressClient used by IngressService.
+// It exists so unit tests can substitute a fake without network access.
+type ingressClient interface {
+	CreateIngress(ctx context.Context, req *livekit.CreateIngressRequest) (*livekit.IngressInfo, error)
+	DeleteIngress(ctx context.Context, req *livekit.DeleteIngressRequest) (*livekit.IngressInfo, error)
+}
+
 type IngressService struct {
-	client *lksdk.IngressClient
+	client ingressClient
 }
 
 func NewIngressService(url, apiKey, apiSecret string) *IngressService {
-	return &IngressService{
-		client: lksdk.NewIngressClient(url, apiKey, apiSecret),
-	}
+	return newIngressServiceWithClient(lksdk.NewIngressClient(url, apiKey, apiSecret))
+}
+
+// newIngressServiceWithClient wires an IngressService to an arbitrary
+// ingressClient; tests use it to inject a fake.
+func newIngressServiceWithClient(client ingressClient) *IngressService {
+	return &IngressService{client: client}
 }
 
 type IngressResult struct {

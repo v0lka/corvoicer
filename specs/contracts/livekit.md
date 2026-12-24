@@ -2,7 +2,7 @@
 
 ## Boundary Rule
 
-The Control API talks to LiveKit only through the Go SDK (`github.com/livekit/server-sdk-go` and `github.com/livekit/protocol`) using `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; browsers talk to LiveKit only through `livekit-client` using a short-lived JWT minted by the Control API. Both sides depend on fixed naming conventions (room name, participant identity, metadata JSON, track sources); neither may invent alternatives.
+The Control API talks to LiveKit only through the Go SDK (`github.com/livekit/server-sdk-go/v2` and `github.com/livekit/protocol`) using `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; browsers talk to LiveKit only through `livekit-client` using a short-lived JWT minted by the Control API. Both sides depend on fixed naming conventions (room name, participant identity, metadata JSON, track sources); neither may invent alternatives.
 
 ## Interfaces
 

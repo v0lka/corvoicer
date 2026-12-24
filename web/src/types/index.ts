@@ -51,3 +51,43 @@ export interface ChatMessage {
   not_persisted?: boolean
   display_name?: string
 }
+
+export interface ValidateAdminTokenResult {
+  valid: boolean
+}
+
+export interface StartStreamResult {
+  stream_session_id: string
+  whip_url: string
+  whip_bearer_token: string
+  ingress_id: string
+  ingress_participant_identity: string
+}
+
+export interface StopStreamResult {
+  stopped: boolean
+}
+
+export interface LeaveResult {
+  left: boolean
+}
+
+export interface MuteResult {
+  ok: boolean
+}
+
+export interface SendMessageResult {
+  message_id: string
+  persisted_at: string
+}
+
+export interface ChatHistoryResponse {
+  messages: ChatMessage[]
+}
+
+export interface ApiErrorBody {
+  error?: {
+    code?: string
+    message?: string
+  }
+}

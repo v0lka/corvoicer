@@ -5,7 +5,13 @@ let audioContext: AudioContext | null = null
 
 function getAudioContext(): AudioContext {
   if (!audioContext) {
-    audioContext = new (window.AudioContext || (window as any).webkitAudioContext)()
+    const AudioContextCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioContextCtor) {
+      throw new Error('Web Audio API is not supported')
+    }
+    audioContext = new AudioContextCtor()
   }
   return audioContext
 }

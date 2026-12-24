@@ -41,7 +41,7 @@ Detailed specifications live in `specs/` — start at [`specs/INDEX.md`](specs/I
 | [Redis](https://redis.io/)                            | 7+                       | LiveKit coordination store       |
 | [LiveKit Server](https://docs.livekit.io/)            | 1.9 (verified with 1.9.2) | Real-time SFU                   |
 | [LiveKit Ingress](https://github.com/livekit/ingress) | 1.4+                     | Stream ingest (WHIP)             |
-| [Go](https://go.dev/dl/)                              | 1.25+ (`go.mod`: 1.25.7) | Server                           |
+| [Go](https://go.dev/dl/)                              | 1.26+ (`go.mod`: 1.26.8) | Server                           |
 | [Node.js](https://nodejs.org/)                        | 22 LTS (Vite 6: `^18 \|\| ^20 \|\| >=22`) | Frontend build (npm) |
 | netcat (nc)                                           | any                      | Used by `run.sh` for port checks |
 
@@ -324,11 +324,13 @@ cd web
 npm run dev
 ```
 
-Typecheck / build:
+Typecheck / lint / test / build:
 
 ```bash
 cd web
 npx tsc --noEmit
+npm run lint    # eslint src
+npm test        # vitest run
 npm run build   # tsc && vite build
 ```
 
@@ -401,4 +403,6 @@ npm install                # Install dependencies
 npm run dev                # Dev server with hot reload
 npm run build              # Production build (tsc + vite build)
 npx tsc --noEmit           # Typecheck only
+npm run lint               # ESLint
+npm test                   # Vitest
 ```

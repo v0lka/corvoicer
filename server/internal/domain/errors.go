@@ -14,4 +14,6 @@ var (
 	ErrNotOwner            = errors.New("participant is not the room owner")
 	ErrParticipantNotFound = errors.New("participant not found")
 	ErrMessageDuplicate    = errors.New("message with this client_message_id already exists")
+	ErrMessageTooLong      = errors.New("message text exceeds 2000 characters")
+	ErrMessageEmpty        = errors.New("message text is empty")
 )

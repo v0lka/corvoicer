@@ -60,8 +60,8 @@ Room connected (mic OFF by default)
 
 | Parameter | Source | Default | Notes |
 | --- | --- | --- | --- |
-| `noiseSuppression` | `web/src/App.tsx` state, passed to `web/src/hooks/useLiveKitRoom.ts` | `true` | Browser capture constraint; applied via `restartTrack` |
-| `echoCancellation` | `web/src/App.tsx` state | `true` | Same as above |
+| `noiseSuppression` | `web/src/hooks/useVoiceChat.ts` (`audioOptions` state), passed through `web/src/App.tsx` to `web/src/hooks/useLiveKitRoom.ts` | `true` | Browser capture constraint; applied via `restartTrack` |
+| `echoCancellation` | `web/src/hooks/useVoiceChat.ts` (`audioOptions` state), passed through `web/src/App.tsx` | `true` | Same as above |
 | `autoGainControl` | `new Room({audioCaptureDefaults})` | `true` | Fixed |
 | `adaptiveStream` / `dynacast` | `new Room(...)` | `true` | Fixed room options |
 

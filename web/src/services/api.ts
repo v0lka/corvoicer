@@ -1,144 +1,134 @@
+import type {
+  ApiErrorBody,
+  ChatHistoryResponse,
+  JoinResult,
+  LeaveResult,
+  MuteResult,
+  RejoinResult,
+  RoomInfo,
+  SendMessageResult,
+  StartStreamResult,
+  StopStreamResult,
+  ValidateAdminTokenResult
+} from '../types'
+
+interface RequestOptions {
+  method?: 'GET' | 'POST'
+  body?: unknown
+}
+
+function buildInit(options: RequestOptions): RequestInit {
+  const init: RequestInit = { method: options.method ?? 'GET' }
+  if (options.body !== undefined) {
+    init.headers = { 'Content-Type': 'application/json' }
+    init.body = JSON.stringify(options.body)
+  }
+  return init
+}
+
+// errorMessage extracts the stable error envelope message, falling back to the
+// HTTP status text when the body is not the documented JSON envelope.
+async function errorMessage(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as ApiErrorBody
+    const message = body?.error?.message
+    if (message) return message
+  } catch {
+    // Body is not JSON — fall back to the status text below.
+  }
+  return response.statusText
+}
+
+async function request<T>(label: string, url: string, options: RequestOptions = {}): Promise<T> {
+  const response = await fetch(url, buildInit(options))
+  if (!response.ok) {
+    throw new Error(`${label} failed: ${await errorMessage(response)}`)
+  }
+  return (await response.json()) as T
+}
+
 export const api = {
-  async validateAdminToken(adminToken: string) {
-    const response = await fetch('/api/v1/auth/validate-admin-token', {
+  validateAdminToken(adminToken: string): Promise<ValidateAdminTokenResult> {
+    return request<ValidateAdminTokenResult>('Validate admin token', '/api/v1/auth/validate-admin-token', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ admin_token: adminToken })
+      body: { admin_token: adminToken }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Validate admin token failed: ${msg}`)
-    }
-    return await response.json() as { valid: boolean }
   },
 
-  async createRoom(displayName: string, adminToken: string) {
-    const response = await fetch('/api/v1/rooms', {
+  createRoom(displayName: string, adminToken: string): Promise<RoomInfo> {
+    return request<RoomInfo>('Create room', '/api/v1/rooms', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ owner_display_name: displayName, admin_token: adminToken })
+      body: { owner_display_name: displayName, admin_token: adminToken }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Create room failed: ${msg}`)
-    }
-    return await response.json()
   },
 
-  async joinRoom(inviteToken: string, displayName: string) {
-    const response = await fetch('/api/v1/rooms/join', {
+  joinRoom(inviteToken: string, displayName: string): Promise<JoinResult> {
+    return request<JoinResult>('Join room', '/api/v1/rooms/join', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ invite_token: inviteToken, display_name: displayName })
+      body: { invite_token: inviteToken, display_name: displayName }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Join room failed: ${msg}`)
-    }
-    return await response.json()
   },
 
-  async rejoinRoom(participantSessionId: string) {
-    const response = await fetch('/api/v1/rooms/rejoin', {
+  rejoinRoom(participantSessionId: string): Promise<RejoinResult> {
+    return request<RejoinResult>('Rejoin room', '/api/v1/rooms/rejoin', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ participant_session_id: participantSessionId })
+      body: { participant_session_id: participantSessionId }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Rejoin room failed: ${msg}`)
-    }
-    return await response.json()
   },
 
-  async leaveRoom(roomId: string, participantSessionId: string) {
-    const response = await fetch(`/api/v1/rooms/${roomId}/leave`, {
+  leaveRoom(roomId: string, participantSessionId: string): Promise<LeaveResult> {
+    return request<LeaveResult>('Leave room', `/api/v1/rooms/${roomId}/leave`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ participant_session_id: participantSessionId })
+      body: { participant_session_id: participantSessionId }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Leave room failed: ${msg}`)
-    }
-    return await response.json()
   },
 
-  async startStream(roomId: string, participantSessionId: string) {
-    const response = await fetch(`/api/v1/rooms/${roomId}/stream/start`, {
+  startStream(roomId: string, participantSessionId: string): Promise<StartStreamResult> {
+    return request<StartStreamResult>('Start stream', `/api/v1/rooms/${roomId}/stream/start`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ participant_session_id: participantSessionId })
+      body: { participant_session_id: participantSessionId }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Start stream failed: ${msg}`)
-    }
-    return await response.json()
   },
 
-  async stopStream(roomId: string, participantSessionId: string, streamSessionId: string) {
-    const response = await fetch(`/api/v1/rooms/${roomId}/stream/stop`, {
+  stopStream(roomId: string, participantSessionId: string, streamSessionId: string): Promise<StopStreamResult> {
+    return request<StopStreamResult>('Stop stream', `/api/v1/rooms/${roomId}/stream/stop`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body: {
         participant_session_id: participantSessionId,
         stream_session_id: streamSessionId
-      })
+      }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Stop stream failed: ${msg}`)
-    }
-    return await response.json()
   },
 
-  async sendChatMessage(roomId: string, participantSessionId: string, clientMessageId: string, text: string) {
-    const response = await fetch(`/api/v1/rooms/${roomId}/messages`, {
+  sendChatMessage(
+    roomId: string,
+    participantSessionId: string,
+    clientMessageId: string,
+    text: string
+  ): Promise<SendMessageResult> {
+    return request<SendMessageResult>('Send message', `/api/v1/rooms/${roomId}/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body: {
         participant_session_id: participantSessionId,
         client_message_id: clientMessageId,
         text
-      })
+      }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Send message failed: ${msg}`)
-    }
-    return await response.json()
   },
 
-  async getChatHistory(roomId: string) {
-    const response = await fetch(`/api/v1/rooms/${roomId}/messages`)
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Get chat history failed: ${msg}`)
-    }
-    return await response.json()
+  getChatHistory(roomId: string): Promise<ChatHistoryResponse> {
+    return request<ChatHistoryResponse>('Get chat history', `/api/v1/rooms/${roomId}/messages`)
   },
 
-  async muteParticipant(roomId: string, targetSessionId: string, muted: boolean, requesterSessionId: string) {
-    const response = await fetch(`/api/v1/rooms/${roomId}/participants/${targetSessionId}/mute`, {
+  muteParticipant(
+    roomId: string,
+    targetSessionId: string,
+    muted: boolean,
+    requesterSessionId: string
+  ): Promise<MuteResult> {
+    return request<MuteResult>('Mute participant', `/api/v1/rooms/${roomId}/participants/${targetSessionId}/mute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ participant_session_id: requesterSessionId, muted })
+      body: { participant_session_id: requesterSessionId, muted }
     })
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const msg = body?.error?.message || response.statusText
-      throw new Error(`Mute participant failed: ${msg}`)
-    }
-    return await response.json()
-  },
+  }
 }

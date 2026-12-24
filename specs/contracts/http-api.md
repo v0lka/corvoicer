@@ -49,15 +49,15 @@ pins the field names; `TestWireTypesMatchTS` pins them to
 Validation and error codes per endpoint:
 
 - `POST /api/v1/auth/validate-admin-token`: constant-time compare against `ADMIN_TOKEN`; `400 INVALID_REQUEST`.
-- `POST /api/v1/rooms`: `owner_display_name` 1–50 (`400 INVALID_DISPLAY_NAME`); constant-time admin token compare (`403 INVALID_ADMIN_TOKEN`); `500 CREATE_ROOM_FAILED`, `500 TOKEN_GENERATION_FAILED`.
-- `POST /api/v1/rooms/join`: `400 MISSING_TOKEN`, `400 INVALID_DISPLAY_NAME`; `401 INVALID_TOKEN`, `410 ROOM_UNAVAILABLE`, `409 ROOM_FULL`, `500 JOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is omitted when the room has no active stream; `muted_by_owner` is `false` on a fresh join.
+- `POST /api/v1/rooms`: `owner_display_name` 1–50 UTF-8 runes (`400 INVALID_DISPLAY_NAME`); constant-time admin token compare (`403 INVALID_ADMIN_TOKEN`); `500 CREATE_ROOM_FAILED`, `500 TOKEN_GENERATION_FAILED`.
+- `POST /api/v1/rooms/join`: `display_name` 1–50 UTF-8 runes (`400 INVALID_DISPLAY_NAME`), `400 MISSING_TOKEN`; `401 INVALID_TOKEN`, `410 ROOM_UNAVAILABLE`, `409 ROOM_FULL`, `500 JOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is omitted when the room has no active stream; `muted_by_owner` is `false` on a fresh join.
 - `POST /api/v1/rooms/rejoin`: `400 MISSING_SESSION_ID`; `404 PARTICIPANT_NOT_FOUND`, `404 ROOM_NOT_FOUND`, `410 ROOM_UNAVAILABLE`, `410 ROOM_EXPIRED`, `500 REJOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is present only when the rejoining participant is the active broadcaster.
 - `GET /api/v1/rooms/{room_id}`: no authentication; `400 MISSING_ROOM_ID`, `404 ROOM_NOT_FOUND`, `500 GET_ROOM_FAILED`.
 - `POST /api/v1/rooms/{room_id}/leave`: `400 MISSING_SESSION_ID`, `404 PARTICIPANT_NOT_FOUND`, `500 LEAVE_FAILED`. A broadcaster's leave also deletes the ingress, ends the stream and clears the slot.
 - `POST .../participants/{participant_session_id}/mute`: `400 MISSING_ROOM_ID`, `400 MISSING_PARTICIPANT_ID`, `400 MISSING_REQUESTER_ID`, `403 NOT_OWNER`, `404 ROOM_NOT_FOUND`, `404 PARTICIPANT_NOT_FOUND`, `500 MUTE_FAILED`.
 - `POST .../stream/start`: `400 MISSING_SESSION_ID`, `403 NOT_OWNER`, `409 STREAM_SLOT_OCCUPIED`, `404 ROOM_NOT_FOUND`, `500 START_STREAM_FAILED`.
 - `POST .../stream/stop`: `400 MISSING_FIELDS`, `403 NOT_BROADCASTER`, `404 STREAM_NOT_FOUND`, `500 STOP_STREAM_FAILED`.
-- `POST .../messages`: `400 MISSING_FIELDS`, `404 PARTICIPANT_NOT_FOUND` (sender is not an existing, active participant of this room), `500 SEND_FAILED` (also invalid text length and duplicate `client_message_id`).
+- `POST .../messages`: `400 MISSING_FIELDS`, `400 INVALID_MESSAGE` (text is empty or longer than 2000 characters), `404 PARTICIPANT_NOT_FOUND` (sender is not an existing, active participant of this room), `500 SEND_FAILED` (also duplicate `client_message_id`).
 - `GET .../messages`: query `limit` (1–100; absent or out-of-range -> 100) and `before` (message ID cursor); newest-first (`created_at DESC`) with `display_name` joined from `participant_sessions`; `500 GET_MESSAGES_FAILED`.
 - `POST /api/v1/webhook/livekit`: signature verified with `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; only `ingress_ended` for a `stream:` identity is processed (ends the stream, clears the slot); always `200`. Not called by the SPA.
 
@@ -67,6 +67,7 @@ Validation and error codes per endpoint:
 | --- | --- | --- |
 | `INVALID_REQUEST` | 400 | all JSON endpoints |
 | `INVALID_DISPLAY_NAME` | 400 | create, join |
+| `INVALID_MESSAGE` | 400 | messages |
 | `MISSING_TOKEN` | 400 | join |
 | `MISSING_SESSION_ID` | 400 | rejoin, leave, stream start |
 | `MISSING_FIELDS` | 400 | stream stop, messages |
@@ -112,7 +113,7 @@ Validation and error codes per endpoint:
 - Change a JSON field name/tag -> update `web/src/types/index.ts`, `web/src/services/api.ts`, the consuming components, and this contract. `TestWireTypesMatchTS` (handlers suite) fails until Go and TS agree.
 - Add or change an endpoint path/method -> update `web/src/services/api.ts`, `specs/INDEX.md`-linked specs, and the route registration in `server/cmd/server/main.go`.
 - Add a new sentinel error -> map it in the handler and add it to the error code catalog above.
-- Change validation limits (display name 1–50, text 1–2000, limit 1–100) -> update the frontend validation/UI and this contract.
+- Change validation limits (display name 1–50 UTF-8 runes, text 1–2000, limit 1–100) -> update the frontend validation/UI and this contract.
 - Change the error envelope shape -> update `api.WriteError` and every `web/src/services/api.ts` error parser.
 - Change the admin-token transport (currently JSON body field `admin_token`) -> update `web/src/services/api.ts`, `README.md` examples, and the create/validate handlers.
 - Change the webhook path or event handling -> update the LiveKit configuration and webhook verification.

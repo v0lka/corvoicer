@@ -28,8 +28,11 @@ type SendMessageResult struct {
 }
 
 func (s *MessageService) SendMessage(ctx context.Context, roomID, participantSessionID, clientMessageID, text string) (*SendMessageResult, error) {
-	if text == "" || utf8.RuneCountInString(text) > 2000 {
-		return nil, fmt.Errorf("message text must be 1-2000 characters")
+	if text == "" {
+		return nil, domain.ErrMessageEmpty
+	}
+	if utf8.RuneCountInString(text) > 2000 {
+		return nil, domain.ErrMessageTooLong
 	}
 
 	// The sender must be a participant of this room and still active.

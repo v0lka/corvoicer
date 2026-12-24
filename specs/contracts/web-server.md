@@ -13,7 +13,7 @@ The production SPA is built by Vite into `web/dist` and embedded into the Go bin
 | `web/src/services/api.ts` | `web/src/services/api.ts` | hooks and `web/src/App.tsx` | All REST calls to `/api/v1/...` |
 | `web/src/types/index.ts` | `web/src/types/index.ts` | stores, hooks, components | Mirror Go response shapes |
 | Vite dev proxy | `web/vite.config.ts` | dev only | `/api` -> Control API, `/livekit` -> LiveKit WS |
-| `localStorage` key `corvoicer_session` | `web/src/stores/roomStore.ts` | session restore in `web/src/App.tsx` | Persist room/participant/stream info across reloads |
+| `localStorage` key `corvoicer_session` | `web/src/stores/roomStore.ts` | session restore in `web/src/hooks/useSessionRestore.ts` | Persist room/participant/stream info across reloads |
 
 ### Wire shapes
 
@@ -36,14 +36,14 @@ counterparts (`RoomInfo`, `JoinResult`, `RejoinResult`, `ChatMessage`,
 - Browser fetch calls are relative (`/api/v1/...`), so the same code works against the embedded server and the dev proxy.
 - `web/src/services/api.ts` checks `response.ok`; on failure it reads `body.error.message` and throws `Error("<Action> failed: <msg>")`.
 - `useLiveKitRoom` derives the LiveKit URL: `wss://${window.location.host}/livekit` on `https:` pages, else the server-provided `livekit_url`.
-- Session restore: `web/src/App.tsx` reads `localStorage['corvoicer_session']` (`{roomId, participantId, inviteToken, role, whipInfo, streamSessionId}`), calls `api.rejoinRoom(participantId)`, restores room/stream state from the response, and clears storage on leave/reset.
+- Session restore: `web/src/hooks/useSessionRestore.ts` reads `localStorage['corvoicer_session']` (`{roomId, participantId, inviteToken, role, whipInfo, streamSessionId}`), calls `api.rejoinRoom(participantId)`, restores room/stream state from the response, and clears storage on leave/reset.
 - `VideoPanel` persists volume in `localStorage['corvoicer-volume']`.
 - Timestamps are strings (RFC 3339) in the wire contract; the client uses them for display only.
 
 ## Error Propagation
 
 - Server errors use `{"error":{"code","message"}}`; `web/src/services/api.ts` surfaces `message` inside a thrown `Error`.
-- `web/src/App.tsx` catches API errors in create/join/stream handlers, logs via `logger`, and resets the corresponding store state (`NOT_CONNECTED`, `FAILED`, etc.).
+- `web/src/hooks/useSessionActions.ts` (create/join) and `web/src/hooks/useStreamActions.ts` (stream) catch API errors, log via `logger`, and reset the corresponding store state (`NOT_CONNECTED`, `FAILED`, etc.). Create/join failures also store the error message (`sessionError`), rendered by `web/src/components/LandingScreen.tsx` with `role="alert"` (`ROOM_FULL`, `INVALID_TOKEN`, `INVALID_DISPLAY_NAME`, `ROOM_UNAVAILABLE`).
 - `useChat` logs history/persist failures; persistence failure leaves the message with `not_persisted: true`.
 - TypeScript is the compile-time check for the contract: `npx tsc --noEmit` (and `npm run build`) must pass.
 

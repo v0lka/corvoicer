@@ -15,7 +15,7 @@ The Streaming domain enforces the single stream slot per room and drives the lif
 - `server/cmd/server/main.go` — `livekitWebhook` (`ingress_ended` cleanup)
 - `web/src/hooks/useLiveKitRoom.ts` — detects `stream:<room_id>` participant and tracks
 - `web/src/components/BroadcastControls.tsx` — start/stop UI and WHIP credentials
-- `web/src/App.tsx` — `handleStartStream`, `handleStopStream`, leave handling
+- `web/src/hooks/useStreamActions.ts` — `handleStartStream`, `handleStopStream`; `web/src/hooks/useSessionActions.ts` — leave handling
 - `web/src/stores/streamStore.ts` — client stream state
 
 ## Core Types

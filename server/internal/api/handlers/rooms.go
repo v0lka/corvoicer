@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/vkochetkov/corvoicer/server/internal/api"
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
@@ -56,7 +57,7 @@ func (h *RoomHandler) CreateRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.OwnerDisplayName == "" || len(req.OwnerDisplayName) > 50 {
+	if req.OwnerDisplayName == "" || utf8.RuneCountInString(req.OwnerDisplayName) > 50 {
 		api.WriteError(w, http.StatusBadRequest, "INVALID_DISPLAY_NAME", "display_name must be 1-50 characters")
 		return
 	}
@@ -114,7 +115,7 @@ func (h *RoomHandler) JoinRoom(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusBadRequest, "MISSING_TOKEN", "invite_token is required")
 		return
 	}
-	if req.DisplayName == "" || len(req.DisplayName) > 50 {
+	if req.DisplayName == "" || utf8.RuneCountInString(req.DisplayName) > 50 {
 		api.WriteError(w, http.StatusBadRequest, "INVALID_DISPLAY_NAME", "display_name must be 1-50 characters")
 		return
 	}

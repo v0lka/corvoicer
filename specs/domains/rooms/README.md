@@ -15,7 +15,8 @@ The Rooms domain owns the room lifecycle: admin-gated creation, invite-based joi
 - `server/internal/repository/sqlite/rooms.go` — room SQL; active participant count; expiry deletion
 - `server/internal/repository/sqlite/participants.go` — participant session SQL
 - `server/internal/config/config.go` — `RoomDefaultTTL`, `RoomMaxParticipants`
-- `web/src/App.tsx` — create / join / leave orchestration, session restore
+- `web/src/hooks/useSessionActions.ts` — create / join / leave orchestration; `web/src/hooks/useSessionRestore.ts` — session restore
+- `web/src/components/LandingScreen.tsx` — create / join / admin screen and create/join error display
 - `web/src/stores/roomStore.ts` — client room state and localStorage session
 - `web/src/services/api.ts` — `validateAdminToken`, `createRoom`, `joinRoom`, `rejoinRoom`, `leaveRoom`
 
@@ -58,7 +59,7 @@ Leave:
     <- {left:true}
 ```
 
-Client room state machine (`web/src/stores/roomStore.ts`, driven by `web/src/App.tsx` / `web/src/hooks/useLiveKitRoom.ts`):
+Client room state machine (`web/src/stores/roomStore.ts`, driven by `web/src/hooks/useSessionActions.ts` / `web/src/hooks/useSessionRestore.ts` / `web/src/hooks/useLiveKitRoom.ts`):
 
 ```
 NOT_CONNECTED --join/create/rejoin--> CONNECTING --joined--> CONNECTED

@@ -31,6 +31,20 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react()],
+    build: {
+      rollupOptions: {
+        output: {
+          // Keep vendor code out of the app entry chunk so each chunk stays
+          // under Vite's 500 kB warning threshold.
+          manualChunks: {
+            react: ['react', 'react-dom', 'zustand'],
+            livekit: ['livekit-client'],
+            emoji: ['@emoji-mart/react'],
+            emojiData: ['@emoji-mart/data'],
+          },
+        },
+      },
+    },
     server: {
       host: true, // Listen on all addresses (for LAN access)
       https,
