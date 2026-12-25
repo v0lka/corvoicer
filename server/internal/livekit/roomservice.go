@@ -13,6 +13,7 @@ import (
 // RoomServiceClient. It exists so unit tests can substitute a fake without
 // network access.
 type roomServiceClient interface {
+	ListRooms(ctx context.Context, req *livekit.ListRoomsRequest) (*livekit.ListRoomsResponse, error)
 	ListParticipants(ctx context.Context, req *livekit.ListParticipantsRequest) (*livekit.ListParticipantsResponse, error)
 	MutePublishedTrack(ctx context.Context, req *livekit.MuteRoomTrackRequest) (*livekit.MuteRoomTrackResponse, error)
 	UpdateParticipant(ctx context.Context, req *livekit.UpdateParticipantRequest) (*livekit.ParticipantInfo, error)
@@ -93,6 +94,20 @@ func (c *RoomServiceClient) UpdateParticipantMetadata(ctx context.Context, roomN
 	})
 	if err != nil {
 		return fmt.Errorf("update metadata for participant %s in room %s: %w", identity, roomName, err)
+	}
+	return nil
+}
+
+// ListRooms probes the LiveKit Server API: it asks for the (unfiltered, so
+// possibly empty) room list and reports only whether the call succeeded. The
+// readiness endpoint (main.healthReady) uses it as the LiveKit availability
+// check; no caller needs the room payload itself.
+func (c *RoomServiceClient) ListRooms(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	if _, err := c.client.ListRooms(ctx, &livekit.ListRoomsRequest{}); err != nil {
+		return fmt.Errorf("list rooms: %w", err)
 	}
 	return nil
 }

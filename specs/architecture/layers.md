@@ -9,9 +9,10 @@ Corvoicer is two applications in one repository: a Go Control API (`server/`) an
 ```
 cmd/server/main.go          composition root: config, DB, migrations, wiring, routes, SPA embed
         │
+        ├──────────────────────────────► internal/metrics (Prometheus: HTTP middleware, /metrics, webhook/cleanup counters, active-entity gauges)
         ▼
 internal/api/handlers       HTTP decode/validate, status mapping, JSON responses
-internal/api/middleware     recovery -> logger -> CORS
+internal/api/middleware     request-id -> recovery -> logger -> CORS -> rate-limit
 internal/api                DecodeJSON, WriteJSON, WriteError, FormatTime
         │
         ▼
@@ -33,6 +34,7 @@ internal/domain             entities and sentinel errors, stdlib only
 | Transport helpers | `server/internal/api` | `DecodeJSON` (rejects unknown fields), `WriteJSON`, `WriteError`, `FormatTime` | stdlib |
 | Service | `server/internal/service` | Business rules: room lifecycle, stream slot, chat limits, invite signing | `internal/domain`, `internal/repository`, `internal/livekit` |
 | External adapter | `server/internal/livekit` | LiveKit token issuance, WHIP ingress create/delete, room service mute/metadata | LiveKit SDKs, `internal/domain` |
+| Observability | `server/internal/metrics` | Prometheus metrics: HTTP request counter + latency histogram middleware, `/metrics` exposition handler, webhook and cleanup counters, active-entity gauges (`StatsSource`) | `prometheus/client_golang`, stdlib |
 | Persistence contract | `server/internal/repository` | `RoomRepository`, `ParticipantRepository`, `StreamRepository`, `MessageRepository` interfaces | `internal/domain` |
 | Persistence impl | `server/internal/repository/sqlite` | SQL queries, migrations runner, cleanup runner | `internal/domain`, `database/sql` |
 | Domain | `server/internal/domain` | `Room`, `ParticipantSession`, `StreamSession`, `ChatMessage`, sentinel errors | stdlib only |
@@ -73,6 +75,7 @@ components/        presentational React components (VideoPanel, ChatPanel, Parti
 - `internal/domain` imports only the Go standard library — `TestDomainImportsStdlibOnly` (architecture suite).
 - `internal/api` and `internal/config` import stdlib only — `TestTransportHelpersAreStdlibOnly`, `TestConfigIsStdlibOnly` (architecture suite).
 - `internal/livekit` depends on LiveKit SDKs and `internal/domain`, not on service/api/repository — `TestLiveKitAdapterDoesNotImportOuterLayers` (architecture suite).
+- `internal/metrics` depends on `prometheus/client_golang` and the standard library, never on service/api/repository or SQL; it consumes active-entity counts through its own `StatsSource` interface, adapted from the repositories in the composition root — `TestMetricsDoesNotImportOuterLayers` (architecture suite). Only `server/cmd/server/main.go` imports `internal/metrics`: the HTTP metrics come from `metrics.HTTPMiddleware` wrapped around the whole middleware chain, and the webhook/cleanup/gauge increments happen in the entry layer — `TestMetricsIsImportedOnlyByEntryLayer` (architecture suite).
 - Business rules (limits, slot exclusivity, role checks, token signing) live in `internal/service`, not in handlers or repositories.
 - Stream termination is a single service sequence (`StreamService.endStream`: delete ingress -> end session -> clear active-stream slot); `StopStream` and `RoomService.LeaveRoom` (through `StreamEnder`) run it, while the webhook (through `EndActiveStreamByIngress`) skips the outbound `DeleteIngress` because the ingress already ended. The persistence steps run on a detached bounded context and the slot is released even when `streams.End` fails — enforced by `TestEndActiveStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamReleasesSlotEvenWhenEndFails`, `TestEndActiveStreamPersistenceSurvivesCancelledCallerContext`, `TestStopStreamRunsDeleteEndClearInOrder` and `TestLeaveByBroadcasterDelegatesToStreamEnder` (service suite).
 - Errors cross from lower to upper layers wrapped with `fmt.Errorf("...: %w", err)` and are matched with `errors.Is` against sentinels in `server/internal/domain/errors.go`.
@@ -85,6 +88,7 @@ components/        presentational React components (VideoPanel, ChatPanel, Parti
 - **SQL in a handler** — bypasses repository interfaces and makes the service untestable; put queries in `internal/repository/sqlite` (caught by `TestHandlersDoNotImportSQLite`).
 - **Handler importing `sqlite`** — breaks the persistence boundary; wire repositories in `server/cmd/server/main.go` only (caught by `TestHandlersDoNotImportSQLite`).
 - **Passing repositories into the webhook handler** — the webhook is an entry-layer callback; depend on `StreamService.EndActiveStreamByIngress` through an interface so termination stays in the service layer. The webhook performs no outbound LiveKit call: `ingress_ended` means the ingress is already gone, so only the persistence cleanup runs.
+- **Importing `internal/metrics` below the entry layer** — services, handlers and repositories never touch Prometheus; metric increments for webhook and cleanup events happen in the composition root, and HTTP metrics come from `metrics.HTTPMiddleware` in the chain (caught by `TestMetricsIsImportedOnlyByEntryLayer`).
 - **`domain` importing `service` or SDKs** — inverts the dependency direction and creates import cycles (caught by `TestDomainImportsStdlibOnly`).
 - **Calling `fetch` from a component** — fragments error handling and API shape; add a function to `web/src/services/api.ts` (caught by `TestWebRestCallsGoThroughAPIService`).
 - **Duplicating business checks in the frontend** — the UI may hide controls for UX, but the server remains the authority (e.g. owner-only stream start is enforced by `StreamService.StartStream`).

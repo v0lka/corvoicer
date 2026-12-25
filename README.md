@@ -197,6 +197,7 @@ All configuration is via environment variables (`server/internal/config/config.g
 | `ADMIN_TOKEN`         | _(required)_                         | Admin token for room creation (min 8 chars)              |
 | `ROOM_DEFAULT_TTL`    | `24h`                                | Room time-to-live (Go duration format)                   |
 | `LOG_LEVEL`           | `info`                               | Log level: `debug`, `info`, `warn`, `error`              |
+| `ALLOWED_ORIGINS`     | _(empty)_                            | Origins allowed by CORS (comma-separated); empty = no CORS headers (same-origin only) |
 
 Loading fails fast when `INVITE_TOKEN_SECRET` is missing/shorter than 32 bytes, `ADMIN_TOKEN` is missing/shorter than 8 chars, or `ROOM_DEFAULT_TTL` is not a valid duration.
 
@@ -221,7 +222,7 @@ For production deployment with a dedicated public IPv4 address, see [DEPLOY.md](
 - systemd service setup
 - Firewall configuration
 
-Production RTC configuration notes (details in DEPLOY.md sections 8-9 and troubleshooting 19.7-19.10):
+Production RTC configuration notes (details in DEPLOY.md sections 8-9 and troubleshooting 20.7-20.10):
 
 - LiveKit Server and Ingress are pinned to the server's public IPv4 via `node_ip`. Do not use `use_external_ip: true` and do not make startup depend on STUN: providers may block outgoing UDP to STUN ports, which crash-loops LiveKit and breaks WHIP.
 - Ingress advertises IPv4 candidates only (`rtc_config.ips.excludes: ["::/0"]`): an IPv6 candidate in the SDP answer instantly fails WHIP clients built on libdatachannel/libjuice (OBS) without IPv6 connectivity.
@@ -232,14 +233,16 @@ Production RTC configuration notes (details in DEPLOY.md sections 8-9 and troubl
 
 Base URL: `http://localhost:8080` (or `https://localhost:8080` when TLS is enabled)
 
-Requests and responses are `snake_case` JSON. Unknown request fields are rejected (`400 INVALID_REQUEST`). Errors use the envelope `{"error":{"code":"...","message":"..."}}`.
+Requests and responses are `snake_case` JSON. Unknown request fields are rejected (`400 INVALID_REQUEST`), request bodies are capped at 64 KiB (`413 PAYLOAD_TOO_LARGE`), and `/api/v1/` requests are rate-limited per client IP — 10 req/s with burst 20 generally, 1 req/s with burst 5 for message posts (`429 RATE_LIMITED`; the LiveKit webhook, health probes and `/metrics` are exempt). Every response carries an `X-Request-ID` header matching the `request_id` in the server logs. Errors use the envelope `{"error":{"code":"...","message":"..."}}`.
 
 ### Health & SPA
 
-| Method | Path      | Description                            |
-| ------ | --------- | -------------------------------------- |
-| GET    | `/health` | Returns `{"status":"ok"}`              |
-| GET    | `/`       | Embedded SPA assets (fallback `index.html`) |
+| Method | Path            | Description                                                                                                   |
+| ------ | --------------- | ------------------------------------------------------------------------------------------------------------- |
+| GET    | `/health`       | Liveness: returns `{"status":"ok"}`                                                                           |
+| GET    | `/health/ready` | Readiness: SQLite ping + LiveKit API check -> `200 {"status":"ok","checks":{"database":"ok","livekit":"ok"}}` or `503 {"status":"unavailable",...}` (per-check status) |
+| GET    | `/metrics`      | Prometheus exposition (`corvoicer_*` request/webhook/cleanup/active-entity metrics plus `go_*`/`process_*`); ops endpoint, not called by the SPA |
+| GET    | `/`             | Embedded SPA assets (fallback `index.html`)                                                                   |
 
 ### Auth
 
@@ -288,7 +291,7 @@ Text is 1-2000 characters (counted as UTF-8 runes). `client_message_id` deduplic
 
 ### Error Codes
 
-`INVALID_REQUEST`, `INVALID_DISPLAY_NAME`, `MISSING_TOKEN`, `MISSING_SESSION_ID`, `MISSING_FIELDS`, `MISSING_ROOM_ID`, `MISSING_PARTICIPANT_ID`, `MISSING_REQUESTER_ID` (400), `INVALID_TOKEN` (401), `INVALID_ADMIN_TOKEN` / `NOT_OWNER` / `NOT_BROADCASTER` (403), `ROOM_NOT_FOUND` / `PARTICIPANT_NOT_FOUND` / `STREAM_NOT_FOUND` (404), `ROOM_FULL` / `STREAM_SLOT_OCCUPIED` (409), `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` (410), `*_FAILED` actions and `INTERNAL_ERROR` (500). The full catalog is in [`specs/contracts/http-api.md`](specs/contracts/http-api.md).
+`INVALID_REQUEST`, `INVALID_DISPLAY_NAME`, `MISSING_TOKEN`, `MISSING_SESSION_ID`, `MISSING_FIELDS`, `MISSING_ROOM_ID`, `MISSING_PARTICIPANT_ID`, `MISSING_REQUESTER_ID` (400), `INVALID_TOKEN` (401), `INVALID_ADMIN_TOKEN` / `NOT_OWNER` / `NOT_BROADCASTER` (403), `ROOM_NOT_FOUND` / `PARTICIPANT_NOT_FOUND` / `STREAM_NOT_FOUND` (404), `ROOM_FULL` / `STREAM_SLOT_OCCUPIED` (409), `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` (410), `PAYLOAD_TOO_LARGE` (413, JSON body over 64 KiB), `RATE_LIMITED` (429, per-IP rate limit on `/api/v1/`), `*_FAILED` actions and `INTERNAL_ERROR` (500). The full catalog is in [`specs/contracts/http-api.md`](specs/contracts/http-api.md).
 
 ## Development
 

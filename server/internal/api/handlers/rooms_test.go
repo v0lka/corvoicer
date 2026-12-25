@@ -73,6 +73,8 @@ func (m *memRoomRepo) CountActiveParticipants(ctx context.Context, roomID string
 
 func (m *memRoomRepo) DeleteExpired(ctx context.Context) (int64, error) { return 0, nil }
 
+func (m *memRoomRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
+
 type memParticipantRepo struct {
 	byID map[string]*domain.ParticipantSession
 }
@@ -134,6 +136,8 @@ func (m *memParticipantRepo) ListActiveByRoom(ctx context.Context, roomID string
 	return nil, nil
 }
 
+func (m *memParticipantRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
+
 type memStreamRepo struct{}
 
 func (m *memStreamRepo) Create(ctx context.Context, s *domain.StreamSession) error { return nil }
@@ -153,6 +157,8 @@ func (m *memStreamRepo) GetActiveByRoom(ctx context.Context, roomID string) (*do
 func (m *memStreamRepo) SetState(ctx context.Context, id string, state string) error { return nil }
 
 func (m *memStreamRepo) End(ctx context.Context, id string) error { return nil }
+
+func (m *memStreamRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
 
 type fakeTokenIssuer struct{}
 
@@ -377,5 +383,24 @@ func TestRejoinRoomFullRoomReturns409(t *testing.T) {
 	}
 	if code := roomErrorCode(rec); code != "ROOM_FULL" {
 		t.Fatalf("rejoin at cap: want code ROOM_FULL, got %q", code)
+	}
+}
+
+// TestCreateRoomRejectsOversizedBody guards the 64 KiB request-body cap in
+// api.DecodeJSON: a 1 MiB JSON body is rejected with 413 PAYLOAD_TOO_LARGE
+// before any validation or service call runs.
+func TestCreateRoomRejectsOversizedBody(t *testing.T) {
+	mux := newTestMux(newTestRoomHandler())
+
+	rec := postJSON(t, mux, "/api/v1/rooms", map[string]string{
+		"owner_display_name": strings.Repeat("a", 1<<20),
+		"admin_token":        testAdminToken,
+	})
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body: want status %d, got %d (body: %s)",
+			http.StatusRequestEntityTooLarge, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "PAYLOAD_TOO_LARGE" {
+		t.Fatalf("oversized body: want code PAYLOAD_TOO_LARGE, got %q", code)
 	}
 }

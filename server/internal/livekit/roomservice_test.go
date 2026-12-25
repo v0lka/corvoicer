@@ -13,29 +13,35 @@ import (
 
 // fakeRoomServiceClient records the requests RoomServiceClient sends so tests
 // can assert the request shape, the error mapping and the call deadline
-// without network access. With blockOn set to "list", "mute" or "update", the
-// matching call waits for the context to end and returns its error, modelling
-// a hung LiveKit API.
+// without network access. With blockOn set to "listRooms", "list", "mute" or
+// "update", the matching call waits for the context to end and returns its
+// error, modelling a hung LiveKit API.
 type fakeRoomServiceClient struct {
 	participantsResp *livekit.ListParticipantsResponse
+	roomsResp        *livekit.ListRoomsResponse
 	listErr          error
+	listRoomsErr     error
 	muteErr          error
 	updateErr        error
 	blockOn          string
 
-	listReq   *livekit.ListParticipantsRequest
-	muteReq   *livekit.MuteRoomTrackRequest
-	updateReq *livekit.UpdateParticipantRequest
+	listReq      *livekit.ListParticipantsRequest
+	listRoomsReq *livekit.ListRoomsRequest
+	muteReq      *livekit.MuteRoomTrackRequest
+	updateReq    *livekit.UpdateParticipantRequest
 
-	listCalls         int
-	muteCalls         int
-	updateCalls       int
-	listDeadline      time.Time
-	listHasDeadline   bool
-	muteDeadline      time.Time
-	muteHasDeadline   bool
-	updateDeadline    time.Time
-	updateHasDeadline bool
+	listCalls            int
+	listRoomsCalls       int
+	muteCalls            int
+	updateCalls          int
+	listDeadline         time.Time
+	listHasDeadline      bool
+	listRoomsDeadline    time.Time
+	listRoomsHasDeadline bool
+	muteDeadline         time.Time
+	muteHasDeadline      bool
+	updateDeadline       time.Time
+	updateHasDeadline    bool
 }
 
 func (f *fakeRoomServiceClient) blockIf(ctx context.Context, stage string) error {
@@ -60,6 +66,22 @@ func (f *fakeRoomServiceClient) ListParticipants(ctx context.Context, req *livek
 		return &livekit.ListParticipantsResponse{}, nil
 	}
 	return f.participantsResp, nil
+}
+
+func (f *fakeRoomServiceClient) ListRooms(ctx context.Context, req *livekit.ListRoomsRequest) (*livekit.ListRoomsResponse, error) {
+	f.listRoomsCalls++
+	f.listRoomsReq = req
+	f.listRoomsDeadline, f.listRoomsHasDeadline = ctx.Deadline()
+	if err := f.blockIf(ctx, "listRooms"); err != nil {
+		return nil, err
+	}
+	if f.listRoomsErr != nil {
+		return nil, f.listRoomsErr
+	}
+	if f.roomsResp == nil {
+		return &livekit.ListRoomsResponse{}, nil
+	}
+	return f.roomsResp, nil
 }
 
 func (f *fakeRoomServiceClient) MutePublishedTrack(ctx context.Context, req *livekit.MuteRoomTrackRequest) (*livekit.MuteRoomTrackResponse, error) {
@@ -380,4 +402,70 @@ func TestUpdateParticipantMetadataAppliesDefaultCallTimeout(t *testing.T) {
 	}
 
 	assertDefaultDeadline(t, before, fake.updateHasDeadline, fake.updateDeadline, "UpdateParticipant")
+}
+
+func TestListRoomsSendsRequest(t *testing.T) {
+	fake := &fakeRoomServiceClient{}
+	client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+
+	if err := client.ListRooms(context.Background()); err != nil {
+		t.Fatalf("ListRooms: %v", err)
+	}
+	if fake.listRoomsCalls != 1 {
+		t.Errorf("ListRooms called %d times, want 1", fake.listRoomsCalls)
+	}
+	if fake.listRoomsReq == nil {
+		t.Fatal("ListRooms received a nil request")
+	}
+	if len(fake.listRoomsReq.Names) != 0 {
+		t.Errorf("ListRooms.Names = %v, want no room-name filter (probe lists everything)", fake.listRoomsReq.Names)
+	}
+}
+
+func TestListRoomsPropagatesClientError(t *testing.T) {
+	boom := errors.New("room service unavailable")
+	fake := &fakeRoomServiceClient{listRoomsErr: boom}
+	client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+
+	err := client.ListRooms(context.Background())
+	if !errors.Is(err, boom) {
+		t.Errorf("error %v does not wrap %v", err, boom)
+	}
+	if !strings.Contains(err.Error(), "list rooms") {
+		t.Errorf("error %q lacks the %q context", err.Error(), "list rooms")
+	}
+}
+
+func TestListRoomsTimesOutOnHungClient(t *testing.T) {
+	fake := &fakeRoomServiceClient{blockOn: "listRooms"}
+	client := newRoomServiceClientWithClientAndTimeout(fake, testShortCallTimeout)
+
+	start := time.Now()
+	err := client.ListRooms(context.Background())
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("ListRooms returned nil error, want deadline exceeded")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error %v does not wrap %v", err, context.DeadlineExceeded)
+	}
+	if !strings.Contains(err.Error(), "list rooms") {
+		t.Errorf("error %q lacks the %q context", err.Error(), "list rooms")
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("ListRooms took %v, want it bounded by the %v timeout", elapsed, testShortCallTimeout)
+	}
+}
+
+func TestListRoomsAppliesDefaultCallTimeout(t *testing.T) {
+	fake := &fakeRoomServiceClient{}
+	client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+
+	before := time.Now()
+	if err := client.ListRooms(context.Background()); err != nil {
+		t.Fatalf("ListRooms: %v", err)
+	}
+
+	assertDefaultDeadline(t, before, fake.listRoomsHasDeadline, fake.listRoomsDeadline, "ListRooms")
 }

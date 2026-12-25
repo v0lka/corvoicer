@@ -66,7 +66,9 @@ prefer anonymity.
 | Endpoint                                                                  | Auth                                              | Method                           | Risk                                                                                                                  |
 | ------------------------------------------------------------------------- | ------------------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `GET /health`                                                             | None                                              | Any                              | Low — returns static JSON.                                                                                            |
-| `POST /api/v1/auth/validate-admin-token`                                  | None (validates admin token payload)              | Public                           | Medium — token oracle; uses constant-time compare but reveals validity. DoS risk without rate limiting.               |
+| `GET /health/ready`                                                       | None                                              | Any                              | Low — readiness check (SQLite ping + LiveKit API reachability); the body reports per-check `ok`/`unavailable` only, never internal error details. Never rate-limited. |
+| `GET /metrics`                                                            | None                                              | Any                              | Low — Prometheus exposition (counters, gauges, Go runtime; no user data, no secrets). Reveals traffic levels, so it must not be proxied to the Internet: the standard deployment binds the server to `127.0.0.1` and Nginx answers `404` for `/metrics` (DEPLOY.md). |
+| `POST /api/v1/auth/validate-admin-token`                                  | None (validates admin token payload)              | Public                           | Medium — token oracle; uses constant-time compare but reveals validity. Rate-limited (429 after the per-IP burst).     |
 | `POST /api/v1/rooms`                                                      | Admin token (constant-time)                       | Owner only                       | Medium — room creation with admin token.                                                                              |
 | `POST /api/v1/rooms/join`                                                 | Invite token (HMAC-signed)                        | Member                           | Medium — room join with invite token.                                                                                 |
 | `POST /api/v1/rooms/rejoin`                                               | Participant session ID                            | Rejoining participant            | **High** — no additional authentication beyond knowing a UUID.                                                        |
@@ -129,11 +131,9 @@ prefer anonymity.
 
 | Risk                                                                | Severity | Rationale / Mitigation                                                                                                                                                                          |
 | ------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No rate limiting on any endpoint                                    | High     | Accepted for MVP. Enables DoS via repeated auth attempts, message spam, room creation. Tracked as a priority hardening item.                                                                    |
-| CORS allows all origins (`*`)                                       | Medium   | Enables cross-origin requests from any domain. `server/internal/api/middleware/cors.go`. Acceptable for local dev; must be restricted in production.                                            |
+| Rate limiting is keyed by the transport-level peer address          | Medium   | Per-IP token buckets (10 req/s general, 1 req/s messages) protect `/api/v1/`, but the key is `RemoteAddr`, not the real client (`server/internal/api/middleware/ratelimit.go`). Behind a reverse proxy all proxied clients share the proxy's bucket; proxy headers are deliberately not trusted because they are forgeable. Edge-level per-client limits (e.g. nginx `limit_req`) remain an optional addition — the application never depends on them. |
 | Participant session IDs are UUIDs with no additional authentication | High     | Rejoin, leave, stream control, and chat posting rely solely on knowing a session ID. If a UUID leaks (e.g., browser devtools, logs, shared URLs), an attacker can impersonate that participant. |
 | Room info and chat history are publicly accessible                  | Medium   | Any attacker who obtains a room ID can enumerate room status, participant counts, and chat history.                                                                                             |
-| No request body size limits                                         | Medium   | The Go `http.Server` does not enforce body size limits on POST endpoints. Large payloads may cause memory pressure.                                                                             |
 | `localStorage` persists participant session data                    | Medium   | `web/src/stores/roomStore.ts` (`corvoicer_session`). Any script execution in the SPA context (XSS) can read session data and join/leave rooms.                                                  |
 | Default LiveKit dev secrets in `run.sh`                             | Low      | `run.sh` ships development defaults for local use only. NOT for production.                                                                                                                      |
 | No CSRF protection                                                  | Low      | The API uses JSON bodies (not form submissions), which is inherently CSRF-resistant, but a defense-in-depth measure (CSRF token or SameSite cookies) is advisable.                               |
@@ -233,13 +233,14 @@ cd web && npm audit
 
 ### Logging, Monitoring & Incident Response
 
-**Logging** — The server uses structured JSON logging via `log/slog` (`server/cmd/server/main.go`). The logger middleware records: HTTP method, path, status code, duration, and remote address (`server/internal/api/middleware/logger.go`). The panic recovery middleware logs stack traces on crash (`server/internal/api/middleware/recovery.go`).
+**Logging** — The server uses structured JSON logging via `log/slog` (`server/cmd/server/main.go`). The logger middleware records: HTTP method, path, status code, duration, remote address and request id (`server/internal/api/middleware/logger.go`); every response carries a server-generated `X-Request-ID` header whose value equals the logged `request_id`, so any client-reported incident can be matched to its log lines. The panic recovery middleware logs stack traces (with the request id) on crash (`server/internal/api/middleware/recovery.go`).
 
 **What is logged:**
 
-- All HTTP requests (method, path, status, duration, remote IP)
+- All HTTP requests (method, path, status, duration, remote IP, request id) — including rate-limited `429` responses
 - Server startup and shutdown events
 - Database open/ping status
+- Readiness probe failures (`/health/ready` 503s: which dependency failed and why, server-side only)
 - Panic recovery with full stack traces
 - Cleanup operations (expired room/message deletions)
 - Stream start errors with room ID context
@@ -254,7 +255,7 @@ cd web && npm audit
 - Chat message text content
 - Full request bodies
 
-**Monitoring —** No automated monitoring, anomaly detection, or alerting is configured out of the box. The `/health` endpoint is available for uptime checks.
+**Monitoring —** The server exposes three operational endpoints, all unauthenticated and outside `/api/v1/`: `GET /health` (liveness), `GET /health/ready` (readiness — SQLite ping + LiveKit API reachability, `200`/`503`) and `GET /metrics` (Prometheus exposition: request counters and latency histogram, webhook event/error counters, cleanup statistics, active room/participant/stream gauges, and standard Go runtime/process metrics). No alerting configuration ships in the repository; `DEPLOY.md` section 17 documents a reference Prometheus setup with alert rules (sustained 5xx rate, webhook errors, sustained `/health/ready` 503s, cleanup errors) and keeps `/metrics` unreachable from the Internet.
 
 **Incident response —** No formal incident response plan exists. In case of a security incident:
 
@@ -278,7 +279,7 @@ These guidelines apply to ALL contributors: human developers, code reviewers, an
 
 ### Input Validation
 
-- Validate all external input at API boundaries. Use `api.DecodeJSON` which sets `DisallowUnknownFields` (`server/internal/api/request.go`).
+- Validate all external input at API boundaries. Use `api.DecodeJSON` which sets `DisallowUnknownFields` and caps request bodies at 64 KiB via `http.MaxBytesReader` — larger bodies are answered `413 PAYLOAD_TOO_LARGE` (`server/internal/api/request.go`).
 - Display names: 1–50 characters, validated in handler (`server/internal/api/handlers/rooms.go`).
 - Message text: 1–2000 characters, validated in service layer (`server/internal/service/message.go`).
 - Chat message limit: max 100 per query, enforced in handler (`server/internal/api/handlers/messages.go`).
@@ -316,7 +317,7 @@ These guidelines apply to ALL contributors: human developers, code reviewers, an
 
 - **Client errors:** Use `api.WriteError` with appropriate HTTP status codes. Never expose stack traces, file paths, or internal error messages.
 - **Sentinel errors:** Use the sentinel errors defined in `server/internal/domain/errors.go` for domain-level conditions. Check with `errors.Is`.
-- **Structured logging:** Use `log/slog` with consistent key names (`method`, `path`, `status`, `duration_ms`, `remote`).
+- **Structured logging:** Use `log/slog` with consistent key names (`method`, `path`, `status`, `duration_ms`, `remote`, `request_id`).
 - **Never log:** secrets, tokens, chat message text, full request bodies.
 - **Panic recovery:** The recovery middleware catches panics and returns a generic error to clients while logging the full stack trace.
 
@@ -360,7 +361,7 @@ The following actions are **FORBIDDEN** for any AI agent working on this reposit
 
 2. **No disabled security controls** — Do not disable, bypass, or weaken authentication checks, authorization checks, input validation, or constant-time token comparison — even temporarily, even in tests.
 
-3. **No wildcard CORS** — Do not set `Access-Control-Allow-Origin: *` without explicit approval. The current wildcard is accepted for dev only and must be restricted in production.
+3. **No wildcard CORS** — Do not set `Access-Control-Allow-Origin: *` in any new code. CORS is allowlist-based: origins are configured via `ALLOWED_ORIGINS` (`server/internal/config/config.go`) and matched exactly against the request `Origin` (`server/internal/api/middleware/cors.go`); an empty list emits no CORS headers (same-origin only). Never widen this to a wildcard.
 
 4. **No SQL string concatenation** — Do not construct SQL queries via `fmt.Sprintf`, string concatenation, or template interpolation. Use parameterized queries with `?` placeholders exclusively.
 
@@ -436,3 +437,4 @@ Dependency vulnerabilities are scanned in CI (`.github/workflows/ci.yml`) with `
 | 2026-05-21 | @v0lka | Initial security policy generated from codebase analysis                                                                   |
 | 2026-12-24 | @v0lka | Re-derived from codebase: added webhook endpoint to attack surface, template disclaimer, agentic-omission note, dep counts |
 | 2026-12-25 | @v0lka | Synced CI/CD and dependency-scanning statements with `.github/workflows/ci.yml` |
+| 2026-12-25 | @v0lka | Hardening sync: removed closed risks (per-IP rate limiting, CORS allowlist, 64 KiB body cap) from Known Risks; added `/health/ready` and `/metrics` to the attack surface; updated logging (request ids, readiness failures) and monitoring sections |

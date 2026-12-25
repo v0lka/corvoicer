@@ -417,3 +417,38 @@ func TestClearLeftAtIfCapacityConcurrentLimit(t *testing.T) {
 		t.Fatalf("active participants = %d, want 1 (rejoin must not exceed the cap)", len(active))
 	}
 }
+
+// TestParticipantCountActive pins the active-participants definition used by
+// the corvoicer_active_participants gauge: sessions that have not left, across
+// all rooms.
+func TestParticipantCountActive(t *testing.T) {
+	db := openMigratedDB(t)
+	rooms := NewRoomRepo(db)
+	repo := NewParticipantRepo(db)
+	insertRoomForStreamTest(t, rooms, "room-1")
+	insertRoomForStreamTest(t, rooms, "room-2")
+	ctx := context.Background()
+
+	join := func(id, roomID string) {
+		t.Helper()
+		if err := repo.Create(ctx, newParticipantForTest(id, roomID)); err != nil {
+			t.Fatalf("create participant %s: %v", id, err)
+		}
+	}
+
+	join("p1", "room-1")
+	join("p2", "room-1")
+	join("p3", "room-2")
+	join("p4", "room-1")
+	if err := repo.SetLeftAt(ctx, "p4"); err != nil {
+		t.Fatalf("SetLeftAt: %v", err)
+	}
+
+	count, err := repo.CountActive(ctx)
+	if err != nil {
+		t.Fatalf("CountActive: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("CountActive = %d, want 3 (left participants are not active)", count)
+	}
+}

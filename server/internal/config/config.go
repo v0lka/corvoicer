@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -23,7 +24,17 @@ type Config struct {
 	RoomMaxParticipants int
 	ChatRetentionDays   int
 	ChatMaxPerRoom      int
-	LogLevelStr         string
+	// Rate limits (D-02): per-IP token-bucket parameters applied by the
+	// rate-limit middleware to /api/v1/ requests (the LiveKit webhook is
+	// exempt). Not env-configurable.
+	RateLimitGeneralPerSecond  float64
+	RateLimitGeneralBurst      int
+	RateLimitMessagesPerSecond float64
+	RateLimitMessagesBurst     int
+	LogLevelStr                string
+	// AllowedOrigins lists the exact origins allowed by the CORS middleware.
+	// Empty means no CORS headers are emitted (same-origin only).
+	AllowedOrigins []string
 }
 
 // TLSEnabled returns true if both certificate and key paths are configured
@@ -33,21 +44,26 @@ func (c *Config) TLSEnabled() bool {
 
 func Load() (*Config, error) {
 	cfg := &Config{
-		Port:                getEnv("SERVER_PORT", "8080"),
-		BindAddr:            getEnv("BIND_ADDR", "127.0.0.1"),
-		TLSCertPath:         getEnv("TLS_CERT_PATH", ""),
-		TLSKeyPath:          getEnv("TLS_KEY_PATH", ""),
-		DatabasePath:        getEnv("DATABASE_PATH", "./corvoicer.db"),
-		LiveKitHost:         getEnv("LIVEKIT_HOST", "ws://localhost:7880"),
-		LiveKitAPIKey:       getEnv("LIVEKIT_API_KEY", "devkey"),
-		LiveKitAPISecret:    getEnv("LIVEKIT_API_SECRET", "devsecret"),
-		WHIPBaseURL:         getEnv("WHIP_BASE_URL", ""),
-		InviteTokenSecret:   getEnv("INVITE_TOKEN_SECRET", ""),
-		AdminToken:          getEnv("ADMIN_TOKEN", ""),
-		RoomMaxParticipants: 16,
-		ChatRetentionDays:   30,
-		ChatMaxPerRoom:      5000,
-		LogLevelStr:         getEnv("LOG_LEVEL", "info"),
+		Port:                       getEnv("SERVER_PORT", "8080"),
+		BindAddr:                   getEnv("BIND_ADDR", "127.0.0.1"),
+		TLSCertPath:                getEnv("TLS_CERT_PATH", ""),
+		TLSKeyPath:                 getEnv("TLS_KEY_PATH", ""),
+		DatabasePath:               getEnv("DATABASE_PATH", "./corvoicer.db"),
+		LiveKitHost:                getEnv("LIVEKIT_HOST", "ws://localhost:7880"),
+		LiveKitAPIKey:              getEnv("LIVEKIT_API_KEY", "devkey"),
+		LiveKitAPISecret:           getEnv("LIVEKIT_API_SECRET", "devsecret"),
+		WHIPBaseURL:                getEnv("WHIP_BASE_URL", ""),
+		InviteTokenSecret:          getEnv("INVITE_TOKEN_SECRET", ""),
+		AdminToken:                 getEnv("ADMIN_TOKEN", ""),
+		RoomMaxParticipants:        16,
+		ChatRetentionDays:          30,
+		ChatMaxPerRoom:             5000,
+		RateLimitGeneralPerSecond:  10,
+		RateLimitGeneralBurst:      20,
+		RateLimitMessagesPerSecond: 1,
+		RateLimitMessagesBurst:     5,
+		LogLevelStr:                getEnv("LOG_LEVEL", "info"),
+		AllowedOrigins:             parseCSV(getEnv("ALLOWED_ORIGINS", "")),
 	}
 
 	ttlStr := getEnv("ROOM_DEFAULT_TTL", "24h")
@@ -92,4 +108,23 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// parseCSV splits a comma-separated list, trims whitespace around each
+// element and drops empty entries. Returns nil for an empty result.
+func parseCSV(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if v := strings.TrimSpace(part); v != "" {
+			values = append(values, v)
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	return values
 }

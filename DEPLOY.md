@@ -22,9 +22,10 @@ Step-by-step guide for installing and configuring Corvoicer on a dedicated Linux
 14. [Firewall Configuration](#14-firewall-configuration)
 15. [Starting Services](#15-starting-services)
 16. [Health Check](#16-health-check)
-17. [Backup Configuration](#17-backup-configuration)
-18. [Application Update](#18-application-update)
-19. [Troubleshooting](#19-troubleshooting)
+17. [Monitoring and Alerts](#17-monitoring-and-alerts)
+18. [Backup Configuration](#18-backup-configuration)
+19. [Application Update](#19-application-update)
+20. [Troubleshooting](#20-troubleshooting)
 
 ---
 
@@ -47,7 +48,7 @@ Step-by-step guide for installing and configuring Corvoicer on a dedicated Linux
 
 ### Network Requirements
 
-- **Dedicated public IPv4 address** (NAT is not supported for the server), assigned **directly to the server's network interface**. LiveKit and Ingress advertise this address statically via `node_ip` and must not depend on STUN: providers may block outgoing UDP to STUN ports, which makes LiveKit crash-loop at startup (see [Troubleshooting](#19-troubleshooting)).
+- **Dedicated public IPv4 address** (NAT is not supported for the server), assigned **directly to the server's network interface**. LiveKit and Ingress advertise this address statically via `node_ip` and must not depend on STUN: providers may block outgoing UDP to STUN ports, which makes LiveKit crash-loop at startup (see [Troubleshooting](#20-troubleshooting)).
 - **Domain name** (e.g., `voice.example.com`) pointing to the server IP
 - **HTTPS reachability from the server itself** — LiveKit Server reports ingress lifecycle events to `https://YOUR_DOMAIN/api/v1/webhook/livekit` (section 8.2); without this webhook a dead OBS stream keeps the stream slot occupied
 
@@ -744,14 +745,16 @@ Corvoicer is configured via environment variables. Values are set in the systemd
 | `ADMIN_TOKEN`         | Your token from section 7         | Administrator token (min 8 chars)     |
 | `ROOM_DEFAULT_TTL`    | `24h`                             | Room lifetime                         |
 | `LOG_LEVEL`           | `info`                            | Log level                             |
+| `ALLOWED_ORIGINS`     | _(empty)_                         | Origins allowed by CORS (comma-separated) |
 
 Notes:
 
 - `INVITE_TOKEN_SECRET` must be at least 32 bytes and `ADMIN_TOKEN` at least 8 characters; the server exits at startup if either is missing or too short, or if `ROOM_DEFAULT_TTL` is not a valid Go duration.
+- `ALLOWED_ORIGINS` can stay empty in the standard deployment: nginx serves the SPA and the API on one origin, so no cross-origin headers are needed. Set it only when a separate frontend origin must call the API directly (entries must match the browser `Origin` exactly).
 - `WHIP_BASE_URL` is optional: when unset, the WHIP URL returned by LiveKit Ingress is used.
 - `TLS_CERT_PATH`/`TLS_KEY_PATH` are not used in this setup — TLS terminates at Nginx (section 12).
 - Not configurable by environment (constants in the server): max 16 participants per room, chat retention 30 days, max 5000 chat messages per room.
-- Schema migrations are embedded in the binary and applied automatically on startup; no separate migration step is required when deploying a new version (section 18).
+- Schema migrations are embedded in the binary and applied automatically on startup; no separate migration step is required when deploying a new version (section 19).
 
 ---
 
@@ -1014,6 +1017,13 @@ server {
     location /health {
         proxy_pass http://corvoicer_api/health;
         access_log off;
+    }
+
+    # Metrics stay private: Prometheus scrapes 127.0.0.1:8080 directly
+    # (section 17.1), never through Nginx. Answer 404 (not 403) so the
+    # endpoint's existence is not confirmed from the outside.
+    location = /metrics {
+        return 404;
     }
 
     # Static files (caching)
@@ -1330,6 +1340,30 @@ Expected response:
 { "status": "ok" }
 ```
 
+`/health` is the liveness probe: it proves only that the process is serving HTTP. The readiness probe `/health/ready` additionally checks that SQLite answers a ping and the LiveKit Server API is reachable:
+
+```bash
+# Locally
+curl http://localhost:8080/health/ready
+
+# Via Nginx (HTTPS) — covered by the `location /health` block from section 12.3
+curl https://YOUR_DOMAIN/health/ready
+```
+
+Expected response when both dependencies are healthy:
+
+```json
+{ "status": "ok", "checks": { "database": "ok", "livekit": "ok" } }
+```
+
+When a dependency is down, the endpoint answers `503` with the failed check reported as `"unavailable"`:
+
+```json
+{ "status": "unavailable", "checks": { "database": "ok", "livekit": "unavailable" } }
+```
+
+Both checks always run (each bounded by a ~3 s budget) and the body never contains error details — failure reasons are logged server-side (`journalctl -u corvoicer`). A `503` means "stop routing traffic to this instance" while the process itself may stay alive (`/health` keeps returning `200`); alert on sustained 503s with the `CorvoicerReadinessDown` rule from section 17.2.
+
 ### 16.3. Check Logs
 
 ```bash
@@ -1382,13 +1416,194 @@ Expect `HTTP/2 200`. To confirm the whole chain, start a stream, kill OBS, and c
 journalctl -u corvoicer -f | grep webhook
 ```
 
-A line `webhook: cleaned up dead stream` means LiveKit delivered `ingress_ended` and the slot was released. If nothing appears, re-check the `webhook:` block in `/etc/livekit/config.yaml` (section 8.2) and see troubleshooting 19.10.
+A line `webhook: cleaned up dead stream` means LiveKit delivered `ingress_ended` and the slot was released. If nothing appears, re-check the `webhook:` block in `/etc/livekit/config.yaml` (section 8.2) and see troubleshooting 20.10.
 
 ---
 
-## 17. Backup Configuration
+## 17. Monitoring and Alerts
 
-### 17.1. Create Backup Script
+Corvoicer exposes three operational endpoints, all outside `/api/v1/` and never rate-limited:
+
+| Endpoint            | Purpose                                                                                                                      |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`       | Liveness: static `{"status":"ok"}` — proves the process serves HTTP (section 16.2).                                           |
+| `GET /health/ready` | Readiness: SQLite ping + LiveKit API reachability; `503` when either dependency is down (section 16.2).                        |
+| `GET /metrics`      | Prometheus exposition: `corvoicer_*` application metrics plus standard `go_*`/`process_*` runtime metrics (section 17.1).      |
+
+### 17.1. Prometheus Scraping
+
+Install Prometheus and scrape the server directly on its bind address — never through Nginx:
+
+```bash
+apt install -y prometheus
+```
+
+Add this job to the `scrape_configs` of `/etc/prometheus/prometheus.yml`:
+
+```yaml
+scrape_configs:
+  - job_name: corvoicer
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['localhost:8080']
+```
+
+```bash
+systemctl restart prometheus
+# verify the target is up
+curl -s http://localhost:9090/api/v1/targets | grep -o '"health":"up"'
+```
+
+Why localhost:
+
+- The application binds to `127.0.0.1:8080` (`BIND_ADDR`, section 10.1), so Prometheus on the same server reaches `/metrics` without any exposure to the Internet.
+- The Nginx config from section 12.3 answers `404` for `/metrics`. Keep it that way: the exposition contains no user data or secrets, but it reveals traffic levels, room/participant counts and Go runtime details — outside observers have no business seeing it. Do not add a `location /metrics` proxy pass.
+- The scrape itself is counted like any other request (`corvoicer_http_requests_total{method="GET",code="200"}` grows by one per scrape) — that is expected, not a leak.
+
+Metric catalogue (the authoritative list lives in `specs/architecture/network-topology.md`):
+
+| Metric                                                                                          | Kind      | Labels                        | Meaning                                                                     |
+| ----------------------------------------------------------------------------------------------- | --------- | ----------------------------- | ---------------------------------------------------------------------------- |
+| `corvoicer_http_requests_total`                                                                 | counter   | `method`, `code`              | Every HTTP response, including limiter `429`s and panic `500`s.              |
+| `corvoicer_http_request_duration_seconds`                                                       | histogram | `method`                      | Request latency.                                                             |
+| `corvoicer_webhook_events_total`                                                                | counter   | `event`                       | Verified LiveKit webhook events received.                                    |
+| `corvoicer_webhook_errors_total`                                                                | counter   | `kind` (`verify`/`handle`)    | Webhook signature-verification and handling failures.                        |
+| `corvoicer_cleanup_deleted_total`                                                               | counter   | `kind` (`rooms`/`messages`)   | Entities deleted by the background cleanup job.                              |
+| `corvoicer_cleanup_errors_total`                                                                | counter   | `kind` (`rooms`/`messages`)   | Failed cleanup steps.                                                        |
+| `corvoicer_active_rooms`, `corvoicer_active_participants`, `corvoicer_active_streams`           | gauge     | —                             | Active entities, refreshed every 30 s.                                       |
+| `go_*`, `process_*`                                                                             | various   | —                             | Standard Go runtime / process collectors.                                    |
+
+### 17.2. Alert Rules
+
+What to alert on, and why:
+
+| Condition                                            | Reason                                                                                                   |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Sustained 5xx rate                                   | Handlers are failing (panic-`500`s from `Recovery`, or readiness `503`s).                                 |
+| Growing `corvoicer_webhook_errors_total`             | `ingress_ended` events are rejected or mishandled — dead streams keep their slot (section 16.6, 20.10).   |
+| `/health/ready` answering `503` for several minutes  | SQLite or the LiveKit Server is unreachable; the instance should not receive traffic.                     |
+| Growing `corvoicer_cleanup_errors_total`             | Expired rooms / old messages are no longer deleted (the job runs every 5 minutes).                        |
+
+Create the rules file:
+
+```bash
+mkdir -p /etc/prometheus/rules
+nano /etc/prometheus/rules/corvoicer.yml
+```
+
+```yaml
+groups:
+  - name: corvoicer
+    rules:
+      - alert: CorvoicerHigh5xxRate
+        expr: |
+          sum(rate(corvoicer_http_requests_total{code=~"5.."}[5m]))
+            / clamp_min(sum(rate(corvoicer_http_requests_total[5m])), 1e-9) > 0.02
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Corvoicer 5xx rate above 2% for 10 minutes"
+          description: >-
+            More than 2% of responses are 5xx. Inspect journalctl -u corvoicer
+            and match log lines by request_id (the same id the client sees in
+            the X-Request-ID response header).
+
+      - alert: CorvoicerWebhookErrors
+        expr: increase(corvoicer_webhook_errors_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "LiveKit webhook errors in the last 15 minutes"
+          description: >-
+            Signature verification (kind=verify) or event handling (kind=handle)
+            is failing; dead-stream cleanup may not work. See section 16.6 and
+            troubleshooting 20.10.
+
+      - alert: CorvoicerCleanupErrors
+        expr: increase(corvoicer_cleanup_errors_total[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cleanup job errors in the last hour"
+          description: >-
+            The background cleanup (runs every 5 minutes) is failing: expired
+            rooms or old chat messages are not being deleted. Check
+            journalctl -u corvoicer for the failing step.
+
+      - alert: CorvoicerReadinessDown
+        expr: probe_success{job="corvoicer-ready"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "/health/ready has answered 503 for over 5 minutes"
+          description: >-
+            SQLite or the LiveKit Server is unreachable from Corvoicer. The
+            instance must not receive traffic until it recovers.
+```
+
+Load the rules and restart Prometheus:
+
+```yaml
+# /etc/prometheus/prometheus.yml (top level, next to scrape_configs)
+rule_files:
+  - /etc/prometheus/rules/*.yml
+```
+
+```bash
+systemctl restart prometheus
+curl -s http://localhost:9090/api/v1/rules | grep -o '"name":"Corvoicer' | wc -l   # 4 alerts loaded
+```
+
+The thresholds above are starting points — tune them to your traffic. On a quiet server a single `500` dominates the 5xx ratio; `for: 10m` keeps one-off failures from paging.
+
+**Readiness alerting needs an active probe.** Prometheus scrapes metrics endpoints, so it cannot itself evaluate the JSON `/health/ready`. The standard tool is the blackbox exporter (its `http_2xx` module fails on `503` — exactly the condition to catch):
+
+```bash
+apt install -y prometheus-blackbox-exporter
+```
+
+```yaml
+# /etc/prometheus/prometheus.yml (scrape_configs, next to the corvoicer job)
+  - job_name: corvoicer-ready
+    scrape_interval: 15s
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://localhost:8080/health/ready
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: localhost:9115   # prometheus-blackbox-exporter
+```
+
+If something already probes `/health/ready` on a schedule (an uptime monitor, a load balancer), the application counter is an alternative: every `503` the endpoint emits is counted, so `increase(corvoicer_http_requests_total{code="503"}[15m]) > 0` fires on sustained unavailability.
+
+Alert delivery (email, messengers, on-call) is Alertmanager territory (`apt install prometheus-alertmanager`); configuring it is out of scope for this guide. Without Alertmanager the rules are still visible in the Prometheus UI at `http://localhost:9090/alerts`.
+
+### 17.3. Reverse Proxy and Rate Limiting (accepted trade-off D-02)
+
+The rate limiter lives in the application, not in the proxy: every `/api/v1/` request (except the LiveKit webhook) passes a per-IP token bucket — 10 req/s with a burst of 20 for general endpoints, 1 req/s with a burst of 5 for message posts. An exhausted bucket is answered with `429 RATE_LIMITED` (counted in `corvoicer_http_requests_total{code="429"}` and logged with its `request_id`).
+
+The bucket key is the transport-level peer address. Behind a reverse proxy **all clients appear to the application as one address** and share a single bucket — in this deployment every visitor arrives from `127.0.0.1`, so the numbers above are aggregate limits for the whole deployment. This is an accepted trade-off (decision D-02):
+
+- The limiter never trusts `X-Forwarded-For` / `X-Real-IP`: any client can forge those headers, and trusting them would let an attacker rotate to a fresh bucket per request.
+- A shared 10 req/s / burst 20 aggregate is ample for the intended scale (self-hosted single node, rooms of up to 16 participants).
+- If true per-client edge limits ever become necessary, optional `limit_req`-style rules keyed on the real client address can be added to the reverse proxy — the application-level limiter then acts as a backstop, not the primary control. Nothing in the application depends on such configuration.
+
+The limits are compile-time constants (`server/internal/config/config.go`), not environment variables; changing them requires rebuilding the binary (section 19).
+
+---
+
+## 18. Backup Configuration
+
+### 18.1. Create Backup Script
 
 ```bash
 nano /usr/local/bin/backup-corvoicer.sh
@@ -1421,19 +1636,19 @@ find "$BACKUP_DIR" -name "corvoicer_*.db.gz" -mtime +7 -delete
 echo "Backup completed: $BACKUP_DIR/corvoicer_$TIMESTAMP.db.gz"
 ```
 
-### 17.2. Set Permissions
+### 18.2. Set Permissions
 
 ```bash
 chmod +x /usr/local/bin/backup-corvoicer.sh
 ```
 
-### 17.3. Test Run
+### 18.3. Test Run
 
 ```bash
 /usr/local/bin/backup-corvoicer.sh
 ```
 
-### 17.4. Configure Cron
+### 18.4. Configure Cron
 
 ```bash
 crontab -e
@@ -1445,7 +1660,7 @@ Add line (backup every day at 2:00):
 0 2 * * * /usr/local/bin/backup-corvoicer.sh >> /var/log/corvoicer-backup.log 2>&1
 ```
 
-### 17.5. Check Cron
+### 18.5. Check Cron
 
 ```bash
 crontab -l
@@ -1453,16 +1668,16 @@ crontab -l
 
 ---
 
-## 18. Application Update
+## 19. Application Update
 
-### 18.1. Get Updates
+### 19.1. Get Updates
 
 ```bash
 cd /opt/corvoicer
 git pull origin main
 ```
 
-### 18.2. Rebuild Frontend
+### 19.2. Rebuild Frontend
 
 ```bash
 cd /opt/corvoicer/web
@@ -1470,29 +1685,29 @@ npm install
 npm run build
 ```
 
-### 18.3. Copy Frontend
+### 19.3. Copy Frontend
 
 ```bash
 rm -rf /opt/corvoicer/server/cmd/server/dist/*
 cp -r /opt/corvoicer/web/dist/* /opt/corvoicer/server/cmd/server/dist/
 ```
 
-### 18.4. Rebuild Backend
+### 19.4. Rebuild Backend
 
 ```bash
 cd /opt/corvoicer/server
 go build -o /opt/corvoicer/server-bin ./cmd/server/
 ```
 
-### 18.5. Restart Service
+### 19.5. Restart Service
 
 ```bash
 systemctl restart corvoicer
 ```
 
-Schema migrations embedded in the rebuilt binary are applied automatically during startup (`schema_migrations` records applied versions), so old databases are upgraded in place — back up the database first (section 17).
+Schema migrations embedded in the rebuilt binary are applied automatically during startup (`schema_migrations` records applied versions), so old databases are upgraded in place — back up the database first (section 18).
 
-### 18.6. Verify
+### 19.6. Verify
 
 ```bash
 systemctl status corvoicer
@@ -1502,9 +1717,9 @@ curl https://YOUR_DOMAIN/health
 
 ---
 
-## 19. Troubleshooting
+## 20. Troubleshooting
 
-### 19.1. Service Won't Start
+### 20.1. Service Won't Start
 
 ```bash
 # Check status
@@ -1521,7 +1736,7 @@ livekit-server --config /etc/livekit/config.yaml --dev
 INGRESS_CONFIG_FILE=/etc/livekit/ingress.yaml ingress
 ```
 
-### 19.2. WebRTC Won't Connect
+### 20.2. WebRTC Won't Connect
 
 ```bash
 # Check UDP ports
@@ -1534,7 +1749,7 @@ ufw status verbose
 journalctl -u livekit -f
 ```
 
-### 19.3. Database Locked
+### 20.3. Database Locked
 
 ```bash
 # Check processes
@@ -1544,7 +1759,7 @@ lsof /var/lib/corvoicer/corvoicer.db
 systemctl restart corvoicer
 ```
 
-### 19.4. Enable Debug Logs
+### 20.4. Enable Debug Logs
 
 ```bash
 # Edit service
@@ -1566,7 +1781,7 @@ systemctl restart corvoicer
 journalctl -u corvoicer -f
 ```
 
-### 19.5. Check SSL Certificate
+### 20.5. Check SSL Certificate
 
 ```bash
 # Certificate information
@@ -1576,13 +1791,13 @@ openssl s_client -connect YOUR_DOMAIN:443 -servername YOUR_DOMAIN < /dev/null 2>
 certbot certificates
 ```
 
-### 19.6. Restart All Services
+### 20.6. Restart All Services
 
 ```bash
 systemctl restart redis-server livekit livekit-ingress corvoicer nginx
 ```
 
-### 19.7. LiveKit (and Ingress) Crash-Loop: "could not resolve external IP"
+### 20.7. LiveKit (and Ingress) Crash-Loop: "could not resolve external IP"
 
 **Symptom:** `livekit` restarts every ~30-40 seconds; through `Requires=livekit.service` in the ingress unit, `livekit-ingress` flaps too. `systemctl show livekit -p NRestarts` grows continuously. The journal shows:
 
@@ -1604,7 +1819,7 @@ A timeout (while other UDP traffic, e.g. DNS, works) indicates provider-level ST
 **Fix — pin the public IP statically** (requires the address to be assigned directly to the network interface, as in section 1):
 
 1. In `/etc/livekit/config.yaml`, `rtc` section: replace `use_external_ip: true` with `node_ip: <SERVER_PUBLIC_IP>` and remove any `stun_servers`.
-2. In `/etc/livekit/ingress.yaml`, `rtc_config` section: the same `node_ip` (see 19.9 — an empty `node_ip` there is broken too).
+2. In `/etc/livekit/ingress.yaml`, `rtc_config` section: the same `node_ip` (see 20.9 — an empty `node_ip` there is broken too).
 3. `systemctl restart livekit livekit-ingress corvoicer`.
 
 **Notes:**
@@ -1613,7 +1828,7 @@ A timeout (while other UDP traffic, e.g. DNS, works) indicates provider-level ST
 - If configs are patched by a script, re-apply `chown root:livekit` and `chmod 640` afterwards: an atomic rewrite (temp file + rename) recreates the config owned by `root:root`, and the `livekit` user can no longer read it — the service then exits silently.
 - Alert on restart counters (`systemctl show ... -p ActiveState,NRestarts`): during the 2026-11-19 incident a ~37-second crash-loop ran for hours before anyone noticed.
 
-### 19.8. OBS WHIP Fails Instantly After Start (HTTP 201, then Connecting -> Failed)
+### 20.8. OBS WHIP Fails Instantly After Start (HTTP 201, then Connecting -> Failed)
 
 **Symptom:** OBS receives the WHIP `201` answer, but the connection fails within ~50 ms and no media packets are sent (`tcpdump -ni any udp portrange 60000-60100` stays empty during the attempt).
 
@@ -1630,7 +1845,7 @@ rtc_config:
 
 Restart `livekit-ingress` and verify that a WHIP answer contains only IPv4 candidates.
 
-### 19.9. WHIP Returns 503 "timed out while waiting for ICE candidate gathering"
+### 20.9. WHIP Returns 503 "timed out while waiting for ICE candidate gathering"
 
 **Symptom:** every WHIP request fails with `503` after ~5 seconds; OBS reports an error after a noticeable delay.
 
@@ -1638,7 +1853,7 @@ Restart `livekit-ingress` and verify that a WHIP answer contains only IPv4 candi
 
 **Fix:** set `rtc_config.node_ip: <SERVER_PUBLIC_IP>` (section 9.2), restart `livekit-ingress`. WHIP should answer `201` in well under a second, with host candidates for the public IP in the SDP answer.
 
-### 19.10. Stream Slot Stays Occupied After OBS Stops
+### 20.10. Stream Slot Stays Occupied After OBS Stops
 
 **Symptom:** the broadcaster cannot start a new stream — `409 STREAM_SLOT_OCCUPIED` — although OBS is closed; the room still reports an active stream.
 
@@ -1657,7 +1872,7 @@ grep -A4 '^webhook:' /etc/livekit/config.yaml
 
 **Fix:** add the `webhook:` block from section 8.2 (with `api_key` matching an entry in `keys:` and `urls: ["https://YOUR_DOMAIN/api/v1/webhook/livekit"]`), restart `livekit`, and verify with section 16.6.
 
-### 19.11. Corvoicer Exits at Startup With a Config Error
+### 20.11. Corvoicer Exits at Startup With a Config Error
 
 **Symptom:** the unit restarts repeatedly and the journal shows one of:
 
@@ -1681,6 +1896,9 @@ After completing all steps, verify:
 
 - [ ] All services running: `systemctl status redis-server livekit livekit-ingress corvoicer nginx`
 - [ ] Health endpoint responds: `curl https://YOUR_DOMAIN/health`
+- [ ] Readiness endpoint responds: `curl https://YOUR_DOMAIN/health/ready` (section 16.2)
+- [ ] Prometheus scrapes `localhost:8080/metrics`; alert rules loaded (section 17)
+- [ ] Metrics are not exposed through Nginx: `curl -i https://YOUR_DOMAIN/metrics` answers `404` (section 17.1)
 - [ ] LiveKit `webhook:` points at `https://YOUR_DOMAIN/api/v1/webhook/livekit` and responds `200` (section 16.6)
 - [ ] HTTPS works: browser shows no certificate warnings
 - [ ] Autostart enabled: `systemctl is-enabled redis-server livekit livekit-ingress corvoicer nginx`

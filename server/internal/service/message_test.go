@@ -69,6 +69,8 @@ func (f *fakeParticipantRepo) ListActiveByRoom(ctx context.Context, roomID strin
 	return nil, nil
 }
 
+func (f *fakeParticipantRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
+
 func activeParticipant(id, roomID string) *domain.ParticipantSession {
 	return &domain.ParticipantSession{
 		ParticipantSessionID: id,

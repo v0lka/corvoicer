@@ -100,7 +100,7 @@ Notes:
   - Timestamps formatted with RFC3339 in UTC via `api.FormatTime`.
 - Logging:
   - Use structured logging with `log/slog` (`slog.NewJSONHandler` in `main.go`); keep keys stable.
-  - Middleware chain order is `Recovery -> Logger -> CORS -> mux` (`internal/api/middleware`).
+  - Middleware chain order is `Metrics -> RequestID -> Recovery -> Logger -> CORS -> RateLimit -> mux` (`internal/api/middleware` + `internal/metrics`).
 - Layering (enforced by `internal/architecture` tests — see below):
   - `internal/domain`, `internal/api`, `internal/config` import the standard library only.
   - `internal/api/handlers` must not import `database/sql`, `modernc.org/sqlite` or `internal/repository/sqlite`.

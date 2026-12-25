@@ -11,13 +11,17 @@ func Logger(next http.Handler) http.Handler {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
-		slog.Info("request",
+		attrs := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", sw.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 			"remote", r.RemoteAddr,
-		)
+		}
+		if id := RequestIDFromContext(r.Context()); id != "" {
+			attrs = append(attrs, "request_id", id)
+		}
+		slog.Info("request", attrs...)
 	})
 }
 

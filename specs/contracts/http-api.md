@@ -2,7 +2,7 @@
 
 ## Boundary Rule
 
-Clients (the SPA via `web/src/services/api.ts`, or any HTTP client) call the Go Control API over same-origin JSON HTTP under `/api/v1`; the Control API never calls out to client code. All request bodies are JSON, decoded with `DisallowUnknownFields`, and all responses are JSON. Errors always use the envelope `{"error":{"code":"<STABLE_CODE>","message":"<text>"}}`.
+Clients (the SPA via `web/src/services/api.ts`, or any HTTP client) call the Go Control API over same-origin JSON HTTP under `/api/v1`; the Control API never calls out to client code. All request bodies are JSON, decoded with `DisallowUnknownFields` and capped at 64 KiB (`api.MaxJSONBodyBytes`, enforced via `http.MaxBytesReader` in `api.DecodeJSON`; larger bodies are answered `413 PAYLOAD_TOO_LARGE`), and all responses are JSON. Errors always use the envelope `{"error":{"code":"<STABLE_CODE>","message":"<text>"}}`.
 
 ## Interfaces
 
@@ -20,7 +20,9 @@ Clients (the SPA via `web/src/services/api.ts`, or any HTTP client) call the Go 
 | `POST /api/v1/rooms/{room_id}/messages` | `handlers.MessageHandler.SendMessage` | SPA (`sendChatMessage`) | Persist a chat message |
 | `GET /api/v1/rooms/{room_id}/messages` | `handlers.MessageHandler.GetMessages` | SPA (`getChatHistory`) | Load chat history page |
 | `POST /api/v1/webhook/livekit` | `main.livekitWebhook` | LiveKit Server | Ingress lifecycle events |
-| `GET /health` | anonymous handler | ops / probes | Health check |
+| `GET /health` | anonymous handler | ops / probes | Health check (liveness: static `{"status":"ok"}`) |
+| `GET /health/ready` | `main.healthReady` | ops / probes | Readiness check (SQLite ping + LiveKit API reachability) |
+| `GET /metrics` | `metrics.Handler` | ops / Prometheus scrape | Prometheus exposition of the default registry (not JSON) |
 | `GET /` | `main.spaHandler` | browsers | Embedded SPA assets (not JSON) |
 
 ### Request / Response Details
@@ -33,6 +35,8 @@ pins the field names). The SPA's TypeScript counterparts in
 | Endpoint | Request struct | Response struct |
 | --- | --- | --- |
 | `GET /health` | — | `{"status":"ok"}` |
+| `GET /health/ready` | — | `200` `readinessResponse`: `{"status":"ok","checks":{"database":"ok","livekit":"ok"}}`; `503` `{"status":"unavailable","checks":{"database":"ok"\|"unavailable","livekit":"ok"\|"unavailable"}}` |
+| `GET /metrics` | — | `200` Prometheus text exposition (not JSON): `corvoicer_*` metrics plus `go_`/`process_` |
 | `POST /api/v1/auth/validate-admin-token` | `validateAdminTokenRequest` | `validateAdminTokenResponse` |
 | `POST /api/v1/rooms` | `createRoomRequest` | `createRoomResponse` (`201`) |
 | `POST /api/v1/rooms/join` | `joinRoomRequest` | `joinRoomResponse` |
@@ -61,6 +65,8 @@ Validation and error codes per endpoint:
 - `POST .../messages`: `400 MISSING_FIELDS` (`participant_session_id` or `client_message_id` is missing), `400 INVALID_MESSAGE` (text is empty or longer than 2000 characters), `404 PARTICIPANT_NOT_FOUND` (sender is not an existing, active participant of this room), `500 SEND_FAILED` (also duplicate `client_message_id`).
 - `GET .../messages`: query `limit` (1–100; absent or out-of-range -> 100) and `before` (message ID cursor); newest-first (`created_at DESC`) with `display_name` joined from `participant_sessions`; `500 GET_MESSAGES_FAILED`.
 - `POST /api/v1/webhook/livekit`: signature verified with `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; only `ingress_ended` for a `stream:` identity is processed (ends the stream, clears the slot); the handler performs no outbound LiveKit call (the ingress already ended) and always answers `200`. Not called by the SPA.
+- `GET /health/ready`: no request body. Under a single ~3 s context derived from the request (`healthReadyTimeout`), it pings SQLite (`dbPinger.PingContext`, satisfied by `*sql.DB`) and calls LiveKit (`lkChecker.ListRooms`, satisfied by `*livekit.RoomServiceClient`); both checks always run, so the body reports every dependency. Both pass -> `200`; any failure -> `503` with the failed check(s) reported as `"unavailable"`. The `503` body is the readiness status JSON, **not** the error envelope — internal error details are never returned (failure reasons are logged server-side with `slog.Warn`). Not called by the SPA.
+- `GET /metrics`: no request body and no parameters. Serves the default Prometheus registry via `promhttp` (see [network-topology.md](../architecture/network-topology.md) for the metric catalogue): the `corvoicer_*` metrics registered by `server/internal/metrics` — including the request counter and latency histogram fed by `metrics.HTTPMiddleware`, the outermost middleware — plus the standard `go_`/`process_` collectors. The response is the Prometheus text exposition format, not the JSON error envelope. Outside `/api/v1/` and never rate-limited; not called by the SPA.
 
 ### Error Code Catalog
 
@@ -75,6 +81,8 @@ Validation and error codes per endpoint:
 | `MISSING_ROOM_ID` | 400 | get room, mute |
 | `MISSING_PARTICIPANT_ID` | 400 | mute |
 | `MISSING_REQUESTER_ID` | 400 | mute |
+| `PAYLOAD_TOO_LARGE` | 413 | all JSON endpoints (body over 64 KiB) |
+| `RATE_LIMITED` | 429 | all `/api/v1/` endpoints except the LiveKit webhook (rate-limit middleware) |
 | `INVALID_ADMIN_TOKEN` | 403 | create |
 | `INVALID_TOKEN` | 401 | join |
 | `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` | 410 | join, rejoin |
@@ -88,25 +96,39 @@ Validation and error codes per endpoint:
 | `CREATE_ROOM_FAILED`, `TOKEN_GENERATION_FAILED`, `JOIN_FAILED`, `REJOIN_FAILED`, `GET_ROOM_FAILED`, `LEAVE_FAILED`, `MUTE_FAILED`, `START_STREAM_FAILED`, `STOP_STREAM_FAILED`, `SEND_FAILED`, `GET_MESSAGES_FAILED` | 500 | respective endpoints |
 | `INTERNAL_ERROR` | 500 | recovery middleware (panic) |
 
+### Rate Limiting
+
+A per-IP token-bucket rate limiter (`middleware.RateLimiter`, constructed in `server/cmd/server/main.go` from the `config` constants) guards the JSON API:
+
+- Scope: every path under `/api/v1/` except `POST /api/v1/webhook/livekit` — a trusted channel from LiveKit Server authenticated by webhook signature, so it is never limited. `/health`, `/health/ready`, `/metrics` and the SPA (`GET /`) are outside `/api/v1/` and never limited.
+- Buckets: a general bucket (refill 10 req/s, burst 20) applies to every in-scope request; `POST /api/v1/rooms/{room_id}/messages` (method `POST` + path prefix `/api/v1/rooms/` + suffix `/messages`) must additionally pass a stricter bucket (refill 1 req/s, burst 5). A request rejected by one bucket consumes nothing from the other; both refill continuously over time.
+- Client key: the host part of `RemoteAddr` (the transport-level peer address). Proxy headers such as `X-Forwarded-For`/`X-Real-IP` are never trusted — a client can forge them to rotate keys and bypass per-IP limits; the trade-off behind a reverse proxy is documented in [network-topology.md](../architecture/network-topology.md).
+- An exhausted bucket is answered with `429 RATE_LIMITED`. The limiter is the innermost middleware, so the 429 envelope still carries `X-Request-ID` and is logged by the `Logger` middleware.
+- A background sweeper removes buckets idle long enough to have refilled to capacity (recreating them is behavior-neutral); `RateLimiter.Stop()` halts it at shutdown.
+- Enforced by `TestRateLimitGeneralBurstThen429`, `TestRateLimitGeneralBucketRecoversOverTime`, `TestRateLimitMessagesBucketRecoversOverTime`, `TestRateLimitMessagesStrictBucket`, `TestRateLimitIndependentBucketsPerIP`, `TestRateLimitExemptPathsAreNotLimited`, `TestRateLimitIgnoresForwardedHeaders`, `TestRateLimitedResponseCarriesRequestID` (middleware suite) and `TestConfigConstants` (config suite).
+
 ## Initialization
 
-- Routes are registered in `server/cmd/server/main.go` using Go 1.22+ `http.ServeMux` patterns; handlers call `Register(mux)`.
-- Middleware wraps the mux: `Recovery -> Logger -> CORS -> mux`; CORS answers preflight `OPTIONS` with `204` — enforced by `TestCORSPreflightShortCircuits` (middleware suite).
+- Routes are registered in `server/cmd/server/main.go` using Go 1.22+ `http.ServeMux` patterns; handlers call `Register(mux)`. `GET /metrics` serves the Prometheus exposition from the default registry (`server/internal/metrics`), registered next to the health probes.
+- Middleware wraps the mux: `Metrics -> RequestID -> Recovery -> Logger -> CORS -> RateLimit -> mux`. `metrics.HTTPMiddleware` (`server/internal/metrics`) is outermost so it counts every request (`corvoicer_http_requests_total{method,code}`) and its latency (`corvoicer_http_request_duration_seconds{method}`) with the real response status — including the limiter's `429` rejections and the `500`s `Recovery` writes for panics. `RequestID` assigns every request a server-generated id (16 random bytes from `crypto/rand`, hex) that is set on the `X-Request-ID` response header before the inner handlers run; a client-supplied `X-Request-ID` request header is ignored — enforced by `TestRequestIDSetsResponseHeader`, `TestRequestIDIgnoresClientSuppliedHeader` (middleware suite). CORS is configured by `ALLOWED_ORIGINS` (CSV, parsed by `config.Load` into `Config.AllowedOrigins`): an empty list emits no CORS headers (same-origin only — the SPA is served by the same server); a request whose `Origin` header exactly matches an entry gets `Access-Control-Allow-Origin: <origin>` (echo), `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization` and `Vary: Origin`; preflight `OPTIONS` with an allowed origin is answered with `204` without calling the next handler; requests with a missing or non-matching `Origin` continue into the mux without CORS headers — enforced by `TestCORSHeaders`, `TestCORSPreflightShortCircuits`, `TestCORSEmptyAllowedListEmitsNoHeaders`, `TestCORSUnknownOriginGetsNoHeaders` (middleware suite). The `RateLimit` middleware is a stateful `middleware.RateLimiter` constructed from the rate-limit constants in `config.Load` (see [Rate Limiting](#rate-limiting)) and placed innermost, so CORS preflights short-circuit before it and its `429` responses pass back out through Logger and RequestID; its background sweeper is stopped via `defer rateLimiter.Stop()`.
 - `/api/v1/webhook/livekit` receives an `auth.SimpleKeyProvider` built from the LiveKit API key and secret.
 - `GET /` serves the embedded `dist` filesystem with SPA fallback to `index.html`.
 
 ## Data Flow Across Boundary
 
-- Request: `snake_case` JSON; unknown fields are rejected — enforced by `TestDecodeJSONRejectsUnknownFields` (api suite).
-- Response: `snake_case` JSON; times are UTC RFC 3339 — enforced by `TestFormatTimeIsUTCRFC3339` (api suite).
+- Request: `snake_case` JSON; unknown fields are rejected — enforced by `TestDecodeJSONRejectsUnknownFields` (api suite). Request bodies are capped at 64 KiB (`api.MaxJSONBodyBytes`); larger bodies are rejected with `413 PAYLOAD_TOO_LARGE` before any validation runs — enforced by `TestDecodeJSONRejectsBodyOver64KiB`, `TestDecodeJSONAcceptsBodyJustUnderLimit` (api suite), `TestCreateRoomRejectsOversizedBody` (handlers suite).
+- Response: `snake_case` JSON; times are UTC RFC 3339 — enforced by `TestFormatTimeIsUTCRFC3339` (api suite). Every response carries a non-empty `X-Request-ID` header with the server-generated request id (set by the `RequestID` middleware before the inner handlers run, so it is present on error and panic responses too; the request log line's `request_id` equals the header value) — enforced by `TestRequestIDSetsResponseHeader`, `TestLoggerIncludesRequestID` (middleware suite).
 - Success statuses are `200` (most) or `201` (room create, message persist).
 - `GET /health` writes `{"status":"ok"}` directly.
+- `GET /health/ready` runs the two dependency checks under one bounded (~3 s) context and writes the readiness status JSON (`200`/`503`) directly via `api.WriteJSON`; it is outside `/api/v1/` and never rate-limited, and it returns per-check status only — never internal error details.
+- `GET /metrics` writes the Prometheus text exposition directly (not JSON); the outermost metrics middleware counts the scrape itself like any other request.
 
 ## Error Propagation
 
 - Service sentinel errors (`domain.Err*`) are mapped to the catalog codes by the handlers using `errors.Is`.
 - Non-sentinel errors are logged (where applicable) and mapped to a generic `500 <ACTION>_FAILED`; internal details are not returned.
 - `api.WriteError(w, status, code, message)` produces the uniform envelope — enforced by `TestWriteErrorEnvelope` (api suite).
+- `api.WriteDecodeError(w, err)` maps `api.DecodeJSON` failures: `api.ErrRequestBodyTooLarge` (body over `api.MaxJSONBodyBytes`) -> `413 PAYLOAD_TOO_LARGE`; any other decode error -> `400 INVALID_REQUEST` — enforced by `TestWriteDecodeError` (api suite).
 - The recovery middleware converts panics into `500 INTERNAL_ERROR` and logs the stack — enforced by `TestRecoveryReturnsJSONErrorEnvelope` (middleware suite).
 
 ## Breaking Change Checklist
@@ -118,3 +140,6 @@ Validation and error codes per endpoint:
 - Change the error envelope shape -> update `api.WriteError` and every `web/src/services/api.ts` error parser.
 - Change the admin-token transport (currently JSON body field `admin_token`) -> update `web/src/services/api.ts`, `README.md` examples, and the create/validate handlers.
 - Change the webhook path or event handling -> update the LiveKit configuration and webhook verification.
+- Change the rate-limit constants, scope or exemptions -> update `internal/config` (+ `TestConfigConstants`), the [Rate Limiting](#rate-limiting) section above, [security-model.md](../architecture/security-model.md) and [network-topology.md](../architecture/network-topology.md).
+- Change the readiness checks (dependencies, timeout, response shape) -> update the `healthReady` wiring in `server/cmd/server/main.go`, the fakes in `server/cmd/server/main_test.go`, this contract and [network-topology.md](../architecture/network-topology.md).
+- Change the metrics endpoint, metric names, label kinds or the middleware chain position -> update `server/internal/metrics`, the wiring in `server/cmd/server/main.go`, this contract and [network-topology.md](../architecture/network-topology.md).

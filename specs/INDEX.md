@@ -12,6 +12,7 @@ Navigation entry point for the Corvoicer specification system. Start here to fin
 | Review auth, tokens, trust boundaries, accepted risks | [security-model.md](architecture/security-model.md) |
 | Change ports, STUN/ICE, ingress/LiveKit or deployment topology | [network-topology.md](architecture/network-topology.md) |
 | Add/change a REST endpoint or response field | [http-api.md](contracts/http-api.md), [layers.md](architecture/layers.md), [web-server.md](contracts/web-server.md) |
+| Change rate limits, limiter scope or the middleware chain | [http-api.md](contracts/http-api.md), [security-model.md](architecture/security-model.md), [network-topology.md](architecture/network-topology.md) |
 | Change room creation, joining, rejoining or leaving | [domains/rooms/README.md](domains/rooms/README.md), [http-api.md](contracts/http-api.md), [persistence.md](contracts/persistence.md) |
 | Change invite token format or expiry | [domains/rooms/invite-tokens.md](domains/rooms/invite-tokens.md), [security-model.md](architecture/security-model.md), [ADR-004](decisions/004-hmac-invite-tokens.md) |
 | Change participant fields, roles or presence | [domains/participants/README.md](domains/participants/README.md), [persistence.md](contracts/persistence.md), [http-api.md](contracts/http-api.md) |

@@ -15,11 +15,13 @@ import (
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/webhook"
+	"github.com/vkochetkov/corvoicer/server/internal/api"
 	"github.com/vkochetkov/corvoicer/server/internal/api/handlers"
 	"github.com/vkochetkov/corvoicer/server/internal/api/middleware"
 	"github.com/vkochetkov/corvoicer/server/internal/config"
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
 	lk "github.com/vkochetkov/corvoicer/server/internal/livekit"
+	"github.com/vkochetkov/corvoicer/server/internal/metrics"
 	"github.com/vkochetkov/corvoicer/server/internal/repository/sqlite"
 	"github.com/vkochetkov/corvoicer/server/internal/service"
 )
@@ -91,6 +93,16 @@ func main() {
 		w.Write([]byte(`{"status":"ok"}`))
 	})
 
+	// Readiness probe: dependency checks (SQLite ping + LiveKit API
+	// reachability). /health above stays the static liveness probe; both sit
+	// outside /api/v1/ and are never rate-limited.
+	mux.HandleFunc("GET /health/ready", healthReady(db, roomServiceClient))
+
+	// Prometheus metrics (D-06): exposition endpoint on the default registry
+	// (corvoicer_* plus go_/process_). Ops endpoint like the health probes:
+	// outside /api/v1/, never rate-limited, not called by the SPA.
+	mux.Handle("GET /metrics", metrics.Handler())
+
 	// Register handlers
 	roomHandler := handlers.NewRoomHandler(roomService, tokenService, cfg.AdminToken)
 	roomHandler.Register(mux)
@@ -114,11 +126,37 @@ func main() {
 	fileServer := http.FileServer(http.FS(distFS))
 	mux.Handle("GET /", spaHandler(fileServer, distFS))
 
-	// Middleware chain: recovery -> logger -> CORS -> router
+	// Rate limiting (D-02): per-IP token buckets keyed by the RemoteAddr
+	// host (proxy headers are never trusted). General bucket for every
+	// /api/v1/ request except the LiveKit webhook (a trusted,
+	// signature-verified channel); a stricter bucket additionally for
+	// POST .../messages. /health, /health/ready, /metrics and the SPA are
+	// outside /api/v1/ and never limited.
+	rateLimiter := middleware.NewRateLimiter(middleware.RateLimits{
+		General: middleware.BucketLimits{
+			RefillPerSecond: cfg.RateLimitGeneralPerSecond,
+			Burst:           float64(cfg.RateLimitGeneralBurst),
+		},
+		Messages: middleware.BucketLimits{
+			RefillPerSecond: cfg.RateLimitMessagesPerSecond,
+			Burst:           float64(cfg.RateLimitMessagesBurst),
+		},
+	}, nil)
+	defer rateLimiter.Stop()
+
+	// Middleware chain: metrics -> request-id -> recovery -> logger -> CORS -> rate-limit -> router.
+	// The metrics middleware is outermost so it counts every response,
+	// including the rate limiter's 429s and the 500s Recovery writes for
+	// panics. The rate limiter sits innermost, so CORS preflights
+	// short-circuit before it and every 429 it emits is logged (Logger) and
+	// carries X-Request-ID (RequestID).
 	var handler http.Handler = mux
-	handler = middleware.CORS(handler)
+	handler = rateLimiter.Middleware(handler)
+	handler = middleware.CORS(cfg.AllowedOrigins)(handler)
 	handler = middleware.Logger(handler)
 	handler = middleware.Recovery(handler)
+	handler = middleware.RequestID(handler)
+	handler = metrics.HTTPMiddleware(handler)
 
 	srv := &http.Server{
 		Addr:         cfg.BindAddr + ":" + cfg.Port,
@@ -131,9 +169,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Background cleanup
+	// Background jobs: room/message cleanup with each pass reported to the
+	// cleanup metrics, and the active-entity gauges refreshed every 30 s.
 	cleanup := sqlite.NewCleanupRunner(roomRepo, messageRepo)
-	go cleanup.Start(ctx, 5*time.Minute, cfg.ChatRetentionDays)
+	go cleanup.Start(ctx, 5*time.Minute, cfg.ChatRetentionDays, cleanupReporter)
+
+	go metrics.StartGaugeCollector(ctx, statsSource{
+		rooms:        roomRepo,
+		participants: participantRepo,
+		streams:      streamRepo,
+	}, gaugeRefreshInterval)
 
 	go func() {
 		if cfg.TLSEnabled() {
@@ -184,6 +229,67 @@ func spaHandler(fileServer http.Handler, fsys fs.FS) http.HandlerFunc {
 	}
 }
 
+// healthReadyTimeout bounds the whole readiness probe. It is deliberately
+// shorter than livekit.DefaultCallTimeout (10s): an unready dependency must
+// produce a fast 503, not a hanging probe, so load balancers react quickly.
+const healthReadyTimeout = 3 * time.Second
+
+// dbPinger is the database health surface the readiness probe needs;
+// *sql.DB satisfies it via PingContext.
+type dbPinger interface {
+	PingContext(ctx context.Context) error
+}
+
+// lkChecker is the LiveKit health surface the readiness probe needs;
+// *lk.RoomServiceClient satisfies it via ListRooms.
+type lkChecker interface {
+	ListRooms(ctx context.Context) error
+}
+
+// readinessChecks reports per-dependency status: "ok" or "unavailable",
+// never error details.
+type readinessChecks struct {
+	Database string `json:"database"`
+	LiveKit  string `json:"livekit"`
+}
+
+type readinessResponse struct {
+	Status string          `json:"status"`
+	Checks readinessChecks `json:"checks"`
+}
+
+// healthReady is the readiness probe (GET /health/ready). It answers 200 when
+// the database answers a ping and the LiveKit Server API answers a room-list
+// call, and 503 otherwise — a load balancer or orchestrator removes the
+// instance from rotation on 503 while the process itself may stay up
+// (GET /health is the liveness probe). Both checks always run so the body
+// reports every dependency; failure reasons are logged server-side and never
+// leaked to the client.
+func healthReady(db dbPinger, rooms lkChecker) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), healthReadyTimeout)
+		defer cancel()
+
+		checks := readinessChecks{Database: "ok", LiveKit: "ok"}
+		if err := db.PingContext(ctx); err != nil {
+			checks.Database = "unavailable"
+			slog.Warn("readiness: database ping failed", "error", err)
+		}
+		if err := rooms.ListRooms(ctx); err != nil {
+			checks.LiveKit = "unavailable"
+			slog.Warn("readiness: livekit list rooms failed", "error", err)
+		}
+
+		resp := readinessResponse{Status: "ok", Checks: checks}
+		status := http.StatusOK
+		if checks.Database != "ok" || checks.LiveKit != "ok" {
+			status = http.StatusServiceUnavailable
+			resp.Status = "unavailable"
+		}
+		api.WriteJSON(w, status, resp)
+	}
+}
+
 // streamTerminator is the stream termination surface the LiveKit webhook needs.
 // *service.StreamService satisfies it; the webhook never touches repositories.
 type streamTerminator interface {
@@ -204,10 +310,14 @@ func livekitWebhook(streams streamTerminator, provider *auth.SimpleKeyProvider) 
 		// Verify webhook signature before processing
 		event, err := webhook.ReceiveWebhookEvent(r, provider)
 		if err != nil {
+			metrics.IncWebhookError("verify")
 			slog.Error("webhook: signature validation failed", "error", err)
 			w.WriteHeader(http.StatusOK) // 200 to avoid LiveKit retries
 			return
 		}
+
+		// Every verified event is counted, even the ones ignored below.
+		metrics.IncWebhookEvent(event.Event)
 
 		if event.Event != "ingress_ended" {
 			w.WriteHeader(http.StatusOK)
@@ -233,6 +343,7 @@ func livekitWebhook(streams streamTerminator, provider *auth.SimpleKeyProvider) 
 
 		if err := streams.EndActiveStreamByIngress(ctx, ingress.IngressId); err != nil {
 			if !errors.Is(err, domain.ErrStreamNotActive) {
+				metrics.IncWebhookError("handle")
 				slog.Error("webhook: failed to end stream by ingress", "ingress_id", ingress.IngressId, "error", err)
 			}
 			w.WriteHeader(http.StatusOK)
@@ -241,5 +352,44 @@ func livekitWebhook(streams streamTerminator, provider *auth.SimpleKeyProvider) 
 
 		slog.Info("webhook: cleaned up dead stream", "ingress_id", ingress.IngressId)
 		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// gaugeRefreshInterval is how often the active-entity gauges are re-counted.
+// Gauges are point-in-time aggregates, so a coarse interval is enough and
+// keeps the counting queries off the request path.
+const gaugeRefreshInterval = 30 * time.Second
+
+// statsSource adapts the repositories' CountActive methods to
+// metrics.StatsSource. The metrics package knows nothing about persistence;
+// the adapter lives in the composition root like the other narrow interfaces.
+type statsSource struct {
+	rooms        *sqlite.RoomRepo
+	participants *sqlite.ParticipantRepo
+	streams      *sqlite.StreamRepo
+}
+
+func (s statsSource) CountActiveRooms(ctx context.Context) (int, error) {
+	return s.rooms.CountActive(ctx)
+}
+
+func (s statsSource) CountActiveParticipants(ctx context.Context) (int, error) {
+	return s.participants.CountActive(ctx)
+}
+
+func (s statsSource) CountActiveStreams(ctx context.Context) (int, error) {
+	return s.streams.CountActive(ctx)
+}
+
+// cleanupReporter forwards one cleanup pass's stats to the cleanup metrics:
+// deleted rows per kind, plus one error increment per failed step.
+func cleanupReporter(stats sqlite.CleanupStats) {
+	metrics.AddCleanupDeleted("rooms", stats.DeletedRooms)
+	metrics.AddCleanupDeleted("messages", stats.DeletedMessages)
+	if stats.RoomErrors > 0 {
+		metrics.IncCleanupError("rooms")
+	}
+	if stats.MessageErrors > 0 {
+		metrics.IncCleanupError("messages")
 	}
 }

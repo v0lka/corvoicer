@@ -187,6 +187,19 @@ func (r *ParticipantRepo) SetMutedByOwner(ctx context.Context, participantSessio
 	return nil
 }
 
+// CountActive returns the number of participant sessions that have not left
+// (left_at IS NULL) across all rooms — the same active condition the
+// per-room capacity checks use, without the room_id filter.
+func (r *ParticipantRepo) CountActive(ctx context.Context) (int, error) {
+	var count int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM participant_sessions WHERE left_at IS NULL`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count active participants: %w", err)
+	}
+	return count, nil
+}
+
 func (r *ParticipantRepo) ListActiveByRoom(ctx context.Context, roomID string) ([]domain.ParticipantSession, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT participant_session_id, room_id, display_name, role, muted_by_owner, joined_at, left_at

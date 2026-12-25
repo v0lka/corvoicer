@@ -8,20 +8,32 @@ The service layer depends on repository interfaces in `server/internal/repositor
 
 | Interface | Package | Consumed By | Purpose |
 | --- | --- | --- | --- |
-| `RoomRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, `CleanupRunner` | Rooms CRUD, atomic active-stream slot claim and conditional clear, participant count, expiry deletion |
-| `ParticipantRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `MessageService` | Participant sessions, `left_at`, `muted_by_owner`, active listing, atomic capacity-checked join insert (`CreateIfCapacity`) and rejoin reactivation (`ClearLeftAtIfCapacity`) |
-| `StreamRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService` | Stream sessions, lookup by ID/ingress, state, end |
+| `RoomRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, `CleanupRunner`, `main.statsSource` (gauges) | Rooms CRUD, atomic active-stream slot claim and conditional clear, participant count, expiry deletion, active-room count (`CountActive`) |
+| `ParticipantRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `MessageService`, `main.statsSource` (gauges) | Participant sessions, `left_at`, `muted_by_owner`, active listing, atomic capacity-checked join insert (`CreateIfCapacity`) and rejoin reactivation (`ClearLeftAtIfCapacity`), global active count (`CountActive`) |
+| `StreamRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, `main.statsSource` (gauges) | Stream sessions, lookup by ID/ingress, state, end, active count (`CountActive`) |
 | `MessageRepository` | `server/internal/repository/interfaces.go` | `MessageService`, `CleanupRunner` | Messages create/list/count/trim/expire |
 
 Method signatures are defined by `server/internal/repository/interfaces.go` (the
 compiler enforces them).
+
+Every repository also exposes `CountActive(ctx) (int, error)` for the
+active-entity gauges: rooms — `status='open' AND expires_at > now` (the
+inverse population of `DeleteExpired`); participants — `left_at IS NULL`
+across all rooms; streams — `ended_at IS NULL`, the same condition
+`GetActiveByRoom`/`GetByIngressID` use (server-side stream states are only
+`starting` and `stopped`, so `ended_at` is the source of "active"). The
+metrics package consumes them through its own `metrics.StatsSource`
+interface, adapted in `server/cmd/server/main.go`, so persistence stays
+independent of observability — enforced by `TestRoomCountActive`,
+`TestParticipantCountActive`, `TestStreamCountActive` (sqlite suite) and
+`TestMetricsDoesNotImportOuterLayers` (architecture suite).
 
 ## Initialization
 
 1. `sqlite.Open(cfg.DatabasePath)` — DSN `file:<path>?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate`, `SetMaxOpenConns(1)`, `SetMaxIdleConns(1)`, ping. Pragmas travel only through the driver's `_pragma=name(value)` parameter (`modernc.org/sqlite` ignores mattn-style `_journal_mode`/`_busy_timeout` keys), so each connection runs with WAL, `busy_timeout=5000`, `foreign_keys=1` and `synchronous=NORMAL` — enforced by `TestOpenAppliesPragmas` (sqlite suite). `_txlock=immediate` makes every `BeginTx` issue `BEGIN IMMEDIATE`, taking the write lock at transaction start.
 2. `sqlite.RunMigrations(db, migrations)` — creates `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT DEFAULT datetime('now'))`, applies each unapplied migration in a transaction, records its version. Statements are split on `;`-terminated lines; `--` comment lines and blanks are skipped. Re-running is a no-op — enforced by `TestMigrationsAreIdempotent` (sqlite suite).
 3. Repositories are constructed: `NewRoomRepo`, `NewParticipantRepo`, `NewStreamRepo`, `NewMessageRepo`.
-4. `CleanupRunner` starts a goroutine ticking every `5m` calling `RunOnce(ctx, retentionDays)`.
+4. `CleanupRunner` starts a goroutine ticking every `5m` calling `RunOnce(ctx, retentionDays)`. `RunOnce` returns `CleanupStats{DeletedRooms, DeletedMessages, RoomErrors, MessageErrors}` — rows deleted per step plus one error increment per failed step (0 when the step succeeded); `Start` takes a reporter callback that receives each pass's stats (wired in `server/cmd/server/main.go` to the `corvoicer_cleanup_deleted_total`/`corvoicer_cleanup_errors_total` metrics; a nil reporter is allowed) — enforced by `TestRunOnceReturnsCleanupStats`, `TestRunOnceReportsFailedSteps`, `TestStartReportsStatsEachPass`, `TestStartAllowsNilReporter` (sqlite suite).
 
 Embedded migrations (registered in `server/cmd/server/main.go`):
 
@@ -58,6 +70,7 @@ and messages — enforced by `TestForeignKeysEnforced`, sqlite suite).
 - `ClearLeftAtIfCapacity(id, maxActive)` runs one IMMEDIATE transaction: loads the participant (missing -> `domain.ErrParticipantNotFound`); an already-active participant (`left_at IS NULL`) is an idempotent success; otherwise it counts active rows of the participant's room and clears `left_at` only when `count < maxActive`, else rolls back with `domain.ErrRoomFull` — enforced by `TestClearLeftAtIfCapacityReactivatesBelowCap`, `TestClearLeftAtIfCapacityEnforcesCap`, `TestClearLeftAtIfCapacityIdempotentWhenActive`, `TestClearLeftAtIfCapacityUnknownParticipant` and `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite).
 - `DeleteOlderThan(roomID, maxCount)` keeps the newest `maxCount` messages and deletes the rest.
 - `DeleteExpired` (rooms) deletes `expires_at < now AND status='open'`; (messages) deletes `created_at < now - retentionDays`.
+- `CountActive` (rooms) counts `status='open' AND expires_at > now`; (participants) counts `left_at IS NULL`; (streams) counts `ended_at IS NULL` — enforced by `TestRoomCountActive`, `TestParticipantCountActive`, `TestStreamCountActive` (sqlite suite).
 
 ## Error Propagation
 
@@ -79,6 +92,8 @@ Services map these sentinels to handler error codes; repositories never know abo
 - Add a table/column/index -> add a new numbered migration (never edit an applied migration), update `domain` types, repositories, and this contract. `TestSchemaMatchesContract` / `TestSchemaIndexes` fail until they are updated.
 - Change a column type or nullability -> update scanning (`sql.NullString`), domain pointers, and JSON output.
 - Change a repository interface -> update `server/internal/repository/interfaces.go`, `sqlite` implementation(s), service callers, and any test doubles.
+- Change the `CountActive` definitions (what "active" means per entity) -> update the sqlite implementations, the gauge help texts in `server/internal/metrics`, and this contract.
+- Change `CleanupStats` or the reporter wiring -> update `RunOnce`/`Start` in `server/internal/repository/sqlite/cleanup.go`, the `cleanupReporter` adapter in `server/cmd/server/main.go`, and this contract.
 - Change the migration list registration -> update `server/cmd/server/main.go` (embedded variables + `NamedMigration` versions).
 - Change timestamp format -> update writes, parsers, `api.FormatTime`, and ordering assumptions.
 - Change cleanup interval or retention -> update `server/cmd/server/main.go` (interval), `config.Load` constants (`ChatRetentionDays`), and this contract.

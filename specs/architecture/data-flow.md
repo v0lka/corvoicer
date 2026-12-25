@@ -9,14 +9,18 @@ Corvoicer has one HTTP control plane (the Go API) and two real-time planes (Live
 All requests pass through one middleware chain (`server/cmd/server/main.go`):
 
 ```
-client ──► Recovery ──► Logger ──► CORS ──► http.ServeMux ──► handler ──► service ──► repository ──► SQLite
-              │           │          │                            │
-              │           └ logs method,path,status,duration_ms,remote
-              └── CORS: Allow-Origin *, methods GET,POST,OPTIONS; short-circuits OPTIONS with 204
+client ──► Metrics ──► RequestID ──► Recovery ──► Logger ──► CORS ──► RateLimit ──► http.ServeMux ──► handler ──► service ──► repository ──► SQLite
+               │                        │           │          │           │
+               │                        │           │          │           └ limits /api/v1/ per IP (except the LiveKit webhook); 429 when a bucket is empty
+               │                        │           │          └ exact Origin match against ALLOWED_ORIGINS (empty = no CORS headers); allowed preflight OPTIONS short-circuits with 204
+               │                        │           └ logs method,path,status,duration_ms,remote,request_id
+               │                        └ 16-byte hex X-Request-ID header set before inner handlers run
+               └ counts corvoicer_http_requests_total{method,code} and the latency histogram
 ```
 
-- `Recovery` is outermost: a handler panic is logged with stack and returns `500 {"error":{"code":"INTERNAL_ERROR",...}}` — enforced by `TestRecoveryReturnsJSONErrorEnvelope` (middleware suite).
-- `CORS` sets the allow headers and answers preflight `OPTIONS` with `204 No Content` — enforced by `TestCORSHeaders` / `TestCORSPreflightShortCircuits` (middleware suite).
+- `Metrics` (`server/internal/metrics`) is outermost: it counts every request and records its latency, so responses produced by every inner layer — including the rate limiter's `429` rejections and the `500`s `Recovery` writes for panics — are counted with their real status code. `GET /metrics` serves the Prometheus exposition (see [network-topology.md](network-topology.md)).
+- `Recovery` converts a handler panic into a logged stack trace and `500 {"error":{"code":"INTERNAL_ERROR",...}}` — enforced by `TestRecoveryReturnsJSONErrorEnvelope` (middleware suite).
+- `CORS` is allow-list based: with `ALLOWED_ORIGINS` empty it emits no CORS headers (same-origin only); with a list, an exact `Origin` match gets the echoed `Access-Control-Allow-Origin`, methods/headers allows and `Vary: Origin`, and preflight `OPTIONS` is answered with `204 No Content` without calling the next handler — enforced by `TestCORSHeaders` / `TestCORSPreflightShortCircuits` / `TestCORSEmptyAllowedListEmitsNoHeaders` / `TestCORSUnknownOriginGetsNoHeaders` (middleware suite).
 - The SPA is served by `GET /` (embedded `dist`), with unknown paths falling back to `index.html` for client-side routing.
 
 ## Flow: Room Creation

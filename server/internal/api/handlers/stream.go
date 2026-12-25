@@ -31,8 +31,8 @@ func (h *StreamHandler) StartStream(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("room_id")
 
 	var req startStreamRequest
-	if err := api.DecodeJSON(r, &req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
 
@@ -77,8 +77,8 @@ func (h *StreamHandler) StopStream(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("room_id")
 
 	var req stopStreamRequest
-	if err := api.DecodeJSON(r, &req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
 

@@ -19,7 +19,7 @@ func setBaselineEnv(t *testing.T) {
 	for _, key := range []string{
 		"SERVER_PORT", "BIND_ADDR", "TLS_CERT_PATH", "TLS_KEY_PATH", "DATABASE_PATH",
 		"LIVEKIT_HOST", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "WHIP_BASE_URL",
-		"ROOM_DEFAULT_TTL", "LOG_LEVEL",
+		"ROOM_DEFAULT_TTL", "LOG_LEVEL", "ALLOWED_ORIGINS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -99,8 +99,43 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.RoomDefaultTTL != 24*time.Hour {
 		t.Errorf("ROOM_DEFAULT_TTL default = %v, want %v", cfg.RoomDefaultTTL, 24*time.Hour)
 	}
+	if len(cfg.AllowedOrigins) != 0 {
+		t.Errorf("ALLOWED_ORIGINS default = %v, want empty (same-origin only)", cfg.AllowedOrigins)
+	}
 	if cfg.TLSEnabled() {
 		t.Error("TLS must be disabled when no cert/key paths are set")
+	}
+}
+
+func TestLoadParsesAllowedOrigins(t *testing.T) {
+	setBaselineEnv(t)
+	t.Setenv("ALLOWED_ORIGINS", " https://app.example.com , https://other.example ,, https://third.example ")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	want := []string{"https://app.example.com", "https://other.example", "https://third.example"}
+	if len(cfg.AllowedOrigins) != len(want) {
+		t.Fatalf("AllowedOrigins = %v, want %v", cfg.AllowedOrigins, want)
+	}
+	for i := range want {
+		if cfg.AllowedOrigins[i] != want[i] {
+			t.Errorf("AllowedOrigins[%d] = %q, want %q", i, cfg.AllowedOrigins[i], want[i])
+		}
+	}
+}
+
+func TestLoadAllowedOriginsEmptyEntriesOnly(t *testing.T) {
+	setBaselineEnv(t)
+	t.Setenv("ALLOWED_ORIGINS", " , , ")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if len(cfg.AllowedOrigins) != 0 {
+		t.Errorf("AllowedOrigins = %v, want empty when only empty CSV elements are set", cfg.AllowedOrigins)
 	}
 }
 
@@ -118,6 +153,18 @@ func TestConfigConstants(t *testing.T) {
 	}
 	if cfg.ChatMaxPerRoom != 5000 {
 		t.Errorf("ChatMaxPerRoom = %d, want 5000", cfg.ChatMaxPerRoom)
+	}
+	if cfg.RateLimitGeneralPerSecond != 10 {
+		t.Errorf("RateLimitGeneralPerSecond = %v, want 10", cfg.RateLimitGeneralPerSecond)
+	}
+	if cfg.RateLimitGeneralBurst != 20 {
+		t.Errorf("RateLimitGeneralBurst = %d, want 20", cfg.RateLimitGeneralBurst)
+	}
+	if cfg.RateLimitMessagesPerSecond != 1 {
+		t.Errorf("RateLimitMessagesPerSecond = %v, want 1", cfg.RateLimitMessagesPerSecond)
+	}
+	if cfg.RateLimitMessagesBurst != 5 {
+		t.Errorf("RateLimitMessagesBurst = %d, want 5", cfg.RateLimitMessagesBurst)
 	}
 }
 

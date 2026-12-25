@@ -80,6 +80,20 @@ func (r *StreamRepo) End(ctx context.Context, id string) error {
 	return nil
 }
 
+// CountActive returns the number of stream sessions that have not ended
+// (ended_at IS NULL) — the same active-stream condition GetActiveByRoom and
+// GetByIngressID use. Server-side stream states are only "starting" and
+// "stopped", so ended_at is the single source of "active".
+func (r *StreamRepo) CountActive(ctx context.Context) (int, error) {
+	var count int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM stream_sessions WHERE ended_at IS NULL`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count active streams: %w", err)
+	}
+	return count, nil
+}
+
 func (r *StreamRepo) scanStream(row *sql.Row) (*domain.StreamSession, error) {
 	var s domain.StreamSession
 	var startedAt string

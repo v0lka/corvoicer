@@ -52,8 +52,8 @@ type createRoomResponse struct {
 
 func (h *RoomHandler) CreateRoom(w http.ResponseWriter, r *http.Request) {
 	var req createRoomRequest
-	if err := api.DecodeJSON(r, &req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
 
@@ -106,8 +106,8 @@ type joinRoomResponse struct {
 
 func (h *RoomHandler) JoinRoom(w http.ResponseWriter, r *http.Request) {
 	var req joinRoomRequest
-	if err := api.DecodeJSON(r, &req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
 
@@ -183,8 +183,8 @@ type streamInfo struct {
 
 func (h *RoomHandler) RejoinRoom(w http.ResponseWriter, r *http.Request) {
 	var req rejoinRoomRequest
-	if err := api.DecodeJSON(r, &req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
 
@@ -273,8 +273,8 @@ type leaveRoomResponse struct {
 
 func (h *RoomHandler) LeaveRoom(w http.ResponseWriter, r *http.Request) {
 	var req leaveRoomRequest
-	if err := api.DecodeJSON(r, &req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
 
@@ -305,8 +305,8 @@ type validateAdminTokenResponse struct {
 
 func (h *RoomHandler) ValidateAdminToken(w http.ResponseWriter, r *http.Request) {
 	var req validateAdminTokenRequest
-	if err := api.DecodeJSON(r, &req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
 
@@ -337,8 +337,8 @@ func (h *RoomHandler) MuteParticipant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req muteParticipantRequest
-	if err := api.DecodeJSON(r, &req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
 

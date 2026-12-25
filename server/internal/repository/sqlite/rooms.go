@@ -106,6 +106,21 @@ func (r *RoomRepo) DeleteExpired(ctx context.Context) (int64, error) {
 	return res.RowsAffected()
 }
 
+// CountActive returns the number of rooms that are open and not yet expired.
+// It is the inverse population of DeleteExpired: status = 'open' and
+// expires_at in the future. Timestamps are RFC 3339 text, so lexicographic
+// comparison equals chronological comparison.
+func (r *RoomRepo) CountActive(ctx context.Context) (int, error) {
+	var count int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM rooms WHERE status = 'open' AND expires_at > ?`,
+		time.Now().UTC().Format(time.RFC3339)).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count active rooms: %w", err)
+	}
+	return count, nil
+}
+
 func (r *RoomRepo) scanRoom(row *sql.Row) (*domain.Room, error) {
 	var room domain.Room
 	var createdAt, expiresAt string

@@ -24,6 +24,45 @@ func insertRoomForStreamTest(t *testing.T, repo *RoomRepo, roomID string) {
 	}
 }
 
+// TestRoomCountActive pins the active-rooms definition used by the
+// corvoicer_active_rooms gauge: open rooms whose expiry is still in the
+// future (the inverse population of DeleteExpired).
+func TestRoomCountActive(t *testing.T) {
+	db := openMigratedDB(t)
+	repo := NewRoomRepo(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	createRoom := func(id, status string, expiresAt time.Time) {
+		t.Helper()
+		if err := repo.Create(ctx, &domain.Room{
+			RoomID:          id,
+			InviteTokenHash: "hash-" + id,
+			Status:          status,
+			OwnerSessionID:  "owner-" + id,
+			CreatedAt:       now,
+			ExpiresAt:       expiresAt,
+		}); err != nil {
+			t.Fatalf("create room %s: %v", id, err)
+		}
+	}
+
+	createRoom("r1", "open", now.Add(time.Hour))
+	createRoom("r2", "open", now.Add(24*time.Hour))
+	// Expired but still open: not active.
+	createRoom("r3", "open", now.Add(-time.Minute))
+	// Closed with a future expiry: not active.
+	createRoom("r4", "closed", now.Add(time.Hour))
+
+	count, err := repo.CountActive(ctx)
+	if err != nil {
+		t.Fatalf("CountActive: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("CountActive = %d, want 2", count)
+	}
+}
+
 func TestClaimActiveStreamIsExclusive(t *testing.T) {
 	db := openMigratedDB(t)
 	repo := NewRoomRepo(db)

@@ -94,6 +94,8 @@ func (s *stubRoomRepo) CountActiveParticipants(ctx context.Context, roomID strin
 
 func (s *stubRoomRepo) DeleteExpired(ctx context.Context) (int64, error) { return 0, nil }
 
+func (s *stubRoomRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
+
 // stubParticipantRepo is an in-memory ParticipantRepository.
 type stubParticipantRepo struct {
 	byID          map[string]*domain.ParticipantSession
@@ -179,6 +181,8 @@ func (s *stubParticipantRepo) ListActiveByRoom(ctx context.Context, roomID strin
 	return nil, nil
 }
 
+func (s *stubParticipantRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
+
 // stubStreamRepo is an in-memory StreamRepository.
 type stubStreamRepo struct {
 	streams   map[string]*domain.StreamSession
@@ -252,6 +256,8 @@ func (s *stubStreamRepo) End(ctx context.Context, id string) error {
 	}
 	return nil
 }
+
+func (s *stubStreamRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
 
 // stubLiveKit is a LiveKitRoomService fake.
 type stubLiveKit struct {

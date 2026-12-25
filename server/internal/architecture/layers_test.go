@@ -180,6 +180,45 @@ func TestLiveKitAdapterDoesNotImportOuterLayers(t *testing.T) {
 	}
 }
 
+// TestMetricsDoesNotImportOuterLayers enforces the Observability row:
+// internal/metrics depends on prometheus/client_golang and the standard
+// library only; it defines its own StatsSource interface, satisfied in the
+// composition root, and never touches service/api/repository or SQL.
+func TestMetricsDoesNotImportOuterLayers(t *testing.T) {
+	forbidden := []string{
+		"database/sql",
+		"modernc.org/sqlite",
+		modulePrefix + "internal/service",
+		modulePrefix + "internal/api",
+		modulePrefix + "internal/api/handlers",
+		modulePrefix + "internal/repository",
+		modulePrefix + "internal/repository/sqlite",
+	}
+	for _, imp := range imports(packageImports(t), "internal/metrics") {
+		for _, f := range forbidden {
+			if imp == f {
+				t.Errorf("internal/metrics imports forbidden package %q", imp)
+			}
+		}
+	}
+}
+
+// TestMetricsIsImportedOnlyByEntryLayer enforces the observability invariant
+// that metric increments stay in the entry layer: no package outside the
+// composition root (and the metrics package itself) imports internal/metrics.
+func TestMetricsIsImportedOnlyByEntryLayer(t *testing.T) {
+	for pkg, list := range packageImports(t) {
+		if pkg == "cmd/server" || pkg == "internal/metrics" {
+			continue
+		}
+		for _, imp := range list {
+			if imp == modulePrefix+"internal/metrics" {
+				t.Errorf("package %q imports internal/metrics; metric wiring belongs in the composition root", pkg)
+			}
+		}
+	}
+}
+
 // TestWebRestCallsGoThroughAPIService enforces "Every REST call from the frontend
 // goes through web/src/services/api.ts" and "Calling fetch from a component is an anti-pattern".
 func TestWebRestCallsGoThroughAPIService(t *testing.T) {
