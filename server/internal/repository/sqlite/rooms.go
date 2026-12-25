@@ -96,9 +96,15 @@ func (r *RoomRepo) CountActiveParticipants(ctx context.Context, roomID string) (
 	return count, nil
 }
 
+// DeleteExpired removes every room past its expiry, regardless of status: an
+// expired open room and an expired closed room are both garbage. Deletion
+// cascades to the room's participant sessions and stream sessions
+// (ON DELETE CASCADE, see migrations). The status filter was dropped when
+// room closing landed: a closed room that is never otherwise referenced must
+// still be reaped once expired, or it would linger forever.
 func (r *RoomRepo) DeleteExpired(ctx context.Context) (int64, error) {
 	res, err := r.db.ExecContext(ctx,
-		`DELETE FROM rooms WHERE expires_at < ? AND status = 'open'`,
+		`DELETE FROM rooms WHERE expires_at < ?`,
 		time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, fmt.Errorf("delete expired rooms: %w", err)
@@ -106,10 +112,40 @@ func (r *RoomRepo) DeleteExpired(ctx context.Context) (int64, error) {
 	return res.RowsAffected()
 }
 
+// ListClosedNotExpired returns the ids of rooms with status = 'closed' that
+// are not yet expired. These rooms are still known to the database (their
+// sessions have not been reaped by DeleteExpired) and can still carry
+// participants a failed close could not disconnect — the reconciliation
+// source for RoomService.ReconcileClosedRooms.
+func (r *RoomRepo) ListClosedNotExpired(ctx context.Context) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT room_id FROM rooms WHERE status = 'closed' AND expires_at > ?`,
+		time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, fmt.Errorf("list closed rooms: %w", err)
+	}
+	defer rows.Close()
+
+	var result []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan closed room id: %w", err)
+		}
+		result = append(result, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate closed rooms: %w", err)
+	}
+	return result, nil
+}
+
 // CountActive returns the number of rooms that are open and not yet expired.
-// It is the inverse population of DeleteExpired: status = 'open' and
-// expires_at in the future. Timestamps are RFC 3339 text, so lexicographic
-// comparison equals chronological comparison.
+// It is the active-rooms gauge source: status = 'open' and expires_at in the
+// future. (DeleteExpired is no longer the exact inverse: since room closing,
+// it also reaps expired closed rooms, which CountActive never counts.)
+// Timestamps are RFC 3339 text, so lexicographic comparison equals
+// chronological comparison.
 func (r *RoomRepo) CountActive(ctx context.Context) (int, error) {
 	var count int
 	err := r.db.QueryRowContext(ctx,

@@ -77,8 +77,16 @@ export interface LeaveResult {
   left: boolean
 }
 
+export interface CloseRoomResult {
+  closed: boolean
+}
+
 export interface MuteResult {
   ok: boolean
+}
+
+export interface KickResult {
+  kicked: boolean
 }
 
 export interface SendMessageResult {

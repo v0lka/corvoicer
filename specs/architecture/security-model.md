@@ -43,7 +43,7 @@ Roles are `owner` and `member` (`participant_sessions.role`). The creator is `ow
 
 ## Tokens and Secrets
 
-- **Invite token** — `base64url(roomID:expiresUnix:base64url(hmacSHA256(secret, "roomID:expiresUnix")))`. Only `SHA-256(token)` is stored in `rooms.invite_token_hash`; the raw token exists only in the create response and the client. `INVITE_TOKEN_SECRET` must be >= 32 bytes.
+- **Invite token** — `base64url(roomID:expiresUnix:base64url(hmacSHA256(secret, "roomID:expiresUnix")))`. Only `SHA-256(token)` is stored in `rooms.invite_token_hash`; the raw token exists only in the create response and the client. `INVITE_TOKEN_SECRET` must be >= 32 bytes. When shared as an invite link, the raw token travels in the URL (`?token=` query parameter, with `#token=` fragment as fallback); the SPA reads it and strips the parameter with `history.replaceState` (`web/src/utils/inviteLink.ts`).
 - **Admin token** — `ADMIN_TOKEN` env var, >= 8 chars, required at startup; never persisted.
 - **LiveKit API key/secret** — env vars, used to sign participant JWTs, ingress API calls and webhook verification.
 - **Participant session ID** — UUID v4 used as identity in LiveKit and as the key for rejoin/leave/stream/chat calls; treated as a bearer credential.
@@ -84,6 +84,7 @@ Application-level per-client token buckets protect the Control API without depen
 | Participant session IDs are bearer-equivalent UUIDs | Accepted; leaking a UUID allows impersonation |
 | Room info and chat history readable by anyone with a room ID | Accepted |
 | `localStorage` persists participant session data (key `corvoicer_session`) | Accepted; XSS in the SPA context can read it |
+| Invite token carried in a shared link (`?token=` / `#token=`) | Accepted; the link recipient already needs the token to join. `parseInviteTokenFromLocation` strips the parameter with `history.replaceState` after reading it, but the raw token can still be observed in browser history, proxy/access logs on the initial request and outgoing referrer headers. Tokens are room-scoped and expire with the room TTL; the raw-token copy flow remains available |
 | Default dev secrets in `run.sh` | Dev only; must not be used in production |
 | Logs include client IP (`remote`) | Accepted for operations |
 | Single SQLite connection | Accepted; bounds write throughput |
@@ -93,6 +94,7 @@ Application-level per-client token buckets protect the Control API without depen
 - Every privileged action verifies ownership or broadcaster identity server-side; the UI never grants access on its own (service suite, table above).
 - Admin token comparison is constant-time; invite token signature comparison uses `hmac.Equal` — `TestInviteTokenRejectsTamperedSignature` (service suite).
 - Raw invite tokens are never persisted; only their SHA-256 hash is stored — `TestHashTokenIsSHA256OfToken` (service suite).
+- An invite token received via URL (`?token=` first, then `#token=`) is stripped from the address bar with `history.replaceState` after reading it (`parseInviteTokenFromLocation`); invite links encode the raw token with `URLSearchParams` (`buildInviteLink`) — pinned by `web/src/utils/inviteLink.test.ts` (web suite).
 - `INVITE_TOKEN_SECRET` (< 32 bytes) or a missing `ADMIN_TOKEN` prevents server start — `TestLoadRejectsShortInviteSecret`, `TestLoadRejectsMissingInviteSecret`, `TestLoadRejectsMissingAdminToken` (config suite).
 - LiveKit access tokens expire after one hour.
 - Clients never publish video or request the camera.

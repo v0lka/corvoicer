@@ -36,6 +36,9 @@ var migration002 string
 //go:embed migrations/003_add_muted_by_owner.sql
 var migration003 string
 
+//go:embed migrations/004_add_kicked.sql
+var migration004 string
+
 //go:embed all:dist
 var webAssets embed.FS
 
@@ -63,6 +66,7 @@ func main() {
 		{Version: 1, Name: "initial_schema", SQL: migration001},
 		{Version: 2, Name: "drop_source_columns", SQL: migration002},
 		{Version: 3, Name: "add_muted_by_owner", SQL: migration003},
+		{Version: 4, Name: "add_kicked", SQL: migration004},
 	}); err != nil {
 		slog.Error("failed to run migrations", "error", err)
 		os.Exit(1)
@@ -188,6 +192,12 @@ func main() {
 	// cleanup metrics, and the active-entity gauges refreshed every 30 s.
 	cleanup := sqlite.NewCleanupRunner(roomRepo, messageRepo)
 	go cleanup.Start(ctx, 5*time.Minute, cfg.ChatRetentionDays, cleanupReporter)
+
+	// Close reconciliation: CloseRoom commits the closed status first and
+	// then disconnects participants best-effort; this pass re-runs the
+	// disconnects and the left_at writes for closed rooms that are not yet
+	// expired, on the same 5-minute cadence as the cleanup runner.
+	go runCloseReconciliation(ctx, roomService, 5*time.Minute)
 
 	go metrics.StartGaugeCollector(ctx, statsSource{
 		rooms:        roomRepo,
@@ -439,5 +449,32 @@ func cleanupReporter(stats sqlite.CleanupStats) {
 	}
 	if stats.MessageErrors > 0 {
 		metrics.IncCleanupError("messages")
+	}
+}
+
+// runCloseReconciliation periodically re-runs the best-effort close effects
+// for closed rooms that are not yet expired (see
+// RoomService.ReconcileClosedRooms): a participant whose removal failed
+// during close stays connected to a room that already rejects every join and
+// rejoin, and the reconciliation pass bounds that orphan's lifetime to the
+// reconciliation interval. The immediate first pass also covers orphans left
+// by a restart after a partial close.
+func runCloseReconciliation(ctx context.Context, rooms *service.RoomService, interval time.Duration) {
+	run := func() {
+		if err := rooms.ReconcileClosedRooms(ctx); err != nil {
+			slog.Error("close reconciliation failed", "error", err)
+		}
+	}
+	run()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
 	}
 }

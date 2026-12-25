@@ -518,3 +518,497 @@ func TestLeaveContinuesWhenStreamEnderFails(t *testing.T) {
 		t.Fatalf("expected one EndActiveStream attempt, got %d", len(ender.calls))
 	}
 }
+
+// closeRoomFixture builds a RoomService over one open room with an owner, a
+// member and an already-left participant, so close-room tests can assert
+// exactly who gets disconnected.
+func closeRoomFixture() (*stubRoomRepo, *stubParticipantRepo, *stubLiveKit, *RoomService, *domain.Room) {
+	room := validRoomForJoin()
+	room.RoomID = "room-close"
+	room.OwnerSessionID = "owner-1"
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	left := time.Now().UTC()
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1":  {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+		"member-1": {ParticipantSessionID: "member-1", RoomID: room.RoomID, DisplayName: "Bob", Role: "member"},
+		"left-1":   {ParticipantSessionID: "left-1", RoomID: room.RoomID, DisplayName: "Carol", Role: "member", LeftAt: &left},
+	}}
+	lk := &stubLiveKit{}
+	svc := NewRoomService(rooms, participants, &stubStreamRepo{}, NewInviteService(testInviteSecret), lk, &stubStreamEnder{}, testRoomTTL, testMaxParticipants)
+	return rooms, participants, lk, svc, room
+}
+
+func TestCloseRoomRequiresOwner(t *testing.T) {
+	_, participants, lk, svc, room := closeRoomFixture()
+
+	if _, err := svc.CloseRoom(context.Background(), room.RoomID, "member-1"); !errors.Is(err, domain.ErrNotOwner) {
+		t.Fatalf("expected ErrNotOwner, got %v", err)
+	}
+	if room.Status != "open" {
+		t.Fatalf("a rejected close must leave the room open, got %q", room.Status)
+	}
+	if len(lk.removeCalls) != 0 {
+		t.Fatal("a rejected close must not reach LiveKit")
+	}
+	if len(participants.leftCalls) != 0 {
+		t.Fatal("a rejected close must not set left_at")
+	}
+}
+
+func TestCloseRoomUnknownRoom(t *testing.T) {
+	_, _, _, svc, _ := closeRoomFixture()
+
+	if _, err := svc.CloseRoom(context.Background(), "room-missing", "owner-1"); !errors.Is(err, domain.ErrRoomNotFound) {
+		t.Fatalf("expected ErrRoomNotFound, got %v", err)
+	}
+}
+
+func TestCloseRoomMarksClosedAndDisconnectsActiveParticipants(t *testing.T) {
+	rooms, participants, lk, svc, room := closeRoomFixture()
+
+	res, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1")
+	if err != nil {
+		t.Fatalf("CloseRoom returned error: %v", err)
+	}
+	if !res.Closed {
+		t.Fatal("CloseRoom result must report closed=true")
+	}
+	if got := rooms.rooms[room.RoomID].Status; got != "closed" {
+		t.Fatalf("room status = %q, want closed", got)
+	}
+
+	// Every active participant (owner included) is removed from LiveKit and
+	// marked left; the already-left participant is untouched.
+	if len(lk.removeCalls) != 2 || lk.removeCalls[0] != "owner-1" && lk.removeCalls[1] != "owner-1" || len(participants.leftCalls) != 2 {
+		t.Fatalf("expected RemoveParticipant + left_at for owner-1 and member-1, got removes=%v lefts=%v", lk.removeCalls, participants.leftCalls)
+	}
+	for _, id := range []string{"owner-1", "member-1"} {
+		if !contains(lk.removeCalls, id) {
+			t.Fatalf("participant %s must be removed from LiveKit, got %v", id, lk.removeCalls)
+		}
+		if !contains(participants.leftCalls, id) {
+			t.Fatalf("participant %s must have left_at set, got %v", id, participants.leftCalls)
+		}
+	}
+	if contains(lk.removeCalls, "left-1") || contains(participants.leftCalls, "left-1") {
+		t.Fatal("an already-left participant must not be touched by the close")
+	}
+}
+
+func contains(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCloseRoomIsIdempotent pins the repeat-close contract: a second close
+// of an already-closed room succeeds without repeating any effect.
+func TestCloseRoomIsIdempotent(t *testing.T) {
+	rooms, participants, lk, svc, room := closeRoomFixture()
+
+	if _, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1"); err != nil {
+		t.Fatalf("first CloseRoom returned error: %v", err)
+	}
+	res, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1")
+	if err != nil {
+		t.Fatalf("second CloseRoom returned error: %v", err)
+	}
+	if !res.Closed {
+		t.Fatal("a repeated close must still report closed=true")
+	}
+	if rooms.rooms[room.RoomID].Status != "closed" {
+		t.Fatalf("room status = %q, want closed", rooms.rooms[room.RoomID].Status)
+	}
+	if len(lk.removeCalls) != 2 || len(participants.leftCalls) != 2 {
+		t.Fatalf("a repeated close must not repeat effects, got removes=%v lefts=%v", lk.removeCalls, participants.leftCalls)
+	}
+}
+
+// TestCloseRoomDelegatesToStreamEnder proves the close path does not
+// duplicate the termination sequence: the active stream is handed to the
+// StreamEnder exactly once and the room layer never ends it itself.
+func TestCloseRoomDelegatesToStreamEnder(t *testing.T) {
+	room := validRoomForJoin()
+	room.RoomID = "room-close"
+	room.OwnerSessionID = "owner-1"
+	room.ActiveStreamSessionID = strPtr("s1")
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+	}}
+	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
+		"s1": {
+			StreamSessionID:      "s1",
+			RoomID:               room.RoomID,
+			ParticipantSessionID: "owner-1",
+			State:                "starting",
+			IngressID:            strPtr("ing-1"),
+		},
+	}}
+	ender := &stubStreamEnder{}
+	svc := NewRoomService(rooms, participants, streams, NewInviteService(testInviteSecret), &stubLiveKit{}, ender, testRoomTTL, testMaxParticipants)
+
+	if _, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1"); err != nil {
+		t.Fatalf("CloseRoom returned error: %v", err)
+	}
+	if len(ender.calls) != 1 || ender.calls[0].StreamSessionID != "s1" {
+		t.Fatalf("expected exactly one EndActiveStream call for s1, got %v", ender.calls)
+	}
+	if len(streams.ended) != 0 {
+		t.Fatalf("RoomService must not end the stream itself, got ended=%v", streams.ended)
+	}
+	if room.ActiveStreamSessionID == nil || *room.ActiveStreamSessionID != "s1" {
+		t.Fatalf("RoomService must not clear the slot itself, got %v", room.ActiveStreamSessionID)
+	}
+}
+
+// TestCloseRoomContinuesWhenStreamEnderFails guards that a failed stream end
+// never blocks the room close: the status is still flipped and the
+// participants are still disconnected.
+func TestCloseRoomContinuesWhenStreamEnderFails(t *testing.T) {
+	room := validRoomForJoin()
+	room.RoomID = "room-close"
+	room.OwnerSessionID = "owner-1"
+	room.ActiveStreamSessionID = strPtr("s1")
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+	}}
+	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
+		"s1": {StreamSessionID: "s1", RoomID: room.RoomID, ParticipantSessionID: "owner-1", State: "starting"},
+	}}
+	ender := &stubStreamEnder{err: errors.New("stream end failed")}
+	lk := &stubLiveKit{}
+	svc := NewRoomService(rooms, participants, streams, NewInviteService(testInviteSecret), lk, ender, testRoomTTL, testMaxParticipants)
+
+	res, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1")
+	if err != nil {
+		t.Fatalf("CloseRoom must succeed even when the stream end fails, got %v", err)
+	}
+	if !res.Closed {
+		t.Fatal("CloseRoom result must report closed=true")
+	}
+	if rooms.rooms[room.RoomID].Status != "closed" {
+		t.Fatalf("room status = %q, want closed", rooms.rooms[room.RoomID].Status)
+	}
+	if len(ender.calls) != 1 {
+		t.Fatalf("expected one EndActiveStream attempt, got %d", len(ender.calls))
+	}
+	if len(lk.removeCalls) != 1 || lk.removeCalls[0] != "owner-1" {
+		t.Fatalf("participants must still be disconnected, got %v", lk.removeCalls)
+	}
+	if len(participants.leftCalls) != 1 || participants.leftCalls[0] != "owner-1" {
+		t.Fatalf("left_at must still be set, got %v", participants.leftCalls)
+	}
+}
+
+// TestReconcileClosedRoomsReDisconnectsActiveSessions proves the
+// reconciliation pass re-runs the best-effort close effects: every session a
+// failed close left active in a closed room is removed from LiveKit and
+// marked left, while the already-left session is untouched.
+func TestReconcileClosedRoomsReDisconnectsActiveSessions(t *testing.T) {
+	rooms, participants, lk, svc, _ := closeRoomFixture()
+	rooms.closedRoomIDs = []string{"room-close"}
+
+	if err := svc.ReconcileClosedRooms(context.Background()); err != nil {
+		t.Fatalf("ReconcileClosedRooms returned error: %v", err)
+	}
+
+	// owner-1 and member-1 were still active; left-1 was already left.
+	removeFor := map[string]bool{}
+	for _, id := range lk.removeCalls {
+		removeFor[id] = true
+	}
+	if len(lk.removeCalls) != 2 || !removeFor["owner-1"] || !removeFor["member-1"] {
+		t.Fatalf("expected RemoveParticipant for owner-1 and member-1, got %v", lk.removeCalls)
+	}
+	if len(participants.leftCalls) != 2 {
+		t.Fatalf("expected left_at writes for the two active sessions, got %v", participants.leftCalls)
+	}
+	for _, id := range participants.leftCalls {
+		if id != "owner-1" && id != "member-1" {
+			t.Fatalf("unexpected left_at write target %q, want owner-1 or member-1", id)
+		}
+	}
+}
+
+// TestReconcileClosedRoomsIsIdempotentForCleanRooms proves a closed room
+// whose close effects all succeeded produces no reconciliation work.
+func TestReconcileClosedRoomsIsIdempotentForCleanRooms(t *testing.T) {
+	rooms, participants, lk, svc, _ := closeRoomFixture()
+	rooms.closedRoomIDs = []string{"room-close"}
+	left := time.Now().UTC()
+	for _, p := range participants.byID {
+		p.LeftAt = &left
+	}
+
+	if err := svc.ReconcileClosedRooms(context.Background()); err != nil {
+		t.Fatalf("ReconcileClosedRooms returned error: %v", err)
+	}
+
+	if len(lk.removeCalls) != 0 || len(participants.leftCalls) != 0 {
+		t.Fatalf("a fully processed closed room must produce no calls, got removeCalls=%v leftCalls=%v", lk.removeCalls, participants.leftCalls)
+	}
+}
+
+// TestReconcileClosedRoomsContinuesWhenRemoveParticipantFails proves a
+// failing LiveKit removal does not skip the left_at write, so the next
+// reconciliation tick converges on the DB side first.
+func TestReconcileClosedRoomsContinuesWhenRemoveParticipantFails(t *testing.T) {
+	rooms, participants, lk, svc, _ := closeRoomFixture()
+	rooms.closedRoomIDs = []string{"room-close"}
+	lk.removeErr = errors.New("livekit down")
+
+	if err := svc.ReconcileClosedRooms(context.Background()); err != nil {
+		t.Fatalf("ReconcileClosedRooms must not fail on LiveKit errors, got %v", err)
+	}
+	if len(participants.leftCalls) != 2 {
+		t.Fatalf("expected left_at writes even when RemoveParticipant fails, got %v", participants.leftCalls)
+	}
+}
+
+// TestReconcileClosedRoomsOnlyTouchesClosedRooms proves the pass only
+// touches the rooms the repository reports: an open room with active
+// sessions is never reconciled.
+func TestReconcileClosedRoomsOnlyTouchesClosedRooms(t *testing.T) {
+	rooms, participants, lk, svc, _ := closeRoomFixture()
+	rooms.closedRoomIDs = []string{"some-other-closed-room"}
+
+	if err := svc.ReconcileClosedRooms(context.Background()); err != nil {
+		t.Fatalf("ReconcileClosedRooms returned error: %v", err)
+	}
+
+	if len(lk.removeCalls) != 0 || len(participants.leftCalls) != 0 {
+		t.Fatalf("an open room must not be reconciled, got removeCalls=%v leftCalls=%v", lk.removeCalls, participants.leftCalls)
+	}
+}
+
+// TestCloseRoomContinuesWhenRemoveParticipantFails guards that a failed
+// LiveKit disconnect of one participant neither fails the close nor skips
+// the remaining participants.
+func TestCloseRoomContinuesWhenRemoveParticipantFails(t *testing.T) {
+	_, participants, lk, svc, room := closeRoomFixture()
+	lk.removeErrFor = map[string]error{"owner-1": errors.New("livekit down")}
+
+	res, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1")
+	if err != nil {
+		t.Fatalf("CloseRoom must succeed even when a LiveKit removal fails, got %v", err)
+	}
+	if !res.Closed {
+		t.Fatal("CloseRoom result must report closed=true")
+	}
+	if len(lk.removeCalls) != 2 {
+		t.Fatalf("both participants must be attempted, got %v", lk.removeCalls)
+	}
+	if len(participants.leftCalls) != 2 {
+		t.Fatalf("left_at must be set for both participants, got %v", participants.leftCalls)
+	}
+}
+
+// TestJoinRoomAfterClose pins the room-state gate: joining a closed room is
+// rejected with ErrRoomClosed (surfaced by the handler as 410 ROOM_UNAVAILABLE).
+func TestJoinRoomAfterClose(t *testing.T) {
+	rooms, _, _, svc, room := closeRoomFixture()
+
+	if _, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1"); err != nil {
+		t.Fatalf("CloseRoom returned error: %v", err)
+	}
+
+	token := joinTokenExpiring(room.RoomID, time.Now().UTC().Add(time.Hour))
+	if _, err := svc.JoinRoom(context.Background(), token, "Latecomer"); !errors.Is(err, domain.ErrRoomClosed) {
+		t.Fatalf("expected ErrRoomClosed after close, got %v", err)
+	}
+	if rooms.rooms[room.RoomID].Status != "closed" {
+		t.Fatalf("room status = %q, want closed", rooms.rooms[room.RoomID].Status)
+	}
+}
+
+func TestKickRequiresOwner(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+
+	err := svc.KickParticipant(context.Background(), "room-a", "member-1", "owner-1")
+	if !errors.Is(err, domain.ErrNotOwner) {
+		t.Fatalf("expected ErrNotOwner, got %v", err)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatal("a non-owner kick must not reach LiveKit or the repository")
+	}
+}
+
+func TestKickRejectsSelf(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+
+	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "owner-1")
+	if err == nil {
+		t.Fatal("expected the owner self-kick to be rejected")
+	}
+	if errors.Is(err, domain.ErrNotOwner) {
+		t.Fatalf("a self-kick is a plain error, not ErrNotOwner: %v", err)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatal("a self-kick must not reach LiveKit or the repository")
+	}
+}
+
+func TestKickRejectsTargetInOtherRoom(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+
+	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "other-1")
+	if err == nil {
+		t.Fatal("expected a target in another room to be rejected")
+	}
+	if errors.Is(err, domain.ErrNotOwner) || errors.Is(err, domain.ErrParticipantNotFound) {
+		t.Fatalf("a cross-room kick is a plain error, got sentinel %v", err)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatal("a cross-room kick must not reach LiveKit or the repository")
+	}
+}
+
+func TestKickRemovesParticipantAndMarksKicked(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+
+	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1"); err != nil {
+		t.Fatalf("KickParticipant returned error: %v", err)
+	}
+	if len(lk.removeCalls) != 1 || lk.removeCalls[0] != "member-1" {
+		t.Fatalf("expected one RemoveParticipant for member-1, got %v", lk.removeCalls)
+	}
+	if len(participants.kickCalls) != 1 || participants.kickCalls[0] != "member-1" {
+		t.Fatalf("expected one repo Kick for member-1, got %v", participants.kickCalls)
+	}
+	target := participants.byID["member-1"]
+	if !target.Kicked {
+		t.Fatal("the target must be marked kicked")
+	}
+	if target.LeftAt == nil {
+		t.Fatal("the target must be marked left")
+	}
+}
+
+func TestKickIsIdempotentWhenTargetAlreadyLeft(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+	left := time.Now().UTC()
+	participants.byID["member-1"].LeftAt = &left
+
+	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1"); err != nil {
+		t.Fatalf("a repeated kick must be an idempotent success, got %v", err)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatalf("an idempotent kick must not call LiveKit or the repository, got removes=%v kicks=%v", lk.removeCalls, participants.kickCalls)
+	}
+}
+
+func TestKickIsIdempotentOnRepeat(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+
+	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1"); err != nil {
+		t.Fatalf("first kick: %v", err)
+	}
+	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1"); err != nil {
+		t.Fatalf("second kick: %v", err)
+	}
+	if len(lk.removeCalls) != 1 || len(participants.kickCalls) != 1 {
+		t.Fatalf("a repeated kick must not repeat effects, got removes=%v kicks=%v", lk.removeCalls, participants.kickCalls)
+	}
+}
+
+func TestKickFailsWhenLiveKitRemoveFails(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+	lk.removeErr = errors.New("livekit down")
+
+	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1")
+	if err == nil {
+		t.Fatal("expected an error when the LiveKit removal fails")
+	}
+	if len(participants.kickCalls) != 0 {
+		t.Fatalf("the repo Kick must not run when LiveKit removal fails, got %v", participants.kickCalls)
+	}
+	if participants.byID["member-1"].Kicked || participants.byID["member-1"].LeftAt != nil {
+		t.Fatal("a failed kick must leave the target untouched")
+	}
+}
+
+func TestKickMissingTargetIsNotFound(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+
+	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "ghost")
+	if !errors.Is(err, domain.ErrParticipantNotFound) {
+		t.Fatalf("expected ErrParticipantNotFound for an unknown target, got %v", err)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatal("an unknown target must not reach LiveKit or the repository")
+	}
+}
+
+func TestKickUnknownRoomIsNotFound(t *testing.T) {
+	_, _, lk, svc := moderationFixture()
+
+	err := svc.KickParticipant(context.Background(), "room-missing", "owner-1", "member-1")
+	if !errors.Is(err, domain.ErrRoomNotFound) {
+		t.Fatalf("expected ErrRoomNotFound for an unknown room, got %v", err)
+	}
+	if len(lk.removeCalls) != 0 {
+		t.Fatal("an unknown room must not reach LiveKit")
+	}
+}
+
+func TestRejoinRoomRejectsKickedSession(t *testing.T) {
+	room := validRoomForJoin()
+	left := time.Now().UTC()
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"p-kicked": {
+			ParticipantSessionID: "p-kicked",
+			RoomID:               room.RoomID,
+			DisplayName:          "Kicked",
+			Role:                 "member",
+			Kicked:               true,
+			JoinedAt:             time.Now().UTC().Add(-time.Hour),
+			LeftAt:               &left,
+		},
+	}}
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
+
+	if _, err := svc.RejoinRoom(context.Background(), "p-kicked"); !errors.Is(err, domain.ErrParticipantKicked) {
+		t.Fatalf("expected ErrParticipantKicked, got %v", err)
+	}
+	if participants.byID["p-kicked"].LeftAt == nil {
+		t.Fatal("a rejected rejoin must leave left_at set")
+	}
+	if len(participants.clearCalls) != 0 {
+		t.Fatalf("a kicked session must not be reactivated, clearCalls=%v", participants.clearCalls)
+	}
+}
+
+func TestJoinRoomAfterKickCreatesNewSession(t *testing.T) {
+	room := validRoomForJoin()
+	left := time.Now().UTC()
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"p-kicked": {
+			ParticipantSessionID: "p-kicked",
+			RoomID:               room.RoomID,
+			DisplayName:          "Bob",
+			Role:                 "member",
+			Kicked:               true,
+			JoinedAt:             time.Now().UTC().Add(-time.Hour),
+			LeftAt:               &left,
+		},
+	}}
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
+
+	res, err := svc.JoinRoom(context.Background(), joinTokenFor(room), "Bob")
+	if err != nil {
+		t.Fatalf("a fresh join with the invite token must succeed after a kick, got %v", err)
+	}
+	if res.ParticipantSessionID == "p-kicked" {
+		t.Fatal("a fresh join must create a new participant session, not reuse the kicked one")
+	}
+	if _, ok := participants.byID[res.ParticipantSessionID]; !ok {
+		t.Fatal("the new session must be persisted")
+	}
+}

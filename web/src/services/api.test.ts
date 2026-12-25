@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api } from './api'
+import { api, ApiError } from './api'
 
 interface StubResponse {
   ok: boolean
+  status: number
   statusText: string
   json: () => Promise<unknown>
 }
@@ -16,12 +17,14 @@ const stubFetch = (response: StubResponse) => {
 
 const okResponse = (body: unknown): StubResponse => ({
   ok: true,
+  status: 200,
   statusText: 'OK',
   json: () => Promise.resolve(body),
 })
 
-const errorResponse = (body: unknown, statusText = 'Error'): StubResponse => ({
+const errorResponse = (body: unknown, statusText = 'Error', status = 500): StubResponse => ({
   ok: false,
+  status,
   statusText,
   json: () => Promise.resolve(body),
 })
@@ -59,6 +62,27 @@ describe('api request helper', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/rooms/room-1/messages', { method: 'GET' })
   })
 
+  it('encodes the history page parameters as ?limit= and ?before= query keys', async () => {
+    const fetchMock = stubFetch(okResponse({ messages: [] }))
+
+    await api.getChatHistory('room-1', { limit: 100, before: 'msg-oldest' })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/rooms/room-1/messages?limit=100&before=msg-oldest',
+      { method: 'GET' },
+    )
+  })
+
+  it('sends only the provided history page parameter', async () => {
+    const fetchMock = stubFetch(okResponse({ messages: [] }))
+
+    await api.getChatHistory('room-1', { before: 'msg-oldest' })
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/rooms/room-1/messages?before=msg-oldest', {
+      method: 'GET',
+    })
+  })
+
   it('sends the chat message body including the text', async () => {
     const result = { message_id: 'm-1', persisted_at: '2026-01-01T00:00:00Z' }
     const fetchMock = stubFetch(okResponse(result))
@@ -81,6 +105,7 @@ describe('api request helper', () => {
   it('falls back to statusText when the error body is not JSON', async () => {
     stubFetch({
       ok: false,
+      status: 502,
       statusText: 'Bad Gateway',
       json: () => Promise.reject(new SyntaxError('Unexpected token <')),
     })
@@ -94,6 +119,55 @@ describe('api request helper', () => {
     await expect(api.validateAdminToken('secret')).rejects.toThrow(
       'Validate admin token failed: Bad Request',
     )
+  })
+
+  it('posts the close-room request with the requester session id', async () => {
+    const result = { closed: true }
+    const fetchMock = stubFetch(okResponse(result))
+
+    await expect(api.closeRoom('room-1', 'p-owner')).resolves.toEqual(result)
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/rooms/room-1/close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ participant_session_id: 'p-owner' }),
+    })
+  })
+
+  it('posts the kick request with the requester session id', async () => {
+    const result = { kicked: true }
+    const fetchMock = stubFetch(okResponse(result))
+
+    await expect(api.kickParticipant('room-1', 'target-1', 'requester-1')).resolves.toEqual(result)
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/rooms/room-1/participants/target-1/kick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ participant_session_id: 'requester-1' }),
+    })
+  })
+
+  it('throws an ApiError carrying the HTTP status and the error envelope code', async () => {
+    stubFetch(errorResponse({ error: { code: 'ROOM_UNAVAILABLE', message: 'room is closed' } }, 'Gone', 410))
+
+    const err = await api.rejoinRoom('participant-1').catch((e: unknown) => e)
+
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err).toMatchObject({
+      name: 'ApiError',
+      status: 410,
+      code: 'ROOM_UNAVAILABLE',
+      message: 'Rejoin room failed: room is closed',
+    })
+  })
+
+  it('leaves the error code undefined when the envelope carries only a message', async () => {
+    stubFetch(errorResponse({ error: { message: 'boom' } }, 'Server Error', 500))
+
+    const err = await api.rejoinRoom('participant-1').catch((e: unknown) => e)
+
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err).toMatchObject({ status: 500, code: undefined })
   })
 
   it('uses the endpoint label in the thrown error message', async () => {

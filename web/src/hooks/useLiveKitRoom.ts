@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { Room, RoomEvent, Track, RemoteTrack, RemoteTrackPublication, RemoteParticipant, Participant, LocalTrackPublication } from 'livekit-client'
+import { Room, RoomEvent, Track, RemoteTrack, RemoteTrackPublication, RemoteParticipant, Participant, LocalTrackPublication, DisconnectReason } from 'livekit-client'
 import { useRoomStore } from '../stores/roomStore'
 import { useStreamStore } from '../stores/streamStore'
 import { useParticipantStore, type Participant as StoredParticipant } from '../stores/participantStore'
@@ -16,12 +16,30 @@ export interface AudioProcessingOptions {
   echoCancellation: boolean
 }
 
+// RoomRemovalReason is the subset of livekit-client DisconnectReason values
+// that mean "the server removed this client from the room": the room was
+// closed by the owner (PARTICIPANT_REMOVED from the close-room flow, or
+// ROOM_CLOSED when the LiveKit room itself ends).
+export type RoomRemovalReason = DisconnectReason.PARTICIPANT_REMOVED | DisconnectReason.ROOM_CLOSED
+
+// UnrecoverableDisconnectReason is any Disconnected reason that neither the
+// client requested (CLIENT_INITIATED), nor is a server-side removal
+// (PARTICIPANT_REMOVED / ROOM_CLOSED), nor a duplicate-identity clash
+// (DUPLICATE_IDENTITY). livekit-client emits Disconnected without a reason
+// when its built-in reconnect policy is exhausted (observed in the short-TTL
+// experiment: an outage of ~47 s ends with reason undefined), so undefined is
+// part of this type and triggers the same recovery path.
+export type UnrecoverableDisconnectReason = DisconnectReason | undefined
+
 export function useLiveKitRoom(
   params: { url: string; token: string; room_id: string } | null,
   audioProcessing: AudioProcessingOptions = { noiseSuppression: true, echoCancellation: true },
+  onRemoved?: (reason: RoomRemovalReason) => void,
+  onUnrecoverableDisconnect?: (reason: UnrecoverableDisconnectReason) => void,
 ) {
   const roomState = useRoomStore((s) => s.state)
   const setReconnecting = useRoomStore((s) => s.setReconnecting)
+  const setLiveConnected = useRoomStore((s) => s.setLiveConnected)
   const { setParticipants, addParticipant, removeParticipant, updateSpeaking, reset: resetParticipants } = useParticipantStore()
   const roomRef = useRef<Room | null>(null)
   const [streamTrack, setStreamTrack] = useState<RemoteTrack | null>(null)
@@ -41,6 +59,14 @@ export function useLiveKitRoom(
   const [connected, setConnected] = useState(false)
   // Store remote participant voice audio elements
   const voiceAudioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map())
+  // Latest onRemoved callback kept in a ref so the handlers registered once
+  // inside connect() can call it without stale closures.
+  const onRemovedRef = useRef(onRemoved)
+  onRemovedRef.current = onRemoved
+  // Same ref pattern for the auto-rejoin callback: connect() registers its
+  // event handlers once, so it must always see the latest callback.
+  const onUnrecoverableDisconnectRef = useRef(onUnrecoverableDisconnect)
+  onUnrecoverableDisconnectRef.current = onUnrecoverableDisconnect
 
   const participantToStored = useCallback((p: Participant, isLocal: boolean): StoredParticipant => {
     // Parse metadata to get initial muted_by_owner state
@@ -125,11 +151,12 @@ export function useLiveKitRoom(
       setReconnecting(false)
     })
 
-    room.on(RoomEvent.Disconnected, () => {
+    room.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
       setConnected(false)
       updateStreamTrack(null)
       updateStreamAudioTrack(null)
       setReconnecting(false)
+      setLiveConnected(false)
       resetParticipants()
       // Clean up all voice audio elements
       voiceAudioElementsRef.current.forEach((audioEl) => {
@@ -137,6 +164,22 @@ export function useLiveKitRoom(
       })
       voiceAudioElementsRef.current.clear()
       roomRef.current = null
+      // Routing of the disconnect reason:
+      // - server-side removal (room closed by the owner, kick) resets the
+      //   client to the landing screen;
+      // - a client-initiated disconnect (explicit leave/close, unmount) and a
+      //   duplicate-identity clash (another tab with the same session) must
+      //   not trigger any recovery — auto-rejoining a duplicate identity would
+      //   just kick the other client back and forth;
+      // - everything else (including an absent reason, which livekit-client
+      //   emits once its built-in reconnect policy is exhausted, or a rejected
+      //   token) is unrecoverable for the SDK: the session layer restores the
+      //   connection through /rooms/rejoin.
+      if (reason === DisconnectReason.PARTICIPANT_REMOVED || reason === DisconnectReason.ROOM_CLOSED) {
+        onRemovedRef.current?.(reason)
+      } else if (reason !== DisconnectReason.CLIENT_INITIATED && reason !== DisconnectReason.DUPLICATE_IDENTITY) {
+        onUnrecoverableDisconnectRef.current?.(reason)
+      }
     })
 
     const parseParticipantMetadata = (metadata: string | undefined): ParticipantMetadata => {
@@ -228,6 +271,7 @@ export function useLiveKitRoom(
       )
       setConnected(true)
       setReconnecting(false)
+      setLiveConnected(true)
 
       // Initialize participants list
       const initial: StoredParticipant[] = [
@@ -288,8 +332,13 @@ export function useLiveKitRoom(
     } catch (err) {
       logger.error('LiveKit connect failed:', err)
       roomRef.current = null
+      // A failed connect never emits RoomEvent.Disconnected (the connection
+      // was never established), so the auto-rejoin loop — which waits on the
+      // liveConnected flag instead of assuming success — would hang without
+      // this signal. Report the failure and let the loop retry.
+      setLiveConnected(false)
     }
-  }, [params, setReconnecting, participantToStored, setParticipants, addParticipant, removeParticipant, updateSpeaking, resetParticipants, audioProcessing.noiseSuppression, audioProcessing.echoCancellation, updateStreamTrack, updateStreamAudioTrack])
+  }, [params, setReconnecting, setLiveConnected, participantToStored, setParticipants, addParticipant, removeParticipant, updateSpeaking, resetParticipants, audioProcessing.noiseSuppression, audioProcessing.echoCancellation, updateStreamTrack, updateStreamAudioTrack])
 
   const disconnect = useCallback(() => {
     if (roomRef.current) {
@@ -298,9 +347,10 @@ export function useLiveKitRoom(
       setConnected(false)
       updateStreamTrack(null)
       setReconnecting(false)
+      setLiveConnected(false)
       resetParticipants()
     }
-  }, [setReconnecting, resetParticipants, updateStreamTrack])
+  }, [setReconnecting, setLiveConnected, resetParticipants, updateStreamTrack])
 
   useEffect(() => {
     if (roomState === 'CONNECTED' && params && !roomRef.current) {

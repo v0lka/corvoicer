@@ -128,7 +128,9 @@ func TestWireTypesMatchTS(t *testing.T) {
 		{tsInterface: "ValidateAdminTokenResult", goSample: validateAdminTokenResponse{}},
 		{tsInterface: "StopStreamResult", goSample: stopStreamResponse{}},
 		{tsInterface: "LeaveResult", goSample: leaveRoomResponse{}},
+		{tsInterface: "CloseRoomResult", goSample: closeRoomResponse{}},
 		{tsInterface: "MuteResult", goSample: muteResponse{}},
+		{tsInterface: "KickResult", goSample: kickResponse{}},
 		{tsInterface: "SendMessageResult", goSample: service.SendMessageResult{}},
 		{tsInterface: "ChatHistoryResponse", goSample: getMessagesResponse{}},
 		{tsInterface: "ApiErrorBody", goSample: api.ErrorResponse{}},
@@ -191,8 +193,8 @@ func TestTSWireTypesPresent(t *testing.T) {
 	for _, want := range []string{
 		"RoomInfo", "JoinResult", "RejoinResult", "ChatMessage", "WhipInfo",
 		"StartStreamResult", "ValidateAdminTokenResult", "StopStreamResult",
-		"LeaveResult", "MuteResult", "SendMessageResult", "ChatHistoryResponse",
-		"ApiErrorBody", "LiveKitParams",
+		"LeaveResult", "CloseRoomResult", "MuteResult", "KickResult", "SendMessageResult",
+		"ChatHistoryResponse", "ApiErrorBody", "LiveKitParams",
 	} {
 		if _, ok := ts[want]; !ok {
 			t.Errorf("expected TS interface %q in %s", want, tsTypesPath)

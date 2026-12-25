@@ -13,9 +13,9 @@ import (
 
 // fakeRoomServiceClient records the requests RoomServiceClient sends so tests
 // can assert the request shape, the error mapping and the call deadline
-// without network access. With blockOn set to "listRooms", "list", "mute" or
-// "update", the matching call waits for the context to end and returns its
-// error, modelling a hung LiveKit API.
+// without network access. With blockOn set to "listRooms", "list", "mute",
+// "update" or "remove", the matching call waits for the context to end and
+// returns its error, modelling a hung LiveKit API.
 type fakeRoomServiceClient struct {
 	participantsResp *livekit.ListParticipantsResponse
 	roomsResp        *livekit.ListRoomsResponse
@@ -23,17 +23,20 @@ type fakeRoomServiceClient struct {
 	listRoomsErr     error
 	muteErr          error
 	updateErr        error
+	removeErr        error
 	blockOn          string
 
 	listReq      *livekit.ListParticipantsRequest
 	listRoomsReq *livekit.ListRoomsRequest
 	muteReq      *livekit.MuteRoomTrackRequest
 	updateReq    *livekit.UpdateParticipantRequest
+	removeReq    *livekit.RoomParticipantIdentity
 
 	listCalls            int
 	listRoomsCalls       int
 	muteCalls            int
 	updateCalls          int
+	removeCalls          int
 	listDeadline         time.Time
 	listHasDeadline      bool
 	listRoomsDeadline    time.Time
@@ -42,6 +45,8 @@ type fakeRoomServiceClient struct {
 	muteHasDeadline      bool
 	updateDeadline       time.Time
 	updateHasDeadline    bool
+	removeDeadline       time.Time
+	removeHasDeadline    bool
 }
 
 func (f *fakeRoomServiceClient) blockIf(ctx context.Context, stage string) error {
@@ -108,6 +113,19 @@ func (f *fakeRoomServiceClient) UpdateParticipant(ctx context.Context, req *live
 		return nil, f.updateErr
 	}
 	return &livekit.ParticipantInfo{}, nil
+}
+
+func (f *fakeRoomServiceClient) RemoveParticipant(ctx context.Context, req *livekit.RoomParticipantIdentity) (*livekit.RemoveParticipantResponse, error) {
+	f.removeCalls++
+	f.removeReq = req
+	f.removeDeadline, f.removeHasDeadline = ctx.Deadline()
+	if err := f.blockIf(ctx, "remove"); err != nil {
+		return nil, err
+	}
+	if f.removeErr != nil {
+		return nil, f.removeErr
+	}
+	return &livekit.RemoveParticipantResponse{}, nil
 }
 
 // *lksdk.RoomServiceClient and the fake must stay interchangeable.
@@ -468,4 +486,160 @@ func TestListRoomsAppliesDefaultCallTimeout(t *testing.T) {
 	}
 
 	assertDefaultDeadline(t, before, fake.listRoomsHasDeadline, fake.listRoomsDeadline, "ListRooms")
+}
+
+func TestRemoveParticipantSendsRemovalForPresentParticipant(t *testing.T) {
+	fake := &fakeRoomServiceClient{
+		participantsResp: &livekit.ListParticipantsResponse{
+			Participants: []*livekit.ParticipantInfo{
+				{Sid: "PA_other", Identity: "someone-else"},
+				{Sid: "PA_p1", Identity: "p1"},
+			},
+		},
+	}
+	client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+
+	if err := client.RemoveParticipant(context.Background(), "room-42", "p1"); err != nil {
+		t.Fatalf("RemoveParticipant: %v", err)
+	}
+	if fake.listCalls != 1 {
+		t.Errorf("ListParticipants called %d times, want 1", fake.listCalls)
+	}
+	if fake.listReq == nil || fake.listReq.Room != "room-42" {
+		t.Fatalf("ListParticipants must probe room room-42, got %+v", fake.listReq)
+	}
+	if fake.removeCalls != 1 {
+		t.Errorf("RemoveParticipant called %d times, want 1", fake.removeCalls)
+	}
+	if fake.removeReq == nil {
+		t.Fatal("RemoveParticipant received a nil request")
+	}
+	if fake.removeReq.Room != "room-42" {
+		t.Errorf("RemoveParticipant.Room = %q, want %q", fake.removeReq.Room, "room-42")
+	}
+	if fake.removeReq.Identity != "p1" {
+		t.Errorf("RemoveParticipant.Identity = %q, want %q", fake.removeReq.Identity, "p1")
+	}
+}
+
+// A participant LiveKit no longer knows about is a nil error — removal is
+// idempotent so the room-close flow can call it for every DB-active
+// participant without distinguishing "already disconnected".
+func TestRemoveParticipantMissingParticipantIsNil(t *testing.T) {
+	fake := &fakeRoomServiceClient{
+		participantsResp: &livekit.ListParticipantsResponse{
+			Participants: []*livekit.ParticipantInfo{{Sid: "PA_other", Identity: "someone-else"}},
+		},
+	}
+	client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+
+	if err := client.RemoveParticipant(context.Background(), "room-42", "p1"); err != nil {
+		t.Fatalf("RemoveParticipant of a missing participant must be nil, got %v", err)
+	}
+	if fake.removeCalls != 0 {
+		t.Errorf("RemoveParticipant called %d times, want 0 (no RPC for a missing participant)", fake.removeCalls)
+	}
+}
+
+func TestRemoveParticipantPropagatesClientErrors(t *testing.T) {
+	t.Run("list", func(t *testing.T) {
+		boom := errors.New("room service unavailable")
+		fake := &fakeRoomServiceClient{listErr: boom}
+		client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+
+		err := client.RemoveParticipant(context.Background(), "room-42", "p1")
+		if !errors.Is(err, boom) {
+			t.Errorf("error %v does not wrap %v", err, boom)
+		}
+		if !strings.Contains(err.Error(), "list participants in room room-42") {
+			t.Errorf("error %q lacks the list context", err.Error())
+		}
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		boom := errors.New("removal rejected")
+		fake := &fakeRoomServiceClient{
+			participantsResp: &livekit.ListParticipantsResponse{
+				Participants: []*livekit.ParticipantInfo{{Sid: "PA_p1", Identity: "p1"}},
+			},
+			removeErr: boom,
+		}
+		client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+
+		err := client.RemoveParticipant(context.Background(), "room-42", "p1")
+		if !errors.Is(err, boom) {
+			t.Errorf("error %v does not wrap %v", err, boom)
+		}
+		if !strings.Contains(err.Error(), "remove participant p1 from room room-42") {
+			t.Errorf("error %q lacks the remove context", err.Error())
+		}
+	})
+}
+
+func TestRemoveParticipantTimesOutOnHungClient(t *testing.T) {
+	t.Run("list", func(t *testing.T) {
+		fake := &fakeRoomServiceClient{blockOn: "list"}
+		client := newRoomServiceClientWithClientAndTimeout(fake, testShortCallTimeout)
+
+		start := time.Now()
+		err := client.RemoveParticipant(context.Background(), "room-42", "p1")
+		elapsed := time.Since(start)
+
+		if err == nil {
+			t.Fatal("RemoveParticipant returned nil error, want deadline exceeded")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error %v does not wrap %v", err, context.DeadlineExceeded)
+		}
+		if !strings.Contains(err.Error(), "list participants in room room-42") {
+			t.Errorf("error %q lacks the %q context", err.Error(), "list participants in room room-42")
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("RemoveParticipant took %v, want it bounded by the %v timeout", elapsed, testShortCallTimeout)
+		}
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		fake := &fakeRoomServiceClient{
+			participantsResp: &livekit.ListParticipantsResponse{
+				Participants: []*livekit.ParticipantInfo{{Sid: "PA_p1", Identity: "p1"}},
+			},
+			blockOn: "remove",
+		}
+		client := newRoomServiceClientWithClientAndTimeout(fake, testShortCallTimeout)
+
+		start := time.Now()
+		err := client.RemoveParticipant(context.Background(), "room-42", "p1")
+		elapsed := time.Since(start)
+
+		if err == nil {
+			t.Fatal("RemoveParticipant returned nil error, want deadline exceeded")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error %v does not wrap %v", err, context.DeadlineExceeded)
+		}
+		if !strings.Contains(err.Error(), "remove participant p1 from room room-42") {
+			t.Errorf("error %q lacks the %q context", err.Error(), "remove participant p1 from room room-42")
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("RemoveParticipant took %v, want it bounded by the %v timeout", elapsed, testShortCallTimeout)
+		}
+	})
+}
+
+func TestRemoveParticipantAppliesDefaultCallTimeout(t *testing.T) {
+	fake := &fakeRoomServiceClient{
+		participantsResp: &livekit.ListParticipantsResponse{
+			Participants: []*livekit.ParticipantInfo{{Sid: "PA_p1", Identity: "p1"}},
+		},
+	}
+	client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+
+	before := time.Now()
+	if err := client.RemoveParticipant(context.Background(), "room-42", "p1"); err != nil {
+		t.Fatalf("RemoveParticipant: %v", err)
+	}
+
+	assertDefaultDeadline(t, before, fake.listHasDeadline, fake.listDeadline, "ListParticipants")
+	assertDefaultDeadline(t, before, fake.removeHasDeadline, fake.removeDeadline, "RemoveParticipant")
 }

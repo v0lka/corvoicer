@@ -1,0 +1,1 @@
+ALTER TABLE participant_sessions ADD COLUMN kicked INTEGER NOT NULL DEFAULT 0;

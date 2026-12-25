@@ -12,6 +12,7 @@ interface Props {
   setShowAdminInput: (value: boolean) => void
   adminError: string
   sessionError: string
+  notice: string
   isRestoringSession: boolean
   createRoom: () => void
   joinRoom: () => void
@@ -32,6 +33,7 @@ export function LandingScreen({
   setShowAdminInput,
   adminError,
   sessionError,
+  notice,
   isRestoringSession,
   createRoom,
   joinRoom,
@@ -114,6 +116,9 @@ export function LandingScreen({
                   Join Room
                 </button>
               </div>
+            )}
+            {notice && (
+              <p role="status" className="text-amber-400 text-xs text-center break-words">{notice}</p>
             )}
             {sessionError && (
               <p role="alert" className="text-red-400 text-xs text-center break-words">{sessionError}</p>

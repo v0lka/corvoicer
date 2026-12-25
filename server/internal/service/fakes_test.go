@@ -13,11 +13,12 @@ import (
 // A mutex guards the room state so ClaimActiveStream is atomic under concurrent
 // StartStream calls.
 type stubRoomRepo struct {
-	mu          sync.Mutex
-	rooms       map[string]*domain.Room
-	activeCount int
-	created     []*domain.Room
-	events      *[]string
+	mu            sync.Mutex
+	rooms         map[string]*domain.Room
+	activeCount   int
+	created       []*domain.Room
+	events        *[]string
+	closedRoomIDs []string
 }
 
 func (s *stubRoomRepo) Create(ctx context.Context, room *domain.Room) error {
@@ -94,6 +95,12 @@ func (s *stubRoomRepo) CountActiveParticipants(ctx context.Context, roomID strin
 
 func (s *stubRoomRepo) DeleteExpired(ctx context.Context) (int64, error) { return 0, nil }
 
+// ListClosedNotExpired reports the ids seeded by the test; reconcile tests
+// seed closedRoomIDs directly instead of flipping stored room statuses.
+func (s *stubRoomRepo) ListClosedNotExpired(ctx context.Context) ([]string, error) {
+	return s.closedRoomIDs, nil
+}
+
 func (s *stubRoomRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
 
 // stubParticipantRepo is an in-memory ParticipantRepository.
@@ -101,6 +108,8 @@ type stubParticipantRepo struct {
 	byID          map[string]*domain.ParticipantSession
 	created       []*domain.ParticipantSession
 	leftCalls     []string
+	kickCalls     []string
+	kickErr       error
 	clearCalls    []string
 	mutedStates   map[string]bool
 	mutedSetOrder []bool
@@ -143,13 +152,33 @@ func (s *stubParticipantRepo) SetLeftAt(ctx context.Context, id string) error {
 	return nil
 }
 
-// ClearLeftAtIfCapacity mirrors the SQLite repository: an already-active
-// participant is an idempotent success, otherwise it counts active sessions
-// of the room and rejects with domain.ErrRoomFull at the cap.
+// Kick mirrors the SQLite repository: it sets left_at and kicked = 1.
+func (s *stubParticipantRepo) Kick(ctx context.Context, id string) error {
+	s.kickCalls = append(s.kickCalls, id)
+	if s.kickErr != nil {
+		return s.kickErr
+	}
+	p, ok := s.byID[id]
+	if !ok {
+		return domain.ErrParticipantNotFound
+	}
+	left := time.Now().UTC()
+	p.LeftAt = &left
+	p.Kicked = true
+	return nil
+}
+
+// ClearLeftAtIfCapacity mirrors the SQLite repository: a kicked participant is
+// never reactivated (ErrParticipantKicked), an already-active participant is an
+// idempotent success, otherwise it counts active sessions of the room and
+// rejects with domain.ErrRoomFull at the cap.
 func (s *stubParticipantRepo) ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error {
 	p, ok := s.byID[id]
 	if !ok {
 		return domain.ErrParticipantNotFound
+	}
+	if p.Kicked {
+		return domain.ErrParticipantKicked
 	}
 	if p.LeftAt == nil {
 		return nil
@@ -178,7 +207,13 @@ func (s *stubParticipantRepo) SetMutedByOwner(ctx context.Context, participantSe
 }
 
 func (s *stubParticipantRepo) ListActiveByRoom(ctx context.Context, roomID string) ([]domain.ParticipantSession, error) {
-	return nil, nil
+	var active []domain.ParticipantSession
+	for _, p := range s.byID {
+		if p.RoomID == roomID && p.LeftAt == nil {
+			active = append(active, *p)
+		}
+	}
+	return active, nil
 }
 
 func (s *stubParticipantRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
@@ -261,10 +296,13 @@ func (s *stubStreamRepo) CountActive(ctx context.Context) (int, error) { return 
 
 // stubLiveKit is a LiveKitRoomService fake.
 type stubLiveKit struct {
-	muteCalls   []string
-	muteErr     error
-	metadata    []string
-	metadataErr error
+	muteCalls    []string
+	muteErr      error
+	metadata     []string
+	metadataErr  error
+	removeCalls  []string
+	removeErr    error
+	removeErrFor map[string]error
 }
 
 func (s *stubLiveKit) MuteParticipantTrack(ctx context.Context, roomName, identity string, muted bool) error {
@@ -275,6 +313,16 @@ func (s *stubLiveKit) MuteParticipantTrack(ctx context.Context, roomName, identi
 func (s *stubLiveKit) UpdateParticipantMetadata(ctx context.Context, roomName, identity string, metadata string) error {
 	s.metadata = append(s.metadata, metadata)
 	return s.metadataErr
+}
+
+func (s *stubLiveKit) RemoveParticipant(ctx context.Context, roomName, identity string) error {
+	s.removeCalls = append(s.removeCalls, identity)
+	if s.removeErrFor != nil {
+		if err, ok := s.removeErrFor[identity]; ok {
+			return err
+		}
+	}
+	return s.removeErr
 }
 
 // stubIngress is an IngressManager fake.

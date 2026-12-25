@@ -42,8 +42,8 @@ prefer anonymity.
 | ADMIN_TOKEN                      | Critical    | Shared secret for room creation. Compromise allows unauthorized room creation.                         |
 | LIVEKIT_API_SECRET               | Critical    | LiveKit server API secret. Compromise allows forging LiveKit JWT tokens and controlling LiveKit rooms. |
 | LiveKit JWT access tokens        | High        | Generated per-participant, 1-hour validity. Grant room join and video capabilities.                    |
-| Invite tokens                    | High        | Signed tokens granting room access. Transiently present in URLs (corvoicer:// scheme).                 |
-| Participant session IDs          | High        | UUIDs used as bearer-equivalent credentials for rejoin, leave, stream control, and chat.               |
+| Invite tokens                    | High        | Signed tokens granting room access. Transiently present in invite-link URLs (`?token=` query, `#token=` fragment) and shown in the creator's sidebar. |
+| Participant session IDs          | High        | UUIDs used as bearer-equivalent credentials for rejoin, leave, stream control, chat, and owner moderation (mute, kick, room close).       |
 | Chat messages                    | High        | User-generated text persisted in SQLite. May contain PII or sensitive discussion.                      |
 | WHIP stream keys / bearer tokens | High        | Tokens used by OBS/broadcasters to push video streams via WHIP ingress.                                |
 | Display names                    | Medium      | User-chosen names, up to 50 characters. Low PII risk.                                                  |
@@ -74,7 +74,9 @@ prefer anonymity.
 | `POST /api/v1/rooms/rejoin`                                               | Participant session ID                            | Rejoining participant            | **High** — no additional authentication beyond knowing a UUID.                                                        |
 | `GET /api/v1/rooms/{room_id}`                                             | **None**                                          | Public                           | **High** — exposes room status, participant count, and active broadcaster session ID to anyone who knows the room ID. |
 | `POST /api/v1/rooms/{room_id}/leave`                                      | Participant session ID                            | Leaving participant              | Medium.                                                                                                               |
+| `POST /api/v1/rooms/{room_id}/close`                                     | Owner session ID check                            | Owner only                       | Medium — closes the room, ends the active stream and disconnects every participant (including the requester); idempotent. |
 | `POST /api/v1/rooms/{room_id}/participants/{participant_session_id}/mute` | Owner session ID check                            | Owner only                       | Medium — owner mutes/unmutes participants.                                                                            |
+| `POST /api/v1/rooms/{room_id}/participants/{participant_session_id}/kick` | Owner session ID check                            | Owner only                       | Medium — owner kicks a participant: disconnects them in LiveKit (`RemoveParticipant`) and marks the session `kicked = 1` with `left_at`; a kicked session can no longer rejoin (`403 PARTICIPANT_KICKED`), only a fresh join with the invite token creates a new session. |
 | `POST /api/v1/rooms/{room_id}/stream/start`                               | Owner session ID check                            | Owner only                       | Medium — creates WHIP ingress.                                                                                        |
 | `POST /api/v1/rooms/{room_id}/stream/stop`                                | Broadcaster session ID check                      | Broadcaster only                 | Medium — stops stream.                                                                                                |
 | `POST /api/v1/rooms/{room_id}/messages`                                   | Participant session ID (must be an active member) | Any valid participant session ID | **High** — anyone with a valid, active session ID of that room can post messages.                                     |
@@ -139,6 +141,7 @@ prefer anonymity.
 | No CSRF protection                                                  | Low      | The API uses JSON bodies (not form submissions), which is inherently CSRF-resistant, but a defense-in-depth measure (CSRF token or SameSite cookies) is advisable.                               |
 | Logging includes client IP addresses                                | Low      | `server/internal/api/middleware/logger.go` logs `remote` IP. Acceptable for operational purposes but note under privacy regulations.                                                          |
 | Single SQLite connection (`SetMaxOpenConns(1)`)                     | Low      | Acceptable for single-binary deployment but limits concurrent write throughput. Mitigated by WAL mode.                                                                                          |
+| Invite tokens in shared links (`?token=` / `#token=`)              | Medium   | `web/src/utils/inviteLink.ts` reads the token from the URL (`?token=` first, `#token=` fallback) and removes the parameter with `history.replaceState` after reading, but the raw token can still appear in browser history, access/proxy logs of the initial request and outgoing referrer headers; anyone holding the link can join until the token/room expires. Tokens are room-scoped and TTL-bounded, and the raw-token copy flow remains available. |
 
 ---
 
@@ -148,11 +151,11 @@ prefer anonymity.
 
 **Room creation** — Requires `admin_token` in request body, compared using `crypto/subtle.ConstantTimeCompare` to prevent timing attacks (`server/internal/api/handlers/rooms.go`). The admin token must be at least 8 characters (`server/internal/config/config.go`).
 
-**Room joining** — Requires an invite token generated by the server. Tokens are HMAC-SHA256 signed with the `INVITE_TOKEN_SECRET` and embed an expiry timestamp. Token hashes are stored in the database, not raw tokens (`server/internal/service/invite.go`). The secret must be at least 32 bytes (`server/internal/config/config.go`).
+**Room joining** — Requires an invite token generated by the server. Tokens are HMAC-SHA256 signed with the `INVITE_TOKEN_SECRET` and embed an expiry timestamp. Token hashes are stored in the database, not raw tokens (`server/internal/service/invite.go`). The secret must be at least 32 bytes (`server/internal/config/config.go`). Creators share the token either as an invite link (`${origin}${pathname}?token=<url-encoded token>`) or as the raw token; the SPA reads `?token=` (then `#token=`) on load, prefills the join form and removes the parameter from the address bar with `history.replaceState` (`web/src/utils/inviteLink.ts`).
 
-**Participant identification** — After joining, participants receive a UUID session ID used for all subsequent operations (rejoin, leave, stream control, chat). No additional Bearer token or session cookie is enforced.
+**Participant identification** — After joining, participants receive a UUID session ID used for all subsequent operations (rejoin, leave, stream control, chat, room close and moderation for the owner). No additional Bearer token or session cookie is enforced.
 
-**Authorization model** — Two roles: `owner` and `member` (`server/internal/domain/participant.go`). The owner can mute other participants and start streams. The broadcaster (owner who started the stream) can stop it.
+**Authorization model** — Two roles: `owner` and `member` (`server/internal/domain/participant.go`). The owner can mute and kick other participants, start streams, and close the room. The broadcaster (owner who started the stream) can stop it.
 
 **LiveKit authentication** — The server generates LiveKit JWT access tokens with 1-hour validity using the LiveKit API secret (`server/internal/livekit/tokens.go`). Tokens grant room join and video capabilities.
 
@@ -438,4 +441,6 @@ Dependency vulnerabilities are scanned in CI (`.github/workflows/ci.yml`) with `
 | 2026-12-24 | @v0lka | Re-derived from codebase: added webhook endpoint to attack surface, template disclaimer, agentic-omission note, dep counts |
 | 2026-12-25 | @v0lka | Synced CI/CD and dependency-scanning statements with `.github/workflows/ci.yml` |
 | 2026-12-25 | @v0lka | Hardening sync: removed closed risks (per-IP rate limiting, CORS allowlist, 64 KiB body cap) from Known Risks; added `/health/ready` and `/metrics` to the attack surface; updated logging (request ids, readiness failures) and monitoring sections |
+| 2026-12-25 | @v0lka | Added the owner kick endpoint to the attack surface; noted owner moderation (mute, kick, close) in the authorization and session-credential descriptions |
 | 2026-12-25 | @v0lka | Review fixes: 256 KiB webhook body cap before signature verification (edge cap in DEPLOY.md too); `TRUSTED_PROXY_CIDRS` restores per-client buckets behind the proxy; `/health/ready` gets its own rate-limit bucket and same-host-only Nginx handling; `ALLOWED_ORIGINS` validated at startup; HTTP metrics `method` label normalized to a closed set |
+| 2026-12-25 | @v0lka | Added invite links (`?token=` / `#token=`): invite-token URL exposure in the asset table, Known Risks and room-joining notes (`history.replaceState` cleanup after reading) |

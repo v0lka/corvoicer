@@ -26,7 +26,8 @@ func insertRoomForStreamTest(t *testing.T, repo *RoomRepo, roomID string) {
 
 // TestRoomCountActive pins the active-rooms definition used by the
 // corvoicer_active_rooms gauge: open rooms whose expiry is still in the
-// future (the inverse population of DeleteExpired).
+// future (DeleteExpired is broader since room closing: it also reaps expired
+// closed rooms, which this gauge never counts).
 func TestRoomCountActive(t *testing.T) {
 	db := openMigratedDB(t)
 	repo := NewRoomRepo(db)
@@ -122,5 +123,68 @@ func TestClearActiveStreamOnlyReleasesOwningStream(t *testing.T) {
 	// After release a new stream can claim the slot.
 	if err := repo.ClaimActiveStream(ctx, "room-1", "s3"); err != nil {
 		t.Fatalf("ClaimActiveStream after release: %v", err)
+	}
+}
+
+// TestDeleteExpiredRemovesExpiredClosedRooms pins the status-free contract:
+// DeleteExpired reaps every room past its expiry regardless of status, so a
+// closed room that lingers until its TTL is deleted (cascading to its
+// participant sessions) instead of living forever.
+func TestDeleteExpiredRemovesExpiredClosedRooms(t *testing.T) {
+	db := openMigratedDB(t)
+	rooms := NewRoomRepo(db)
+	participants := NewParticipantRepo(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	createRoom := func(id, status string, expiresAt time.Time) {
+		t.Helper()
+		if err := rooms.Create(ctx, &domain.Room{
+			RoomID:          id,
+			InviteTokenHash: "hash-" + id,
+			Status:          status,
+			OwnerSessionID:  "owner-" + id,
+			CreatedAt:       now,
+			ExpiresAt:       expiresAt,
+		}); err != nil {
+			t.Fatalf("create room %s: %v", id, err)
+		}
+	}
+
+	// Both expired rooms are reaped: the open one and the closed one.
+	createRoom("r-expired-open", "open", now.Add(-time.Minute))
+	createRoom("r-expired-closed", "closed", now.Add(-time.Minute))
+	// Both live rooms survive: the open one and the closed one (closing a
+	// room is not expiry — its rows stay until the TTL passes).
+	createRoom("r-live-open", "open", now.Add(time.Hour))
+	createRoom("r-live-closed", "closed", now.Add(time.Hour))
+
+	// A participant of the expired closed room: the delete must cascade.
+	if err := participants.Create(ctx, newParticipantForTest("p-closed", "r-expired-closed")); err != nil {
+		t.Fatalf("create participant: %v", err)
+	}
+	// A participant of the surviving closed room: must stay.
+	if err := participants.Create(ctx, newParticipantForTest("p-live", "r-live-closed")); err != nil {
+		t.Fatalf("create participant: %v", err)
+	}
+
+	deleted, err := rooms.DeleteExpired(ctx)
+	if err != nil {
+		t.Fatalf("DeleteExpired: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("DeleteExpired deleted %d rooms, want 2 (expired open + expired closed)", deleted)
+	}
+	if _, err := rooms.GetByID(ctx, "r-expired-closed"); !errors.Is(err, domain.ErrRoomNotFound) {
+		t.Fatalf("expired closed room must be gone, got %v", err)
+	}
+	if _, err := participants.GetByID(ctx, "p-closed"); !errors.Is(err, domain.ErrParticipantNotFound) {
+		t.Fatalf("the deleted closed room's participant must cascade away, got %v", err)
+	}
+	if _, err := rooms.GetByID(ctx, "r-live-closed"); err != nil {
+		t.Fatalf("a closed room before expiry must survive, got %v", err)
+	}
+	if _, err := participants.GetByID(ctx, "p-live"); err != nil {
+		t.Fatalf("the surviving closed room's participant must stay, got %v", err)
 	}
 }

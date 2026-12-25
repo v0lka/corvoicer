@@ -102,9 +102,78 @@ LiveKit webhook POST /api/v1/webhook/livekit
   └─ no outbound LiveKit call; always 200 (avoid LiveKit retries)
 ```
 
-The termination sequence (delete ingress -> end session -> clear slot) exists only in `StreamService` (`EndActiveStream` / `endStream`); `StopStream`, `LeaveRoom` (through the `StreamEnder` interface) and the webhook (through `EndActiveStreamByIngress`, which skips the outbound `DeleteIngress`) all call it — enforced by `TestEndActiveStreamRunsDeleteEndClearInOrder`, `TestStopStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamByIngressEndsStream`, `TestEndActiveStreamReleasesSlotEvenWhenEndFails`, `TestEndActiveStreamPersistenceSurvivesCancelledCallerContext` and `TestLeaveByBroadcasterDelegatesToStreamEnder` (service suite).
+The termination sequence (delete ingress -> end session -> clear slot) exists only in `StreamService` (`EndActiveStream` / `endStream`); `StopStream`, `LeaveRoom` and `CloseRoom` (through the `StreamEnder` interface) and the webhook (through `EndActiveStreamByIngress`, which skips the outbound `DeleteIngress`) all call it — enforced by `TestEndActiveStreamRunsDeleteEndClearInOrder`, `TestStopStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamByIngressEndsStream`, `TestEndActiveStreamReleasesSlotEvenWhenEndFails`, `TestEndActiveStreamPersistenceSurvivesCancelledCallerContext`, `TestLeaveByBroadcasterDelegatesToStreamEnder` and `TestCloseRoomDelegatesToStreamEnder` (service suite).
 
 Client-side, `useLiveKitRoom` maps the `stream:<room_id>` participant appearing to `LIVE` and disconnecting to `FAILED` (unless `STOPPING`). Broadcaster-leave cleanup is enforced by `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite).
+
+## Flow: Close Room (owner)
+
+```
+POST /api/v1/rooms/{id}/close {participant_session_id}
+  ├─ RoomService.CloseRoom: require requester == room.owner_session_id (else 403 NOT_OWNER); room must exist (else 404 ROOM_NOT_FOUND)
+  ├─ already closed -> 200 {closed:true} without further effects (idempotent)
+  ├─ SetStatus(room_id, 'closed')                                     (authoritative commit)
+  ├─ if room.active_stream_session_id set:
+  │     └─ StreamEnder.EndActiveStream(stream) — RoomService delegates to StreamService:
+  │           delete LiveKit ingress (log failures) -> detached bounded context: end stream session (state 'stopped', ended_at) -> ClearActiveStream(room_id, stream_session_id)
+  │           (EndActiveStream failure is logged and the close continues)
+  └─ for each active participant (owner included):
+        ├─ LiveKit RoomServiceClient.RemoveParticipant(room_id, participant_session_id)
+        │     (list participants first; a participant LiveKit no longer knows is a no-op — idempotent removal; failure logged, close continues)
+        └─ set participant.left_at = now (failure logged, close continues)
+  ◄── 200 {closed:true}
+
+every client (owner included) ──LiveKit removes the participant──► RoomEvent.Disconnected(reason=PARTICIPANT_REMOVED|ROOM_CLOSED)
+  └─ useLiveKitRoom fires onRemoved -> useSessionActions.handleRemoved: reset stores + LiveKit params (no server call — the server already set left_at)
+       └─ landing screen shows "The room was closed by the owner" notice
+```
+
+After the status commit, join and rejoin answer `410 ROOM_UNAVAILABLE` (the `ErrRoomClosed` gate; the invite token itself may still validate). The owner's SPA initiates the close (`api.closeRoom`) but resets its own session only through the removal callback — the same path every other participant takes. The flow is enforced by `TestCloseRoom*` and `TestJoinRoomAfterClose` (service suite), `TestCloseRoom*` and `TestJoinAndRejoinAfterCloseReturn410` (handlers suite).
+
+## Flow: Kick Participant (owner)
+
+```
+POST /api/v1/rooms/{id}/participants/{target_session_id}/kick {participant_session_id}
+  ├─ RoomHandler.KickParticipant: MISSING_ROOM_ID / MISSING_PARTICIPANT_ID / MISSING_REQUESTER_ID (400)
+  ├─ RoomService.KickParticipant:
+  │    ├─ room must exist (else 404 ROOM_NOT_FOUND); requester == room.owner_session_id (else 403 NOT_OWNER)
+  │    ├─ self-kick / target in another room -> plain error (500 KICK_FAILED)
+  │    ├─ target must exist (else 404 PARTICIPANT_NOT_FOUND)
+  │    ├─ already left -> 200 {kicked:true} without further effects (idempotent)
+  │    ├─ LiveKit RoomServiceClient.RemoveParticipant(room_id, target_session_id)
+  │    │     (list participants first; a participant LiveKit no longer knows is a no-op; error -> 500 KICK_FAILED, no DB write)
+  │    └─ ParticipantRepository.Kick: one UPDATE sets left_at = now and kicked = 1
+  ◄── 200 {kicked:true}
+
+kicked client ──LiveKit removes the participant──► RoomEvent.Disconnected(reason=PARTICIPANT_REMOVED)
+  └─ useLiveKitRoom fires onRemoved -> useSessionActions.handleRemoved: reset stores + LiveKit params (no server call)
+       └─ landing screen notice
+
+kicked session tries to come back:
+  POST /api/v1/rooms/rejoin {participant_session_id = kicked}
+    └─ RejoinRoom: participant.kicked -> 403 PARTICIPANT_KICKED (ClearLeftAtIfCapacity also refuses to reactivate kicked = 1)
+  POST /api/v1/rooms/join {same invite token} -> new participant session (the only re-entry path)
+```
+
+The flow is enforced by `TestKick*`, `TestRejoinRoomRejectsKickedSession`, `TestJoinRoomAfterKickCreatesNewSession` (service suite), `TestKick*`, `TestRejoinKickedReturns403`, `TestJoinAfterKickCreatesNewSession` (handlers suite) and `TestKick*`, `TestClearLeftAtIfCapacityRejectsKicked` (sqlite suite). The owner's participant list drops the kicked member through LiveKit's `ParticipantDisconnected` event; `web/src/components/Participants.tsx` renders the kick button next to mute.
+
+## Flow: Auto-rejoin after an unrecoverable LiveKit disconnect
+
+```
+livekit-client emits RoomEvent.Disconnected(reason)
+  ├─ reason in {CLIENT_INITIATED, DUPLICATE_IDENTITY} -> no callback (explicit leave/close/unmount, duplicate tab)
+  ├─ reason in {PARTICIPANT_REMOVED, ROOM_CLOSED} -> onRemoved -> handleRemoved (landing notice, no auto-rejoin)
+  └─ any other reason, including an absent one (reconnect policy exhausted, rejected token)
+        └─ onUnrecoverableDisconnect -> useSessionActions.handleAutoRejoin
+              ├─ set reconnecting = true
+              ├─ POST /api/v1/rooms/rejoin {participant_session_id}
+              │     ├─ 200 {livekit_url, livekit_token, ...} -> setLkParams(...) -> useLiveKitRoom reconnects (no page reload)
+              │     ├─ transport failure / 5xx -> wait backoff (1s, 2s, 4s); up to 3 attempts, then landing + REJOIN_FAILED_MESSAGE
+              │     └─ terminal 400/403/404/409/410 -> landing + sessionError (stop retrying)
+              └─ explicit leave / handleRemoved / unmount cancels the pending loop
+```
+
+Experiment evidence and the `Disconnected(reason)` table live in `specs/contracts/livekit.md` ("Reconnect and token expiry"); pinned by `web/src/hooks/__tests__/useLiveKitRoom.test.tsx`, `web/src/hooks/__tests__/useSessionActions.test.tsx` and `web/src/App.test.tsx` (web suite).
 
 ## Flow: Chat
 
@@ -119,10 +188,21 @@ Send:
     4. chatStore.markPersisted(client_message_id)  (clears the not_persisted marker)
 
 History:
-  useChat.loadHistory -> GET /api/v1/rooms/{id}/messages[?limit=&before=]
+  First page: useChat.loadHistory -> GET /api/v1/rooms/{id}/messages?limit=100
      -> messages returned ORDER BY created_at DESC (default/max limit 100)
      -> chatStore.loadMessages reverses to chronological order
+     -> hasMoreHistory = (page length === HISTORY_PAGE_LIMIT)
+  Older pages (client-side paging, same server contract):
+     ChatPanel near-top scroll -> useChat.loadOlder (guarded: no in-flight page, hasMoreHistory=true)
+     -> GET /api/v1/rooms/{id}/messages?limit=100&before=<oldest persisted message_id>
+     -> chatStore.prependMessages reverses the page, dedupes by message_id/client_message_id,
+        prepends it and stores the new hasMoreHistory
+     -> ChatPanel shifts scrollTop by the scrollHeight delta (scroll anchor, no visual jump)
+     -> a short page sets hasMoreHistory=false; further scrolls issue no request
+  New messages: autoscroll only while the reader is at (or near) the bottom edge
 ```
+
+Client history paging never changes the wire contract — the page size and cursor use the existing `limit`/`before` query parameters, and dedupe plus `hasMoreHistory` live entirely in `chatStore`/`useChat`. The paging rules are pinned by `chatStore.test.ts`, `useChat.test.tsx`, `ChatPanel.test.tsx` and `api.test.ts` (web suite).
 
 Incoming chat messages are stored keyed by `client_message_id` (the dedupe key) and stay real-time even when persistence fails (`not_persisted` marker). Persistence rules are enforced by `TestSendMessage*` and `TestChatMessageUniquePerRoom`.
 
@@ -145,8 +225,12 @@ History: participant ──► Control API ──► SQLite
 - The `stream:<room_id>` participant identity is the single client-side signal for stream liveness.
 - The webhook always responds `200`; invalid signatures and unknown events are ignored without side effects.
 - Chat delivery is real-time via LiveKit; persistence via the Control API is best-effort and surfaced as `not_persisted` in the UI.
+- Chat history paging is client-side over the existing `?limit`/`?before` contract: `loadOlder` is guarded against parallel and exhausted requests (`hasMoreHistory=false`), prepended pages are deduped by `message_id`/`client_message_id`, and the scroll position is anchored by the `scrollHeight` delta — enforced by `chatStore.test.ts`, `useChat.test.tsx` and `ChatPanel.test.tsx` (web suite).
 - The active-participant count is computed as `COUNT(*) WHERE room_id=? AND left_at IS NULL`; a room accepts at most 16 active participants, and the count check plus the insert/reactivation are atomic: `CreateIfCapacity` (join) and `ClearLeftAtIfCapacity` (rejoin) each run one `BEGIN IMMEDIATE` transaction, so concurrent joins and rejoins never exceed the cap — enforced by `TestJoinRoomRejectsFullRoom`, `TestRejoinRoomRejectsFullRoom` (service suite), `TestCreateIfCapacityConcurrentLimit`, `TestCreateIfCapacityEnforcesSixteen`, `TestClearLeftAtIfCapacityEnforcesCap` and `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite).
 - Leaving sets `left_at`; rejoining clears it only when the room has a free active slot (already-active rejoin is idempotent); the room status and expiry gate both — enforced by `TestJoinRoomRejectsClosedRoom`, `TestJoinRoomRejectsExpiredRoom`, `TestRejoinRoomRejectsClosedAndExpired`, `TestRejoinRoomRejectsFullRoom`, `TestRejoinRoomReactivatesBelowCapacity` and `TestRejoinRoomIsIdempotentWhenAlreadyActiveAtCap` (service suite).
+- Closing a room is owner-only and idempotent: the status flip (`SetStatus` 'closed') happens before any disconnect work, after which join/rejoin are rejected (`410 ROOM_UNAVAILABLE`), the active stream is ended through `StreamEnder.EndActiveStream`, and every active participant is removed from LiveKit and marked left — downstream failures are logged and never fail the close, because the closed status is already authoritative — enforced by `TestCloseRoom*` (service suite) and `TestCloseRoom*`/`TestJoinAndRejoinAfterCloseReturn410` (handlers suite).
+- Closing a room is owner-only and idempotent: the status flip (`SetStatus` 'closed') happens before any disconnect work, after which join/rejoin are rejected (`410 ROOM_UNAVAILABLE`), the active stream is ended through `StreamEnder.EndActiveStream`, and every active participant is removed from LiveKit and marked left — downstream failures are logged and never fail the close, because the closed status is already authoritative — enforced by `TestCloseRoom*` (service suite) and `TestCloseRoom*`/`TestJoinAndRejoinAfterCloseReturn410` (handlers suite).
+- Kicking is owner-only and idempotent: the target is disconnected in LiveKit (`RemoveParticipant`, an absent participant is a success) and marked `kicked = 1` with `left_at` set in one statement; an already-left target is an idempotent success; a kicked session cannot rejoin (`403 PARTICIPANT_KICKED`) and re-enters only through a fresh join with the invite token (new session) — enforced by `TestKick*`, `TestRejoinRoomRejectsKickedSession`, `TestJoinRoomAfterKickCreatesNewSession` (service suite), `TestKick*`, `TestRejoinKickedReturns403` (handlers suite) and `TestKick*`, `TestClearLeftAtIfCapacityRejectsKicked` (sqlite suite).
 
 ## Anti-Patterns
 

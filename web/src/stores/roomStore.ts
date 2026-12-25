@@ -8,9 +8,16 @@ interface RoomStore {
   inviteToken: string | null
   role: 'owner' | 'member' | null
   reconnecting: boolean
+  // liveConnected mirrors the actual LiveKit transport state, as opposed to
+  // state, which the session layer sets before room.connect resolves. The
+  // auto-rejoin loop in useSessionActions waits for it to turn true before
+  // treating a rejoin as restored, so a connect failure cannot dead-end the
+  // UI in an optimistic "CONNECTED".
+  liveConnected: boolean
   setState: (state: RoomState) => void
   setRoomInfo: (roomId: string, participantId: string, role: 'owner' | 'member', inviteToken?: string) => void
   setReconnecting: (status: boolean) => void
+  setLiveConnected: (connected: boolean) => void
   setRole: (role: string) => void
   reset: () => void
 }
@@ -61,6 +68,7 @@ export const useRoomStore = create<RoomStore>((set) => ({
   inviteToken: null,
   role: null,
   reconnecting: false,
+  liveConnected: false,
   setState: (state) => set({ state }),
   setRoomInfo: (roomId, participantId, role, inviteToken) => {
     // Persist to localStorage for reconnection on refresh
@@ -68,9 +76,10 @@ export const useRoomStore = create<RoomStore>((set) => ({
     set({ roomId, participantId, role, inviteToken: inviteToken ?? null })
   },
   setReconnecting: (status) => set({ reconnecting: status }),
+  setLiveConnected: (connected) => set({ liveConnected: connected }),
   setRole: (role) => set({ role: role as 'owner' | 'member' | null }),
   reset: () => {
     clearSessionStorage()
-    set({ state: 'NOT_CONNECTED', roomId: null, participantId: null, inviteToken: null, role: null, reconnecting: false })
+    set({ state: 'NOT_CONNECTED', roomId: null, participantId: null, inviteToken: null, role: null, reconnecting: false, liveConnected: false })
   },
 }))

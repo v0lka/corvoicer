@@ -13,7 +13,7 @@ Navigation entry point for the Corvoicer specification system. Start here to fin
 | Change ports, STUN/ICE, ingress/LiveKit or deployment topology | [network-topology.md](architecture/network-topology.md) |
 | Add/change a REST endpoint or response field | [http-api.md](contracts/http-api.md), [layers.md](architecture/layers.md), [web-server.md](contracts/web-server.md) |
 | Change rate limits, limiter scope or the middleware chain | [http-api.md](contracts/http-api.md), [security-model.md](architecture/security-model.md), [network-topology.md](architecture/network-topology.md) |
-| Change room creation, joining, rejoining or leaving | [domains/rooms/README.md](domains/rooms/README.md), [http-api.md](contracts/http-api.md), [persistence.md](contracts/persistence.md) |
+| Change room creation, joining, rejoining, leaving or closing | [domains/rooms/README.md](domains/rooms/README.md), [http-api.md](contracts/http-api.md), [persistence.md](contracts/persistence.md) |
 | Change invite token format or expiry | [domains/rooms/invite-tokens.md](domains/rooms/invite-tokens.md), [security-model.md](architecture/security-model.md), [ADR-004](decisions/004-hmac-invite-tokens.md) |
 | Change participant fields, roles or presence | [domains/participants/README.md](domains/participants/README.md), [persistence.md](contracts/persistence.md), [http-api.md](contracts/http-api.md) |
 | Change owner mute / moderation | [domains/participants/moderation.md](domains/participants/moderation.md), [domains/voice.md](domains/voice.md), [livekit.md](contracts/livekit.md), [http-api.md](contracts/http-api.md) |
@@ -73,10 +73,10 @@ Runtime view:
 
 ### Domains
 
-- [domains/rooms/README.md](domains/rooms/README.md) — room lifecycle (create/join/rejoin/leave)
+- [domains/rooms/README.md](domains/rooms/README.md) — room lifecycle (create/join/rejoin/leave/close)
 - [domains/rooms/invite-tokens.md](domains/rooms/invite-tokens.md) — signed invite token format
 - [domains/participants/README.md](domains/participants/README.md) — participant sessions and roles
-- [domains/participants/moderation.md](domains/participants/moderation.md) — owner mute controls
+- [domains/participants/moderation.md](domains/participants/moderation.md) — owner mute and kick controls
 - [domains/streaming/README.md](domains/streaming/README.md) — stream slot and ingress lifecycle
 - [domains/streaming/stream-states.md](domains/streaming/stream-states.md) — client/server stream state machines
 - [domains/voice.md](domains/voice.md) — voice chat, audio processing, devices

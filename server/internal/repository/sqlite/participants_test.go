@@ -452,3 +452,100 @@ func TestParticipantCountActive(t *testing.T) {
 		t.Fatalf("CountActive = %d, want 3 (left participants are not active)", count)
 	}
 }
+
+// TestKickSetsKickedAndLeftAt pins the Kick statement: it sets both kicked=1
+// and left_at in one write, removing the session from the active set.
+func TestKickSetsKickedAndLeftAt(t *testing.T) {
+	db := openMigratedDB(t)
+	insertRoomForStreamTest(t, NewRoomRepo(db), "room-1")
+	repo := NewParticipantRepo(db)
+	ctx := context.Background()
+
+	if err := repo.Create(ctx, newParticipantForTest("p-0", "room-1")); err != nil {
+		t.Fatalf("create p-0: %v", err)
+	}
+	if err := repo.Kick(ctx, "p-0"); err != nil {
+		t.Fatalf("Kick: %v", err)
+	}
+
+	p, err := repo.GetByID(ctx, "p-0")
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if !p.Kicked {
+		t.Fatal("Kick must set kicked = 1")
+	}
+	if p.LeftAt == nil {
+		t.Fatal("Kick must set left_at")
+	}
+
+	active, err := repo.ListActiveByRoom(ctx, "room-1")
+	if err != nil {
+		t.Fatalf("ListActiveByRoom: %v", err)
+	}
+	if len(active) != 0 {
+		t.Fatalf("a kicked participant must not be listed active, got %d", len(active))
+	}
+}
+
+// TestSetLeftAtDoesNotKick guards that a normal leave is not mistaken for a
+// kick: only Kick sets the kicked flag.
+func TestSetLeftAtDoesNotKick(t *testing.T) {
+	db := openMigratedDB(t)
+	insertRoomForStreamTest(t, NewRoomRepo(db), "room-1")
+	repo := NewParticipantRepo(db)
+	ctx := context.Background()
+
+	if err := repo.Create(ctx, newParticipantForTest("p-0", "room-1")); err != nil {
+		t.Fatalf("create p-0: %v", err)
+	}
+	if err := repo.SetLeftAt(ctx, "p-0"); err != nil {
+		t.Fatalf("SetLeftAt: %v", err)
+	}
+
+	p, err := repo.GetByID(ctx, "p-0")
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if p.Kicked {
+		t.Fatal("a normal leave must not set kicked = 1")
+	}
+}
+
+// TestClearLeftAtIfCapacityRejectsKicked guards the rejoin invariant: a kicked
+// session is never reactivated by ClearLeftAtIfCapacity, even with free
+// capacity.
+func TestClearLeftAtIfCapacityRejectsKicked(t *testing.T) {
+	db := openMigratedDB(t)
+	insertRoomForStreamTest(t, NewRoomRepo(db), "room-1")
+	repo := NewParticipantRepo(db)
+	ctx := context.Background()
+
+	if err := repo.Create(ctx, newParticipantForTest("p-0", "room-1")); err != nil {
+		t.Fatalf("create p-0: %v", err)
+	}
+	if err := repo.Kick(ctx, "p-0"); err != nil {
+		t.Fatalf("Kick: %v", err)
+	}
+
+	if err := repo.ClearLeftAtIfCapacity(ctx, "p-0", 16); !errors.Is(err, domain.ErrParticipantKicked) {
+		t.Fatalf("rejoin of a kicked session: expected ErrParticipantKicked, got %v", err)
+	}
+	p, err := repo.GetByID(ctx, "p-0")
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if p.LeftAt == nil {
+		t.Fatal("a rejected rejoin must leave left_at set")
+	}
+	if !p.Kicked {
+		t.Fatal("kicked must stay set")
+	}
+	active, err := repo.ListActiveByRoom(ctx, "room-1")
+	if err != nil {
+		t.Fatalf("ListActiveByRoom: %v", err)
+	}
+	if len(active) != 0 {
+		t.Fatalf("a kicked session must stay inactive, got %d active", len(active))
+	}
+}

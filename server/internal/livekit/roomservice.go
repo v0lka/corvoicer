@@ -17,6 +17,7 @@ type roomServiceClient interface {
 	ListParticipants(ctx context.Context, req *livekit.ListParticipantsRequest) (*livekit.ListParticipantsResponse, error)
 	MutePublishedTrack(ctx context.Context, req *livekit.MuteRoomTrackRequest) (*livekit.MuteRoomTrackResponse, error)
 	UpdateParticipant(ctx context.Context, req *livekit.UpdateParticipantRequest) (*livekit.ParticipantInfo, error)
+	RemoveParticipant(ctx context.Context, req *livekit.RoomParticipantIdentity) (*livekit.RemoveParticipantResponse, error)
 }
 
 type RoomServiceClient struct {
@@ -108,6 +109,45 @@ func (c *RoomServiceClient) ListRooms(ctx context.Context) error {
 
 	if _, err := c.client.ListRooms(ctx, &livekit.ListRoomsRequest{}); err != nil {
 		return fmt.Errorf("list rooms: %w", err)
+	}
+	return nil
+}
+
+// RemoveParticipant disconnects a participant from a LiveKit room. The
+// participant is looked up first with ListParticipants: a participant who is
+// already gone is a nil error (removal is idempotent — the room-close flow
+// calls this for every DB-active participant, including ones LiveKit already
+// dropped), and only a present participant triggers the removal RPC under
+// the default call timeout.
+func (c *RoomServiceClient) RemoveParticipant(ctx context.Context, roomName, identity string) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	participants, err := c.client.ListParticipants(ctx, &livekit.ListParticipantsRequest{
+		Room: roomName,
+	})
+	if err != nil {
+		return fmt.Errorf("list participants in room %s: %w", roomName, err)
+	}
+
+	var targetParticipant *livekit.ParticipantInfo
+	for _, p := range participants.Participants {
+		if p.Identity == identity {
+			targetParticipant = p
+			break
+		}
+	}
+
+	if targetParticipant == nil {
+		return nil
+	}
+
+	_, err = c.client.RemoveParticipant(ctx, &livekit.RoomParticipantIdentity{
+		Room:     roomName,
+		Identity: identity,
+	})
+	if err != nil {
+		return fmt.Errorf("remove participant %s from room %s: %w", identity, roomName, err)
 	}
 	return nil
 }

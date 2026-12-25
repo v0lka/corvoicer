@@ -8,8 +8,8 @@ The service layer depends on repository interfaces in `server/internal/repositor
 
 | Interface | Package | Consumed By | Purpose |
 | --- | --- | --- | --- |
-| `RoomRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, `CleanupRunner`, `main.statsSource` (gauges) | Rooms CRUD, atomic active-stream slot claim and conditional clear, participant count, expiry deletion, active-room count (`CountActive`) |
-| `ParticipantRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `MessageService`, `main.statsSource` (gauges) | Participant sessions, `left_at`, `muted_by_owner`, active listing, atomic capacity-checked join insert (`CreateIfCapacity`) and rejoin reactivation (`ClearLeftAtIfCapacity`), global active count (`CountActive`) |
+| `RoomRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, `CleanupRunner`, `main.statsSource` (gauges) | Rooms CRUD, atomic active-stream slot claim and conditional clear, status transition (`SetStatus`), participant count, expiry deletion (all statuses), closed-room listing for close reconciliation (`ListClosedNotExpired`), active-room count (`CountActive`) |
+| `ParticipantRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `MessageService`, `main.statsSource` (gauges) | Participant sessions, `left_at`, `muted_by_owner`, `kicked`, active listing (`ListActiveByRoom`, the room-close pass), atomic capacity-checked join insert (`CreateIfCapacity`), rejoin reactivation (`ClearLeftAtIfCapacity`, never reactivates kicked) and kick (`Kick`), global active count (`CountActive`) |
 | `StreamRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, `main.statsSource` (gauges) | Stream sessions, lookup by ID/ingress, state, end, active count (`CountActive`) |
 | `MessageRepository` | `server/internal/repository/interfaces.go` | `MessageService`, `CleanupRunner` | Messages create/list/count/trim/expire |
 
@@ -17,8 +17,9 @@ Method signatures are defined by `server/internal/repository/interfaces.go` (the
 compiler enforces them).
 
 Every repository also exposes `CountActive(ctx) (int, error)` for the
-active-entity gauges: rooms — `status='open' AND expires_at > now` (the
-inverse population of `DeleteExpired`); participants — `left_at IS NULL`
+active-entity gauges: rooms — `status='open' AND expires_at > now` (no longer
+the exact inverse of `DeleteExpired`, which since room closing also reaps
+expired closed rooms); participants — `left_at IS NULL`
 across all rooms; streams — `ended_at IS NULL`, the same condition
 `GetActiveByRoom`/`GetByIngressID` use (server-side stream states are only
 `starting` and `stopped`, so `ended_at` is the source of "active"). The
@@ -42,6 +43,7 @@ Embedded migrations (registered in `server/cmd/server/main.go`):
 | 1 | `initial_schema` | Creates `rooms`, `participant_sessions`, `stream_sessions`, `chat_messages`, indexes |
 | 2 | `drop_source_columns` | Rebuilds `stream_sessions` without `source_kind`/`source_ref`/`include_system_audio` |
 | 3 | `add_muted_by_owner` | Adds `participant_sessions.muted_by_owner INTEGER NOT NULL DEFAULT 0` |
+| 4 | `add_kicked` | Adds `participant_sessions.kicked INTEGER NOT NULL DEFAULT 0` |
 
 ## Data Flow Across Boundary
 
@@ -63,14 +65,15 @@ and messages — enforced by `TestForeignKeysEnforced`, sqlite suite).
 - `time.Time` <-> RFC 3339 text (`UTC().Format(time.RFC3339)` on write; `time.Parse(time.RFC3339, ...)` on read).
 - Nullable columns via `sql.NullString` -> pointer fields (`*time.Time`, `*string`).
 - `muted_by_owner` stored as INTEGER, exposed as `bool`, default `0` — enforced by `TestMutedByOwnerDefaultsToZero` (sqlite suite).
+- `kicked` stored as INTEGER, exposed as `bool`, default `0` — enforced by `TestKickedDefaultsToZero` (sqlite suite). `Kick(id)` sets `left_at = now` and `kicked = 1` in one `UPDATE` statement; a normal leave (`SetLeftAt`) never sets `kicked` — enforced by `TestKickSetsKickedAndLeftAt` and `TestSetLeftAtDoesNotKick` (sqlite suite). `GetByID`/`ListActiveByRoom` scan the column.
 - `ListByRoom` joins `participant_sessions` to populate `ChatMessage.DisplayName` (not stored on the message row) and returns newest-first; `before` uses the `created_at` of the cursor message.
 - `End` sets `ended_at = now` and `state = 'stopped'`; active lookups use `ended_at IS NULL` (`GetByIngressID`, `GetActiveByRoom`). `GetByIngressID` backs `StreamService.EndActiveStreamByIngress`, the webhook's path into the termination sequence.
 - The active stream slot is mutated only via `ClaimActiveStream` (`UPDATE rooms SET active_stream_session_id = ? WHERE room_id = ? AND active_stream_session_id IS NULL`) and `ClearActiveStream` (`UPDATE rooms SET active_stream_session_id = NULL WHERE room_id = ? AND active_stream_session_id = ?`); a zero row count on claim returns `domain.ErrStreamSlotOccupied` — enforced by `TestClaimActiveStreamIsExclusive` and `TestClearActiveStreamOnlyReleasesOwningStream` (sqlite suite).
 - `CreateIfCapacity(p, maxActive)` runs one IMMEDIATE transaction: `SELECT COUNT(*) FROM participant_sessions WHERE room_id = ? AND left_at IS NULL`; `count >= maxActive` rolls back with `domain.ErrRoomFull` and inserts nothing; otherwise it inserts the row and commits. Active rows only (`left_at IS NULL`) count toward the cap; rows of other rooms do not — enforced by `TestCreateIfCapacityConcurrentLimit`, `TestCreateIfCapacityEnforcesSixteen`, `TestCreateIfCapacityIgnoresLeftParticipants` and `TestCreateIfCapacityScopedToRoom` (sqlite suite).
-- `ClearLeftAtIfCapacity(id, maxActive)` runs one IMMEDIATE transaction: loads the participant (missing -> `domain.ErrParticipantNotFound`); an already-active participant (`left_at IS NULL`) is an idempotent success; otherwise it counts active rows of the participant's room and clears `left_at` only when `count < maxActive`, else rolls back with `domain.ErrRoomFull` — enforced by `TestClearLeftAtIfCapacityReactivatesBelowCap`, `TestClearLeftAtIfCapacityEnforcesCap`, `TestClearLeftAtIfCapacityIdempotentWhenActive`, `TestClearLeftAtIfCapacityUnknownParticipant` and `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite).
+- `ClearLeftAtIfCapacity(id, maxActive)` runs one IMMEDIATE transaction: loads the participant (missing -> `domain.ErrParticipantNotFound`); a kicked participant (`kicked = 1`) is never reactivated and returns `domain.ErrParticipantKicked`; an already-active participant (`left_at IS NULL`) is an idempotent success; otherwise it counts active rows of the participant's room and clears `left_at` only when `count < maxActive`, else rolls back with `domain.ErrRoomFull` — enforced by `TestClearLeftAtIfCapacityReactivatesBelowCap`, `TestClearLeftAtIfCapacityEnforcesCap`, `TestClearLeftAtIfCapacityIdempotentWhenActive`, `TestClearLeftAtIfCapacityUnknownParticipant`, `TestClearLeftAtIfCapacityConcurrentLimit` and `TestClearLeftAtIfCapacityRejectsKicked` (sqlite suite).
 - `DeleteOlderThan(roomID, maxCount)` keeps the newest `maxCount` messages and deletes the rest.
-- `DeleteExpired` (rooms) deletes `expires_at < now AND status='open'`; (messages) deletes `created_at < now - retentionDays`.
-- `CountActive` (rooms) counts `status='open' AND expires_at > now`; (participants) counts `left_at IS NULL`; (streams) counts `ended_at IS NULL` — enforced by `TestRoomCountActive`, `TestParticipantCountActive`, `TestStreamCountActive` (sqlite suite).
+- `DeleteExpired` (rooms) deletes `expires_at < now` regardless of status — an expired closed room is reaped with cascade just like an expired open one (closing is not expiry), so a closed room never lingers past its TTL — enforced by `TestDeleteExpiredRemovesExpiredClosedRooms` (sqlite suite); (messages) deletes `created_at < now - retentionDays`.
+- `CountActive` (rooms) counts `status='open' AND expires_at > now` (DeleteExpired is broader since room closing: it also reaps expired closed rooms, which this gauge never counts); (participants) counts `left_at IS NULL`; (streams) counts `ended_at IS NULL` — enforced by `TestRoomCountActive`, `TestParticipantCountActive`, `TestStreamCountActive` (sqlite suite).
 
 ## Error Propagation
 
@@ -82,6 +85,7 @@ and messages — enforced by `TestForeignKeysEnforced`, sqlite suite).
 | Claim active stream when the slot is occupied | `domain.ErrStreamSlotOccupied` — enforced by `TestClaimActiveStreamIsExclusive` (sqlite suite) |
 | `CreateIfCapacity` when the room already has `maxActive` active participants | `domain.ErrRoomFull` — enforced by `TestCreateIfCapacityEnforcesSixteen` (sqlite suite) |
 | `ClearLeftAtIfCapacity` when the room already has `maxActive` active participants | `domain.ErrRoomFull` — enforced by `TestClearLeftAtIfCapacityEnforcesCap` (sqlite suite) |
+| `ClearLeftAtIfCapacity` on a kicked participant (`kicked = 1`) | `domain.ErrParticipantKicked` — enforced by `TestClearLeftAtIfCapacityRejectsKicked` (sqlite suite) |
 | Duplicate `(room_id, client_message_id)` | `domain.ErrMessageDuplicate` — enforced by `TestChatMessageUniquePerRoom` (sqlite suite) |
 | Other SQL error | wrapped with `fmt.Errorf("<query>: %w", err)` |
 

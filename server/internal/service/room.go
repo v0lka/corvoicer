@@ -27,6 +27,7 @@ type RoomService struct {
 type LiveKitRoomService interface {
 	MuteParticipantTrack(ctx context.Context, roomName, identity string, muted bool) error
 	UpdateParticipantMetadata(ctx context.Context, roomName, identity string, metadata string) error
+	RemoveParticipant(ctx context.Context, roomName, identity string) error
 }
 
 // StreamEnder terminates an active stream session on behalf of the room layer.
@@ -250,6 +251,102 @@ type RejoinRoomResult struct {
 	ActiveStream         *StreamInfo `json:"active_stream,omitempty"`
 }
 
+type CloseRoomResult struct {
+	Closed bool `json:"closed"`
+}
+
+// CloseRoom shuts a room down on the owner's request. It is idempotent: an
+// already-closed room answers success without repeating the close effects.
+// The sequence is: owner check -> status = closed (the authoritative commit)
+// -> end the active stream via StreamEnder -> disconnect every active
+// participant from LiveKit and mark them left. After the status commit the
+// downstream steps are best-effort: their failures are logged and the close
+// still reports success, because the closed status already rejects every
+// future join and rejoin.
+func (s *RoomService) CloseRoom(ctx context.Context, roomID, requesterSessionID string) (*CloseRoomResult, error) {
+	room, err := s.rooms.GetByID(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+
+	if room.OwnerSessionID != requesterSessionID {
+		return nil, domain.ErrNotOwner
+	}
+
+	// Idempotency: an already-closed room needs no further effects.
+	if room.Status == "closed" {
+		return &CloseRoomResult{Closed: true}, nil
+	}
+
+	if err := s.rooms.SetStatus(ctx, roomID, "closed"); err != nil {
+		return nil, fmt.Errorf("set room status closed: %w", err)
+	}
+
+	// End the active stream through the single termination sequence.
+	if room.ActiveStreamSessionID != nil {
+		stream, err := s.streams.GetByID(ctx, *room.ActiveStreamSessionID)
+		if err == nil {
+			if err := s.streamEnder.EndActiveStream(ctx, stream); err != nil {
+				slog.Error("failed to end stream during close", "stream_session_id", stream.StreamSessionID, "error", err)
+			}
+		} else if !errors.Is(err, domain.ErrStreamNotActive) {
+			slog.Error("unexpected error fetching stream on close", "error", err)
+		}
+	}
+
+	// Disconnect every still-active participant (the owner included) from
+	// LiveKit and mark the sessions left.
+	active, err := s.participants.ListActiveByRoom(ctx, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("list active participants: %w", err)
+	}
+	for _, p := range active {
+		if err := s.lkRoomService.RemoveParticipant(ctx, roomID, p.ParticipantSessionID); err != nil {
+			slog.Error("failed to remove participant during close", "participant_session_id", p.ParticipantSessionID, "error", err)
+		}
+		if err := s.participants.SetLeftAt(ctx, p.ParticipantSessionID); err != nil {
+			slog.Error("failed to set left_at during close", "participant_session_id", p.ParticipantSessionID, "error", err)
+		}
+	}
+
+	return &CloseRoomResult{Closed: true}, nil
+}
+
+// ReconcileClosedRooms re-runs the best-effort close effects for rooms that
+// are closed but not yet expired. CloseRoom commits the closed status first
+// and then disconnects participants and marks them left on a best-effort
+// basis; when a LiveKit call or a left_at write fails, the affected
+// participant stays connected to a room that already rejects every join and
+// rejoin. The reconciliation pass — run on the cleanup schedule in
+// cmd/server/main.go — finds such rooms by their sessions that are still
+// marked active and re-attempts the disconnect and the left_at write until
+// the room expires and is reaped. It is idempotent: a fully processed closed
+// room has no active sessions left.
+func (s *RoomService) ReconcileClosedRooms(ctx context.Context) error {
+	roomIDs, err := s.rooms.ListClosedNotExpired(ctx)
+	if err != nil {
+		return fmt.Errorf("list closed rooms: %w", err)
+	}
+
+	for _, roomID := range roomIDs {
+		active, err := s.participants.ListActiveByRoom(ctx, roomID)
+		if err != nil {
+			slog.Error("failed to list active participants during close reconciliation", "room_id", roomID, "error", err)
+			continue
+		}
+		for _, p := range active {
+			if err := s.lkRoomService.RemoveParticipant(ctx, roomID, p.ParticipantSessionID); err != nil {
+				slog.Error("failed to remove participant during close reconciliation", "room_id", roomID, "participant_session_id", p.ParticipantSessionID, "error", err)
+			}
+			if err := s.participants.SetLeftAt(ctx, p.ParticipantSessionID); err != nil {
+				slog.Error("failed to set left_at during close reconciliation", "participant_session_id", p.ParticipantSessionID, "error", err)
+			}
+		}
+	}
+
+	return nil
+}
+
 type StreamInfo struct {
 	StreamSessionID string `json:"stream_session_id"`
 	State           string `json:"state"`
@@ -259,6 +356,13 @@ func (s *RoomService) RejoinRoom(ctx context.Context, participantSessionID strin
 	participant, err := s.participants.GetByID(ctx, participantSessionID)
 	if err != nil {
 		return nil, err
+	}
+
+	// A kicked participant is permanently barred from rejoining this session:
+	// re-entry requires a fresh join through the invite token, which creates a
+	// new participant session.
+	if participant.Kicked {
+		return nil, domain.ErrParticipantKicked
 	}
 
 	room, err := s.rooms.GetByID(ctx, participant.RoomID)
@@ -372,6 +476,63 @@ func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSess
 	// Update participant metadata in LiveKit
 	if err := s.lkRoomService.UpdateParticipantMetadata(ctx, roomID, targetSessionID, string(metadataJSON)); err != nil {
 		return fmt.Errorf("update participant metadata: %w", err)
+	}
+
+	return nil
+}
+
+// KickParticipant removes a participant from the room at the owner's request.
+// The owner cannot kick themselves and the target must belong to the same room.
+// A target who has already left (including an earlier kick) is an idempotent
+// success. Otherwise the participant is disconnected from LiveKit — an already
+// absent participant is a success handled by the LiveKit adapter — and then the
+// session row is marked kicked with left_at set in one statement. A kicked
+// session is rejected on rejoin (domain.ErrParticipantKicked); re-entry is only
+// possible through a fresh join with the invite token, which creates a new
+// participant session.
+func (s *RoomService) KickParticipant(ctx context.Context, roomID, requesterSessionID, targetSessionID string) error {
+	// Load room by ID
+	room, err := s.rooms.GetByID(ctx, roomID)
+	if err != nil {
+		return fmt.Errorf("get room: %w", err)
+	}
+
+	// Verify requester is the owner
+	if room.OwnerSessionID != requesterSessionID {
+		return domain.ErrNotOwner
+	}
+
+	// Prevent owner from kicking themselves
+	if targetSessionID == requesterSessionID {
+		return fmt.Errorf("owner cannot kick themselves")
+	}
+
+	// Load target participant
+	target, err := s.participants.GetByID(ctx, targetSessionID)
+	if err != nil {
+		return fmt.Errorf("get target participant: %w", err)
+	}
+
+	// Verify target is in the same room
+	if target.RoomID != roomID {
+		return fmt.Errorf("target participant is not in the specified room")
+	}
+
+	// Already left (normal leave or an earlier kick): idempotent success.
+	if target.LeftAt != nil {
+		return nil
+	}
+
+	// Disconnect the participant from LiveKit first. A participant that is
+	// already absent from the LiveKit room is a success (the adapter treats a
+	// missing participant as idempotent), so a stale target does not block.
+	if err := s.lkRoomService.RemoveParticipant(ctx, roomID, targetSessionID); err != nil {
+		return fmt.Errorf("remove participant: %w", err)
+	}
+
+	// Mark kicked and left in one statement (authoritative source).
+	if err := s.participants.Kick(ctx, targetSessionID); err != nil {
+		return fmt.Errorf("kick participant: %w", err)
 	}
 
 	return nil

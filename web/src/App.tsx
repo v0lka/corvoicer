@@ -28,7 +28,14 @@ function App() {
   const [lkParams, setLkParams] = useState<LiveKitParams | null>(null)
   const [audioProcessing, setAudioProcessing] = useState<{ noiseSuppression: boolean; echoCancellation: boolean }>({ noiseSuppression: true, echoCancellation: true })
 
-  const { room, streamTrack, streamAudioTrack } = useLiveKitRoom(lkParams, audioProcessing)
+  // Session orchestration: landing form, create/join/leave/close/admin, stream and chat actions.
+  // Declared before useLiveKitRoom so the LiveKit layer can call back into
+  // handleRemoved when the server removes this client (room closed).
+  const session = useSessionActions(setLkParams)
+  const { copied, copyInvite, copiedLink, copyInviteLink, leaveRoom, closeRoom, handleRemoved, handleAutoRejoin } = session
+  const { startStream, stopStream } = useStreamActions()
+
+  const { room, streamTrack, streamAudioTrack } = useLiveKitRoom(lkParams, audioProcessing, handleRemoved, handleAutoRejoin)
 
   // Audio device management
   const {
@@ -49,13 +56,9 @@ function App() {
     setNoiseSuppression,
     setEchoCancellation,
   } = useVoiceChat(room, audioProcessing, selectedDeviceId)
-  const { sendMessage, loadHistory, loadingHistory } = useChat(room)
-
-  // Session orchestration: landing form, create/join/leave/admin, stream and chat actions
-  const session = useSessionActions(setLkParams)
-  const { startStream, stopStream } = useStreamActions()
+  const { sendMessage, loadHistory, loadingHistory, loadOlder, loadingOlder } = useChat(room)
   const { sendChat } = useChatActions(sendMessage)
-  const { copied, copyInvite, leaveRoom } = session
+
   const { isRestoringSession } = useSessionRestore(setLkParams, session.setDisplayName)
 
   // Request microphone permission when user first tries to unmute
@@ -106,8 +109,17 @@ function App() {
         <StatusBar />
       </div>
       <div className="w-80 border-l border-slate-700/50 flex flex-col">
-        <div className="flex items-center justify-between px-3 py-2 border-b border-slate-700/50">
+        <div className="flex items-center justify-between px-3 py-2 border-b border-slate-700/50 gap-2">
           <Participants />
+          {role === 'owner' ? (
+            <button
+              onClick={closeRoom}
+              className="px-2 py-1 bg-red-600/20 hover:bg-red-600/40 text-red-400 text-xs rounded"
+              title="Close the room for everyone and return to the landing screen"
+            >
+              Close Room
+            </button>
+          ) : null}
           <button
             onClick={leaveRoom}
             className="px-2 py-1 bg-red-600/20 hover:bg-red-600/40 text-red-400 text-xs rounded"
@@ -116,20 +128,35 @@ function App() {
           </button>
         </div>
         {storedInviteToken && (
-          <div className="px-3 py-2 border-b border-slate-700/50 flex items-center gap-2">
-            <span className="text-xs text-slate-400 shrink-0">Invite:</span>
-            <span className="text-xs font-mono text-slate-300 truncate flex-1" title={storedInviteToken}>
-              {storedInviteToken}
-            </span>
+          <div className="px-3 py-2 border-b border-slate-700/50 space-y-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-slate-400 shrink-0">Invite:</span>
+              <span className="text-xs font-mono text-slate-300 truncate flex-1" title={storedInviteToken}>
+                {storedInviteToken}
+              </span>
+              <button
+                onClick={copyInvite}
+                className="px-2 py-0.5 bg-slate-700 hover:bg-slate-600 text-slate-300 text-xs rounded shrink-0"
+              >
+                {copied ? 'Copied!' : 'Copy'}
+              </button>
+            </div>
             <button
-              onClick={copyInvite}
-              className="px-2 py-0.5 bg-slate-700 hover:bg-slate-600 text-slate-300 text-xs rounded shrink-0"
+              onClick={copyInviteLink}
+              className="w-full px-2 py-0.5 bg-slate-700 hover:bg-slate-600 text-slate-300 text-xs rounded"
+              title="Copy a shareable link that fills in the invite token automatically"
             >
-              {copied ? 'Copied!' : 'Copy'}
+              {copiedLink ? 'Copied!' : 'Copy invite link'}
             </button>
           </div>
         )}
-        <ChatPanel onSend={sendChat} disabled={!isConnected} loadingHistory={loadingHistory} />
+        <ChatPanel
+          onSend={sendChat}
+          disabled={!isConnected}
+          loadingHistory={loadingHistory}
+          onLoadOlder={loadOlder}
+          loadingOlder={loadingOlder}
+        />
         <div className="shrink-0">
           <BroadcastControls
             streamState={streamState}

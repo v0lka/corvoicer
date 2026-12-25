@@ -16,6 +16,7 @@ const baseProps = {
   setShowAdminInput: vi.fn(),
   adminError: '',
   sessionError: '',
+  notice: '',
   isRestoringSession: false,
   createRoom: vi.fn(),
   joinRoom: vi.fn(),
@@ -40,6 +41,19 @@ describe('LandingScreen', () => {
     renderLanding()
 
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('renders the room-closed notice in a role="status" element', () => {
+    renderLanding({ notice: 'The room was closed by the owner' })
+
+    expect(screen.getByRole('status').textContent).toBe('The room was closed by the owner')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('does not render a status element without a notice', () => {
+    renderLanding()
+
+    expect(screen.queryByRole('status')).toBeNull()
   })
 
   it('shows the restoring indicator instead of the form while restoring a session', () => {
@@ -102,5 +116,13 @@ describe('LandingScreen', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Join with Invite' }))
     expect(baseProps.setShowJoin).toHaveBeenCalledWith(true)
+  })
+
+  it('renders a prefilled invite token in the open join form', () => {
+    renderLanding({ showJoin: true, inviteToken: 'invite-from-link', displayName: 'Bob' })
+
+    const input = screen.getByPlaceholderText('Paste invite token') as HTMLInputElement
+    expect(input.value).toBe('invite-from-link')
+    expect((screen.getByRole('button', { name: 'Join Room' }) as HTMLButtonElement).disabled).toBe(false)
   })
 })

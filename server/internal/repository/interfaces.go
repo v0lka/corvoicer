@@ -14,6 +14,11 @@ type RoomRepository interface {
 	SetStatus(ctx context.Context, roomID string, status string) error
 	CountActiveParticipants(ctx context.Context, roomID string) (int, error)
 	DeleteExpired(ctx context.Context) (int64, error)
+	// ListClosedNotExpired returns the ids of rooms with status = 'closed'
+	// that are not yet expired: rooms still known to the database whose close
+	// effects (LiveKit disconnects, left_at writes) may need a
+	// reconciliation re-run.
+	ListClosedNotExpired(ctx context.Context) ([]string, error)
 	// CountActive returns the number of rooms that are open and not yet
 	// expired (status = 'open' AND expires_at > now) — the active-rooms
 	// gauge source.
@@ -28,10 +33,15 @@ type ParticipantRepository interface {
 	CreateIfCapacity(ctx context.Context, p *domain.ParticipantSession, maxActive int) error
 	GetByID(ctx context.Context, id string) (*domain.ParticipantSession, error)
 	SetLeftAt(ctx context.Context, id string) error
+	// Kick marks a participant as kicked and sets left_at in one statement,
+	// removing the session from the active set and barring future rejoin.
+	Kick(ctx context.Context, id string) error
 	// ClearLeftAtIfCapacity atomically reactivates a left participant
 	// (clears left_at) only when the room has fewer than maxActive active
 	// participants; an already-active participant is an idempotent success.
-	// Otherwise it returns domain.ErrRoomFull without reactivating.
+	// A kicked participant (kicked = 1) is never reactivated and returns
+	// domain.ErrParticipantKicked. Otherwise it returns domain.ErrRoomFull
+	// without reactivating.
 	ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error
 	SetMutedByOwner(ctx context.Context, participantSessionID string, muted bool) error
 	ListActiveByRoom(ctx context.Context, roomID string) ([]domain.ParticipantSession, error)

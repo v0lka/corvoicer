@@ -14,7 +14,9 @@ Clients (the SPA via `web/src/services/api.ts`, or any HTTP client) call the Go 
 | `POST /api/v1/rooms/rejoin` | `handlers.RoomHandler.RejoinRoom` | SPA (`rejoinRoom`) | Reconnect an existing participant session |
 | `GET /api/v1/rooms/{room_id}` | `handlers.RoomHandler.GetRoom` | SPA / public | Room metadata |
 | `POST /api/v1/rooms/{room_id}/leave` | `handlers.RoomHandler.LeaveRoom` | SPA (`leaveRoom`) | Leave a room |
+| `POST /api/v1/rooms/{room_id}/close` | `handlers.RoomHandler.CloseRoom` | SPA (`closeRoom`) | Owner closes the room for everyone (idempotent) |
 | `POST /api/v1/rooms/{room_id}/participants/{participant_session_id}/mute` | `handlers.RoomHandler.MuteParticipant` | SPA (`muteParticipant`) | Owner mute/unmute |
+| `POST /api/v1/rooms/{room_id}/participants/{participant_session_id}/kick` | `handlers.RoomHandler.KickParticipant` | SPA (`kickParticipant`) | Owner kicks a participant (idempotent) |
 | `POST /api/v1/rooms/{room_id}/stream/start` | `handlers.StreamHandler.StartStream` | SPA (`startStream`) | Reserve slot + create WHIP ingress |
 | `POST /api/v1/rooms/{room_id}/stream/stop` | `handlers.StreamHandler.StopStream` | SPA (`stopStream`) | Stop the active stream |
 | `POST /api/v1/rooms/{room_id}/messages` | `handlers.MessageHandler.SendMessage` | SPA (`sendChatMessage`) | Persist a chat message |
@@ -43,7 +45,9 @@ pins the field names). The SPA's TypeScript counterparts in
 | `POST /api/v1/rooms/rejoin` | `rejoinRoomRequest` | `rejoinRoomResponse` |
 | `GET /api/v1/rooms/{room_id}` | — | `service.RoomInfo` |
 | `POST /api/v1/rooms/{room_id}/leave` | `leaveRoomRequest` | `leaveRoomResponse` |
+| `POST /api/v1/rooms/{room_id}/close` | `closeRoomRequest` | `closeRoomResponse` |
 | `POST .../participants/{participant_session_id}/mute` | `muteParticipantRequest` | `muteResponse` |
+| `POST .../participants/{participant_session_id}/kick` | `kickParticipantRequest` | `kickResponse` |
 | `POST .../stream/start` | `startStreamRequest` | `service.StartStreamResult` |
 | `POST .../stream/stop` | `stopStreamRequest` | `stopStreamResponse` |
 | `POST .../messages` | `sendMessageRequest` | `service.SendMessageResult` (`201`) |
@@ -56,10 +60,12 @@ Validation and error codes per endpoint:
 - `POST /api/v1/auth/validate-admin-token`: constant-time compare against `ADMIN_TOKEN`; `400 INVALID_REQUEST`.
 - `POST /api/v1/rooms`: `owner_display_name` 1–50 UTF-8 runes (`400 INVALID_DISPLAY_NAME`); constant-time admin token compare (`403 INVALID_ADMIN_TOKEN`); `500 CREATE_ROOM_FAILED`, `500 TOKEN_GENERATION_FAILED`.
 - `POST /api/v1/rooms/join`: `display_name` 1–50 UTF-8 runes (`400 INVALID_DISPLAY_NAME`), `400 MISSING_TOKEN`; `401 INVALID_TOKEN`, `410 ROOM_UNAVAILABLE`, `409 ROOM_FULL`, `500 JOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is omitted when the room has no active stream; `muted_by_owner` is `false` on a fresh join.
-- `POST /api/v1/rooms/rejoin`: `400 MISSING_SESSION_ID`; `404 PARTICIPANT_NOT_FOUND`, `404 ROOM_NOT_FOUND`, `410 ROOM_UNAVAILABLE`, `410 ROOM_EXPIRED`, `409 ROOM_FULL`, `500 REJOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is present only when the rejoining participant is the active broadcaster.
+- `POST /api/v1/rooms/rejoin`: `400 MISSING_SESSION_ID`; `404 PARTICIPANT_NOT_FOUND`, `404 ROOM_NOT_FOUND`, `403 PARTICIPANT_KICKED`, `410 ROOM_UNAVAILABLE`, `410 ROOM_EXPIRED`, `409 ROOM_FULL`, `500 REJOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is present only when the rejoining participant is the active broadcaster. A kicked session (`kicked = 1`) is rejected with `403 PARTICIPANT_KICKED`; re-entry requires a fresh join with the invite token, which creates a new participant session.
 - `GET /api/v1/rooms/{room_id}`: no authentication; `400 MISSING_ROOM_ID`, `404 ROOM_NOT_FOUND`, `500 GET_ROOM_FAILED`.
 - `POST /api/v1/rooms/{room_id}/leave`: `400 MISSING_SESSION_ID`, `404 PARTICIPANT_NOT_FOUND`, `500 LEAVE_FAILED`. A broadcaster's leave also deletes the ingress, ends the stream and clears the slot.
+- `POST /api/v1/rooms/{room_id}/close`: `400 MISSING_ROOM_ID`, `400 MISSING_SESSION_ID`, `403 NOT_OWNER`, `404 ROOM_NOT_FOUND`, `500 CLOSE_ROOM_FAILED`. Owner-only and idempotent: `RoomService.CloseRoom` checks ownership, flips the room status to `closed`, ends the active stream through `StreamEnder.EndActiveStream` (failures logged, close continues), removes every active participant from LiveKit (`RemoveParticipant`, failures logged) and sets their `left_at`; an already-closed room answers `200 {"closed":true}` without repeating the effects. After the close, join and rejoin are rejected with `410 ROOM_UNAVAILABLE`.
 - `POST .../participants/{participant_session_id}/mute`: `400 MISSING_ROOM_ID`, `400 MISSING_PARTICIPANT_ID`, `400 MISSING_REQUESTER_ID`, `403 NOT_OWNER`, `404 ROOM_NOT_FOUND`, `404 PARTICIPANT_NOT_FOUND`, `500 MUTE_FAILED`.
+- `POST .../participants/{participant_session_id}/kick`: `400 MISSING_ROOM_ID`, `400 MISSING_PARTICIPANT_ID`, `400 MISSING_REQUESTER_ID`, `403 NOT_OWNER`, `404 ROOM_NOT_FOUND`, `404 PARTICIPANT_NOT_FOUND`, `500 KICK_FAILED`. Owner-only and idempotent: `RoomService.KickParticipant` checks ownership, rejects a self-kick or a target in another room as a plain error (`500 KICK_FAILED`), treats an already-left target as an idempotent success, then disconnects the target in LiveKit (`RemoveParticipant`, an absent participant is a success) and marks the session kicked with `left_at` set in one statement. A kicked session is rejected on rejoin (`403 PARTICIPANT_KICKED`).
 - `POST .../stream/start`: `400 MISSING_SESSION_ID`, `403 NOT_OWNER`, `409 STREAM_SLOT_OCCUPIED`, `404 ROOM_NOT_FOUND`, `500 START_STREAM_FAILED`.
 - `POST .../stream/stop`: `400 MISSING_FIELDS`, `403 NOT_BROADCASTER`, `404 STREAM_NOT_FOUND`, `500 STOP_STREAM_FAILED`.
 - `POST .../messages`: `400 MISSING_FIELDS` (`participant_session_id` or `client_message_id` is missing), `400 INVALID_MESSAGE` (text is empty or longer than 2000 characters), `404 PARTICIPANT_NOT_FOUND` (sender is not an existing, active participant of this room), `500 SEND_FAILED` (also duplicate `client_message_id`).
@@ -76,24 +82,25 @@ Validation and error codes per endpoint:
 | `INVALID_DISPLAY_NAME` | 400 | create, join |
 | `INVALID_MESSAGE` | 400 | messages |
 | `MISSING_TOKEN` | 400 | join |
-| `MISSING_SESSION_ID` | 400 | rejoin, leave, stream start |
+| `MISSING_SESSION_ID` | 400 | rejoin, leave, stream start, close |
 | `MISSING_FIELDS` | 400 | stream stop, messages |
-| `MISSING_ROOM_ID` | 400 | get room, mute |
-| `MISSING_PARTICIPANT_ID` | 400 | mute |
-| `MISSING_REQUESTER_ID` | 400 | mute |
+| `MISSING_ROOM_ID` | 400 | get room, mute, kick, close |
+| `MISSING_PARTICIPANT_ID` | 400 | mute, kick |
+| `MISSING_REQUESTER_ID` | 400 | mute, kick |
 | `PAYLOAD_TOO_LARGE` | 413 | all JSON endpoints (body over 64 KiB) |
 | `RATE_LIMITED` | 429 | all `/api/v1/` endpoints except the LiveKit webhook, plus `/health/ready` (any method; rate-limit middleware) |
 | `INVALID_ADMIN_TOKEN` | 403 | create |
 | `INVALID_TOKEN` | 401 | join |
 | `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` | 410 | join, rejoin |
 | `ROOM_FULL` | 409 | join, rejoin |
-| `NOT_OWNER` | 403 | stream start, mute |
+| `NOT_OWNER` | 403 | stream start, mute, kick, close |
 | `NOT_BROADCASTER` | 403 | stream stop |
+| `PARTICIPANT_KICKED` | 403 | rejoin |
 | `STREAM_SLOT_OCCUPIED` | 409 | stream start |
-| `ROOM_NOT_FOUND` | 404 | rejoin, get room, stream start, mute |
-| `PARTICIPANT_NOT_FOUND` | 404 | rejoin, leave, mute, messages |
+| `ROOM_NOT_FOUND` | 404 | rejoin, get room, stream start, mute, kick, close |
+| `PARTICIPANT_NOT_FOUND` | 404 | rejoin, leave, mute, kick, messages |
 | `STREAM_NOT_FOUND` | 404 | stream stop |
-| `CREATE_ROOM_FAILED`, `TOKEN_GENERATION_FAILED`, `JOIN_FAILED`, `REJOIN_FAILED`, `GET_ROOM_FAILED`, `LEAVE_FAILED`, `MUTE_FAILED`, `START_STREAM_FAILED`, `STOP_STREAM_FAILED`, `SEND_FAILED`, `GET_MESSAGES_FAILED` | 500 | respective endpoints |
+| `CREATE_ROOM_FAILED`, `TOKEN_GENERATION_FAILED`, `JOIN_FAILED`, `REJOIN_FAILED`, `GET_ROOM_FAILED`, `LEAVE_FAILED`, `CLOSE_ROOM_FAILED`, `MUTE_FAILED`, `KICK_FAILED`, `START_STREAM_FAILED`, `STOP_STREAM_FAILED`, `SEND_FAILED`, `GET_MESSAGES_FAILED` | 500 | respective endpoints |
 | `INTERNAL_ERROR` | 500 | recovery middleware (panic) |
 
 ### Rate Limiting

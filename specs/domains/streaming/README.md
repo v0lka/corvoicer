@@ -11,7 +11,7 @@ The Streaming domain enforces the single stream slot per room and drives the lif
 - `server/internal/api/handlers/stream.go` — start/stop handlers
 - `server/internal/domain/stream.go` — `StreamSession` entity
 - `server/internal/repository/sqlite/streams.go` — stream session SQL
-- `server/internal/service/room.go` — `LeaveRoom` ends the broadcaster's stream through `StreamEnder`
+- `server/internal/service/room.go` — `LeaveRoom` and `CloseRoom` end the active stream through `StreamEnder`
 - `server/cmd/server/main.go` — `livekitWebhook` (`ingress_ended` cleanup through `StreamService.EndActiveStreamByIngress`)
 - `web/src/hooks/useLiveKitRoom.ts` — detects `stream:<room_id>` participant and tracks
 - `web/src/components/BroadcastControls.tsx` — start/stop UI and WHIP credentials
@@ -56,6 +56,7 @@ Stop:
 
 Automatic cleanup (same termination sequence):
   Broadcaster leaves      -> LeaveRoom -> StreamEnder.EndActiveStream (conditional on owning stream id)
+  Owner closes the room   -> CloseRoom -> StreamEnder.EndActiveStream (failures logged, close continues)
   Ingress ends (webhook)  -> livekitWebhook on ingress_ended -> EndActiveStreamByIngress -> persistence termination (skips outbound DeleteIngress because the ingress already ended; conditional on owning stream id)
   Ingress participant gone in client -> local state FAILED (useLiveKitRoom)
 ```
@@ -69,11 +70,11 @@ Automatic cleanup (same termination sequence):
 - Only the room owner (`rooms.owner_session_id`) may start a stream; the check is done in `StreamService.StartStream` and returns `ErrNotOwner` — `TestStartStreamRequiresOwner` (service suite).
 - Only the stream's broadcaster (`stream_sessions.participant_session_id`) may stop it; otherwise `ErrNotBroadcaster`, and the stream session must belong to the path room or `ErrStreamNotActive` — `TestStopStreamRequiresBroadcaster`, `TestStopStreamRejectsForeignRoom` (service suite).
 - Stopping ends the session and frees the slot — `TestStopStreamEndsSessionAndFreesSlot` (service suite).
-- Stream termination is one sequence in `StreamService` (`endStream`: `DeleteIngress` -> `streams.End` -> `rooms.ClearActiveStream`); `StopStream` and `LeaveRoom` (through `StreamEnder`) run it, while the webhook (through `EndActiveStreamByIngress`) skips the outbound `DeleteIngress` because `ingress_ended` means the ingress already ended. The persistence steps run on a detached bounded context and the slot is always released, even when `streams.End` fails — `TestEndActiveStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamContinuesWhenIngressDeleteFails`, `TestEndActiveStreamReleasesSlotEvenWhenEndFails`, `TestEndActiveStreamPersistenceSurvivesCancelledCallerContext`, `TestStopStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamByIngressEndsStream`, `TestLeaveByBroadcasterDelegatesToStreamEnder` (service suite).
+- Stream termination is one sequence in `StreamService` (`endStream`: `DeleteIngress` -> `streams.End` -> `rooms.ClearActiveStream`); `StopStream`, `LeaveRoom` and `CloseRoom` (through `StreamEnder`) run it, while the webhook (through `EndActiveStreamByIngress`) skips the outbound `DeleteIngress` because `ingress_ended` means the ingress already ended. The persistence steps run on a detached bounded context and the slot is always released, even when `streams.End` fails — `TestEndActiveStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamContinuesWhenIngressDeleteFails`, `TestEndActiveStreamReleasesSlotEvenWhenEndFails`, `TestEndActiveStreamPersistenceSurvivesCancelledCallerContext`, `TestStopStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamByIngressEndsStream`, `TestLeaveByBroadcasterDelegatesToStreamEnder`, `TestCloseRoomDelegatesToStreamEnder` (service suite).
 - The ingress participant identity is always `livekit.StreamIdentityPrefix + room_id` (`stream:<room_id>`); the server and the SPA derive it from the constants `livekit.StreamIdentityPrefix` (Go) and `STREAM_IDENTITY_PREFIX` (TS) rather than inline literals; the ingress name is `stream-<room_id>` and its participant name is `Stream`.
 - Ingress is created with `IngressInput_WHIP_INPUT` and `BypassTranscoding: true`.
 - A new stream session starts in state `starting`; ending it sets `ended_at` and state `stopped`.
-- The slot is freed on stop, on broadcaster leave, and on the `ingress_ended` webhook — `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite) covers the leave path and `TestEndActiveStreamByIngressEndsStream` the webhook path; the webhook path performs no outbound LiveKit call before returning.
+- The slot is freed on stop, on broadcaster leave, on room close and on the `ingress_ended` webhook — `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite) covers the leave path, `TestCloseRoomDelegatesToStreamEnder` the close path, and `TestEndActiveStreamByIngressEndsStream` the webhook path; the webhook path performs no outbound LiveKit call before returning.
 - A second start attempt while the slot is occupied fails with `ErrStreamSlotOccupied` (`409 STREAM_SLOT_OCCUPIED`).
 - The application never manages OBS; it only returns WHIP credentials.
 
@@ -91,7 +92,7 @@ The env defaults are enforced by `TestLoadDefaults` (config suite).
 ## Extension Points
 
 - Add stream metadata (e.g. an alternate ingest protocol) by extending `domain.StreamSession` and migrations - but WHIP-only is a product invariant, see [product-scope](../../architecture/product-scope.md).
-- Additional termination triggers belong beside the existing three (`StopStream`, `LeaveRoom`, and the LiveKit webhook) and must invoke `StreamService.EndActiveStream` (or `EndActiveStreamByIngress` when only an ingress id is known).
+- Additional termination triggers belong beside the existing four (`StopStream`, `LeaveRoom`, `CloseRoom` and the LiveKit webhook) and must invoke `StreamService.EndActiveStream` (or `EndActiveStreamByIngress` when only an ingress id is known).
 - New client stream states extend `StreamState` in `web/src/types/index.ts` and the `useLiveKitRoom` transition logic.
 
 ## Related Specs

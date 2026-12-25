@@ -98,7 +98,7 @@ func TestSchemaMatchesContract(t *testing.T) {
 		},
 		"participant_sessions": {
 			"participant_session_id", "room_id", "display_name", "role",
-			"joined_at", "left_at", "muted_by_owner",
+			"joined_at", "left_at", "muted_by_owner", "kicked",
 		},
 		"stream_sessions": {
 			"stream_session_id", "room_id", "participant_session_id", "state",
@@ -276,6 +276,30 @@ func TestMutedByOwnerDefaultsToZero(t *testing.T) {
 	}
 	if muted != 0 {
 		t.Fatalf("muted_by_owner default = %d, want 0", muted)
+	}
+}
+
+// TestKickedDefaultsToZero guards migration 004: a fresh participant row is not
+// kicked, so no existing join path has to set the column explicitly.
+func TestKickedDefaultsToZero(t *testing.T) {
+	db := openMigratedDB(t)
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := db.Exec(`INSERT INTO rooms (room_id, invite_token_hash, status, owner_session_id, created_at, expires_at)
+		VALUES ('room-1', 'hash-1', 'open', 'owner-1', ?, ?)`, now, now); err != nil {
+		t.Fatalf("insert room: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO participant_sessions (participant_session_id, room_id, display_name, role, joined_at)
+		VALUES ('p1', 'room-1', 'Bob', 'member', ?)`, now); err != nil {
+		t.Fatalf("insert participant: %v", err)
+	}
+
+	var kicked int
+	if err := db.QueryRow(`SELECT kicked FROM participant_sessions WHERE participant_session_id='p1'`).Scan(&kicked); err != nil {
+		t.Fatalf("select kicked: %v", err)
+	}
+	if kicked != 0 {
+		t.Fatalf("kicked default = %d, want 0", kicked)
 	}
 }
 

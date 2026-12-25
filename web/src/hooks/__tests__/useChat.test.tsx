@@ -188,7 +188,7 @@ describe('useChat', () => {
       await result.current.loadHistory()
     })
 
-    expect(api.getChatHistory).toHaveBeenCalledWith('room-1')
+    expect(api.getChatHistory).toHaveBeenCalledWith('room-1', { limit: 100 })
     expect(useChatStore.getState().messages.map((m) => m.message_id)).toEqual(['m1', 'm2'])
     expect(useChatStore.getState().historyLoaded).toBe(true)
 
@@ -197,6 +197,114 @@ describe('useChat', () => {
     })
 
     expect(api.getChatHistory).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('useChat history pagination', () => {
+  const seedHistory = (hasMore: boolean) => {
+    useChatStore.getState().loadMessages([historyMessage('m2', 'second'), historyMessage('m1', 'first')], hasMore)
+  }
+
+  it('requests the page before the oldest message and prepends it without duplicates', async () => {
+    useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'owner')
+    seedHistory(true)
+    vi.mocked(api.getChatHistory).mockResolvedValue({
+      // The server answers newest-first; m1 also repeats to exercise the dedupe.
+      messages: [historyMessage('m1', 'first'), historyMessage('m0', 'zeroth')],
+    })
+
+    const { result } = renderHook(() => useChat(null))
+    await act(async () => {
+      await result.current.loadOlder()
+    })
+
+    expect(api.getChatHistory).toHaveBeenCalledWith('room-1', { limit: 100, before: 'm1' })
+    expect(useChatStore.getState().messages.map((m) => m.message_id)).toEqual(['m0', 'm1', 'm2'])
+    expect(useChatStore.getState().hasMoreHistory).toBe(false)
+    expect(result.current.loadingOlder).toBe(false)
+  })
+
+  it('keeps hasMoreHistory=true while pages come back full and ends it on a short page', async () => {
+    useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'owner')
+    seedHistory(true)
+    const fullPage = Array.from({ length: 100 }, (_, i) => historyMessage(`older-${i}`, `t-${i}`))
+    vi.mocked(api.getChatHistory)
+      .mockResolvedValueOnce({ messages: fullPage })
+      .mockResolvedValueOnce({ messages: [historyMessage('m0', 'zeroth')] })
+
+    const { result } = renderHook(() => useChat(null))
+    await act(async () => {
+      await result.current.loadOlder()
+    })
+    expect(useChatStore.getState().hasMoreHistory).toBe(true)
+
+    await act(async () => {
+      await result.current.loadOlder()
+    })
+    expect(useChatStore.getState().hasMoreHistory).toBe(false)
+    expect(api.getChatHistory).toHaveBeenCalledTimes(2)
+  })
+
+  it('issues no request once the history is exhausted (hasMoreHistory=false)', async () => {
+    useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'owner')
+    seedHistory(false)
+
+    const { result } = renderHook(() => useChat(null))
+    await act(async () => {
+      await result.current.loadOlder()
+    })
+
+    expect(api.getChatHistory).not.toHaveBeenCalled()
+  })
+
+  it('ignores a second loadOlder while one is already in flight', async () => {
+    useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'owner')
+    seedHistory(true)
+    let resolvePage!: (value: { messages: ChatMessage[] }) => void
+    vi.mocked(api.getChatHistory).mockReturnValue(
+      new Promise((resolve) => {
+        resolvePage = resolve
+      }),
+    )
+
+    const { result } = renderHook(() => useChat(null))
+    let inFlight!: Promise<void>
+    act(() => {
+      inFlight = result.current.loadOlder()
+    })
+    expect(result.current.loadingOlder).toBe(true)
+
+    await act(async () => {
+      await result.current.loadOlder()
+    })
+    expect(api.getChatHistory).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      resolvePage({ messages: [historyMessage('m0', 'zeroth')] })
+      await inFlight
+    })
+
+    expect(result.current.loadingOlder).toBe(false)
+    expect(useChatStore.getState().messages.map((m) => m.message_id)).toEqual(['m0', 'm1', 'm2'])
+  })
+
+  it('does not page when history has not been loaded or only optimistic messages exist', async () => {
+    useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'owner')
+    const { result } = renderHook(() => useChat(null))
+    await act(async () => {
+      await result.current.loadOlder()
+    })
+    expect(api.getChatHistory).not.toHaveBeenCalled()
+
+    useChatStore.setState({
+      messages: [{ ...historyMessage('local-1', 'optimistic'), not_persisted: true }],
+      historyLoaded: true,
+      hasMoreHistory: true,
+    })
+    await act(async () => {
+      await result.current.loadOlder()
+    })
+    expect(api.getChatHistory).not.toHaveBeenCalled()
   })
 })
 

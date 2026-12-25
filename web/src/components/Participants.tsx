@@ -37,6 +37,18 @@ function XIcon({ className }: { className?: string }) {
   )
 }
 
+// User-x icon for kick button
+function UserXIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+      <circle cx="9" cy="7" r="4" />
+      <line x1="17" x2="22" y1="8" y2="13" />
+      <line x1="22" x2="17" y1="8" y2="13" />
+    </svg>
+  )
+}
+
 export function Participants() {
   const roomState = useRoomStore((s) => s.state)
   const roomId = useRoomStore((s) => s.roomId)
@@ -59,6 +71,18 @@ export function Participants() {
       logger.error('Failed to toggle mute:', err)
     }
   }, [roomId, participantId, setMutedByOwner])
+
+  const handleKick = useCallback(async (targetSessionId: string) => {
+    if (!roomId || !participantId) return
+
+    try {
+      await api.kickParticipant(roomId, targetSessionId, participantId)
+      // LiveKit disconnects the kicked participant; the resulting
+      // ParticipantDisconnected event removes them from the store.
+    } catch (err) {
+      logger.error('Failed to kick participant:', err)
+    }
+  }, [roomId, participantId])
 
   if (roomState !== 'CONNECTED') {
     return (
@@ -116,23 +140,33 @@ export function Participants() {
               {p.displayName}
               {p.isLocal && <span className="text-slate-500 ml-1">(You)</span>}
             </span>
-            {/* Mute button for owner - only show for non-local participants */}
+            {/* Mute and kick buttons for owner - only show for non-local participants */}
             {isOwner && !p.isLocal && (
-              <button
-                onClick={() => handleMuteToggle(p.identity, p.isMutedByOwner)}
-                className={`p-1 rounded transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100 ${
-                  p.isMutedByOwner
-                    ? 'text-yellow-500 hover:bg-yellow-500/20'
-                    : 'text-slate-400 hover:bg-slate-700 hover:text-slate-200'
-                }`}
-                title={p.isMutedByOwner ? 'Unmute participant' : 'Mute participant'}
-              >
-                {p.isMutedByOwner ? (
-                  <MicIcon className="w-3 h-3" />
-                ) : (
-                  <MicSlashIcon className="w-3 h-3" />
-                )}
-              </button>
+              <>
+                <button
+                  onClick={() => handleMuteToggle(p.identity, p.isMutedByOwner)}
+                  className={`p-1 rounded transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100 ${
+                    p.isMutedByOwner
+                      ? 'text-yellow-500 hover:bg-yellow-500/20'
+                      : 'text-slate-400 hover:bg-slate-700 hover:text-slate-200'
+                  }`}
+                  title={p.isMutedByOwner ? 'Unmute participant' : 'Mute participant'}
+                >
+                  {p.isMutedByOwner ? (
+                    <MicIcon className="w-3 h-3" />
+                  ) : (
+                    <MicSlashIcon className="w-3 h-3" />
+                  )}
+                </button>
+                <button
+                  onClick={() => handleKick(p.identity)}
+                  className="p-1 rounded transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:bg-red-500/20 hover:text-red-400"
+                  title="Kick participant"
+                  aria-label="Kick participant"
+                >
+                  <UserXIcon className="w-3 h-3" />
+                </button>
+              </>
             )}
           </li>
         ))}

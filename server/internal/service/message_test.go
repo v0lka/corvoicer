@@ -57,6 +57,8 @@ func (f *fakeParticipantRepo) GetByID(ctx context.Context, id string) (*domain.P
 
 func (f *fakeParticipantRepo) SetLeftAt(ctx context.Context, id string) error { return nil }
 
+func (f *fakeParticipantRepo) Kick(ctx context.Context, id string) error { return nil }
+
 func (f *fakeParticipantRepo) ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error {
 	return nil
 }

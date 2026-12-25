@@ -73,10 +73,14 @@ func (m *memRoomRepo) CountActiveParticipants(ctx context.Context, roomID string
 
 func (m *memRoomRepo) DeleteExpired(ctx context.Context) (int64, error) { return 0, nil }
 
+func (m *memRoomRepo) ListClosedNotExpired(ctx context.Context) ([]string, error) { return nil, nil }
+
 func (m *memRoomRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
 
 type memParticipantRepo struct {
-	byID map[string]*domain.ParticipantSession
+	byID      map[string]*domain.ParticipantSession
+	leftCalls []string
+	kickCalls []string
 }
 
 func (m *memParticipantRepo) Create(ctx context.Context, p *domain.ParticipantSession) error {
@@ -105,12 +109,34 @@ func (m *memParticipantRepo) GetByID(ctx context.Context, id string) (*domain.Pa
 	return p, nil
 }
 
-func (m *memParticipantRepo) SetLeftAt(ctx context.Context, id string) error { return nil }
+func (m *memParticipantRepo) SetLeftAt(ctx context.Context, id string) error {
+	m.leftCalls = append(m.leftCalls, id)
+	if p, ok := m.byID[id]; ok {
+		left := time.Now().UTC()
+		p.LeftAt = &left
+	}
+	return nil
+}
+
+func (m *memParticipantRepo) Kick(ctx context.Context, id string) error {
+	m.kickCalls = append(m.kickCalls, id)
+	p, ok := m.byID[id]
+	if !ok {
+		return domain.ErrParticipantNotFound
+	}
+	left := time.Now().UTC()
+	p.LeftAt = &left
+	p.Kicked = true
+	return nil
+}
 
 func (m *memParticipantRepo) ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error {
 	p, ok := m.byID[id]
 	if !ok {
 		return domain.ErrParticipantNotFound
+	}
+	if p.Kicked {
+		return domain.ErrParticipantKicked
 	}
 	if p.LeftAt == nil {
 		return nil
@@ -133,7 +159,13 @@ func (m *memParticipantRepo) SetMutedByOwner(ctx context.Context, participantSes
 }
 
 func (m *memParticipantRepo) ListActiveByRoom(ctx context.Context, roomID string) ([]domain.ParticipantSession, error) {
-	return nil, nil
+	var active []domain.ParticipantSession
+	for _, p := range m.byID {
+		if p.RoomID == roomID && p.LeftAt == nil {
+			active = append(active, *p)
+		}
+	}
+	return active, nil
 }
 
 func (m *memParticipantRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
@@ -167,6 +199,25 @@ func (fakeTokenIssuer) GenerateToken(roomID, participantID, displayName string) 
 }
 
 func (fakeTokenIssuer) GetURL() string { return "ws://livekit.test" }
+
+// stubLKService is a service.LiveKitRoomService fake: it records the
+// participants CloseRoom asks LiveKit to disconnect.
+type stubLKService struct {
+	removeCalls []string
+}
+
+func (s *stubLKService) MuteParticipantTrack(ctx context.Context, roomName, identity string, muted bool) error {
+	return nil
+}
+
+func (s *stubLKService) UpdateParticipantMetadata(ctx context.Context, roomName, identity string, metadata string) error {
+	return nil
+}
+
+func (s *stubLKService) RemoveParticipant(ctx context.Context, roomName, identity string) error {
+	s.removeCalls = append(s.removeCalls, identity)
+	return nil
+}
 
 const (
 	testAdminToken = "test-admin-token"
@@ -402,5 +453,443 @@ func TestCreateRoomRejectsOversizedBody(t *testing.T) {
 	}
 	if code := roomErrorCode(rec); code != "PAYLOAD_TOO_LARGE" {
 		t.Fatalf("oversized body: want code PAYLOAD_TOO_LARGE, got %q", code)
+	}
+}
+
+// closeRoomFixture builds a handler over a single owned room with an owner
+// and one active member, plus a stub LiveKit service recording disconnects.
+func closeRoomFixture(t *testing.T) (*http.ServeMux, *memRoomRepo, *memParticipantRepo, *stubLKService, string) {
+	t.Helper()
+	room := &domain.Room{
+		RoomID:         "room-close",
+		Status:         "open",
+		OwnerSessionID: "owner-1",
+		CreatedAt:      time.Now().UTC(),
+		ExpiresAt:      time.Now().UTC().Add(time.Hour),
+	}
+	rooms := &memRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &memParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1":  {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+		"member-1": {ParticipantSessionID: "member-1", RoomID: room.RoomID, DisplayName: "Bob", Role: "member"},
+	}}
+	streams := &memStreamRepo{}
+	lk := &stubLKService{}
+	svc := service.NewRoomService(
+		rooms,
+		participants,
+		streams,
+		service.NewInviteService(testInviteKey),
+		lk,
+		service.NewStreamService(rooms, streams, nil, ""),
+		time.Hour,
+		16,
+	)
+	return newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminToken)), rooms, participants, lk, room.RoomID
+}
+
+// TestCloseRoomRequiresOwner guards the ownership gate: a non-owner session
+// is answered 403 NOT_OWNER and the room stays untouched.
+func TestCloseRoomRequiresOwner(t *testing.T) {
+	mux, rooms, participants, lk, roomID := closeRoomFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/close", map[string]string{
+		"participant_session_id": "member-1",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("close by non-owner: want status %d, got %d (body: %s)", http.StatusForbidden, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "NOT_OWNER" {
+		t.Fatalf("close by non-owner: want code NOT_OWNER, got %q", code)
+	}
+	if rooms.rooms[roomID].Status != "open" {
+		t.Fatalf("a rejected close must leave the room open, got %q", rooms.rooms[roomID].Status)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.leftCalls) != 0 {
+		t.Fatal("a rejected close must not disconnect anyone")
+	}
+}
+
+// TestCloseRoomUnknownRoomReturns404 pins the room-not-found mapping.
+func TestCloseRoomUnknownRoomReturns404(t *testing.T) {
+	mux, _, _, _, _ := closeRoomFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/room-missing/close", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("close unknown room: want status %d, got %d (body: %s)", http.StatusNotFound, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "ROOM_NOT_FOUND" {
+		t.Fatalf("close unknown room: want code ROOM_NOT_FOUND, got %q", code)
+	}
+}
+
+// TestCloseRoomRequiresSessionID pins the request validation: a missing
+// participant_session_id is 400 MISSING_SESSION_ID.
+func TestCloseRoomRequiresSessionID(t *testing.T) {
+	mux, rooms, _, _, roomID := closeRoomFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/close", map[string]string{
+		"participant_session_id": "",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("close without session id: want status %d, got %d (body: %s)", http.StatusBadRequest, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "MISSING_SESSION_ID" {
+		t.Fatalf("close without session id: want code MISSING_SESSION_ID, got %q", code)
+	}
+	if rooms.rooms[roomID].Status != "open" {
+		t.Fatal("a validation failure must not close the room")
+	}
+}
+
+// TestCloseRoomByOwnerClosesRoomAndDisconnectsParticipants pins the success
+// contract: 200 with {"closed":true}, the room status flips to closed, and
+// every active participant (owner included) is disconnected and marked left.
+func TestCloseRoomByOwnerClosesRoomAndDisconnectsParticipants(t *testing.T) {
+	mux, rooms, participants, lk, roomID := closeRoomFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/close", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close by owner: want status %d, got %d (body: %s)", http.StatusOK, rec.Code, rec.Body.String())
+	}
+	var body closeRoomResponse
+	decodeBody(t, rec, &body)
+	if !body.Closed {
+		t.Fatalf("close by owner: want closed=true, got %v", body.Closed)
+	}
+	if rooms.rooms[roomID].Status != "closed" {
+		t.Fatalf("room status = %q, want closed", rooms.rooms[roomID].Status)
+	}
+	if len(lk.removeCalls) != 2 {
+		t.Fatalf("expected LiveKit removal for both active participants, got %v", lk.removeCalls)
+	}
+	if len(participants.leftCalls) != 2 {
+		t.Fatalf("expected left_at for both active participants, got %v", participants.leftCalls)
+	}
+	for _, id := range []string{"owner-1", "member-1"} {
+		if participants.byID[id].LeftAt == nil {
+			t.Fatalf("participant %s must be marked left", id)
+		}
+	}
+}
+
+// TestCloseRoomIsIdempotent pins the idempotency contract: a second close of
+// an already-closed room answers 200 without repeating any effect.
+func TestCloseRoomIsIdempotent(t *testing.T) {
+	mux, rooms, participants, lk, roomID := closeRoomFixture(t)
+
+	first := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/close", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first close: want status %d, got %d (body: %s)", http.StatusOK, first.Code, first.Body.String())
+	}
+
+	second := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/close", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if second.Code != http.StatusOK {
+		t.Fatalf("second close: want status %d, got %d (body: %s)", http.StatusOK, second.Code, second.Body.String())
+	}
+	var body closeRoomResponse
+	decodeBody(t, second, &body)
+	if !body.Closed {
+		t.Fatalf("second close: want closed=true, got %v", body.Closed)
+	}
+
+	// No repeated effects: exactly one status flip and one disconnect pass.
+	if rooms.rooms[roomID].Status != "closed" {
+		t.Fatalf("room status = %q, want closed", rooms.rooms[roomID].Status)
+	}
+	if len(lk.removeCalls) != 2 {
+		t.Fatalf("idempotent close must not disconnect again, got %v", lk.removeCalls)
+	}
+	if len(participants.leftCalls) != 2 {
+		t.Fatalf("idempotent close must not set left_at again, got %v", participants.leftCalls)
+	}
+}
+
+// TestJoinAndRejoinAfterCloseReturn410 pins the post-close behavior: a closed
+// room rejects both join (by invite token) and rejoin (of a participant
+// session) with 410 ROOM_UNAVAILABLE / ROOM_EXPIRED.
+func TestJoinAndRejoinAfterCloseReturn410(t *testing.T) {
+	mux, _, _, _, roomID := closeRoomFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/close", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close: want status %d, got %d (body: %s)", http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	// Join by invite token: the token is still cryptographically valid, the
+	// room state check must reject it.
+	token := service.NewInviteService(testInviteKey).GenerateToken(roomID, time.Now().UTC().Add(time.Hour))
+	rec = postJSON(t, mux, "/api/v1/rooms/join", map[string]string{
+		"invite_token": token,
+		"display_name": "Latecomer",
+	})
+	if rec.Code != http.StatusGone {
+		t.Fatalf("join closed room: want status %d, got %d (body: %s)", http.StatusGone, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "ROOM_UNAVAILABLE" {
+		t.Fatalf("join closed room: want code ROOM_UNAVAILABLE, got %q", code)
+	}
+
+	// Rejoin of a closed room's participant.
+	rec = postJSON(t, mux, "/api/v1/rooms/rejoin", map[string]string{
+		"participant_session_id": "member-1",
+	})
+	if rec.Code != http.StatusGone {
+		t.Fatalf("rejoin closed room: want status %d, got %d (body: %s)", http.StatusGone, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "ROOM_UNAVAILABLE" {
+		t.Fatalf("rejoin closed room: want code ROOM_UNAVAILABLE, got %q", code)
+	}
+}
+
+// kickFixture builds a handler over a single owned room with an owner, one
+// active member, and a member of another room, plus a stub LiveKit service.
+func kickFixture(t *testing.T) (*http.ServeMux, *memRoomRepo, *memParticipantRepo, *stubLKService, string) {
+	t.Helper()
+	room := &domain.Room{
+		RoomID:         "room-kick",
+		Status:         "open",
+		OwnerSessionID: "owner-1",
+		CreatedAt:      time.Now().UTC(),
+		ExpiresAt:      time.Now().UTC().Add(time.Hour),
+	}
+	rooms := &memRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &memParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1":  {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+		"member-1": {ParticipantSessionID: "member-1", RoomID: room.RoomID, DisplayName: "Bob", Role: "member"},
+		"other-1":  {ParticipantSessionID: "other-1", RoomID: "room-other", DisplayName: "Eve", Role: "member"},
+	}}
+	streams := &memStreamRepo{}
+	lk := &stubLKService{}
+	svc := service.NewRoomService(
+		rooms,
+		participants,
+		streams,
+		service.NewInviteService(testInviteKey),
+		lk,
+		service.NewStreamService(rooms, streams, nil, ""),
+		time.Hour,
+		16,
+	)
+	return newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminToken)), rooms, participants, lk, room.RoomID
+}
+
+// TestKickRequiresOwner guards the ownership gate: a non-owner session gets
+// 403 NOT_OWNER and nobody is disconnected.
+func TestKickRequiresOwner(t *testing.T) {
+	mux, _, participants, lk, roomID := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/owner-1/kick", map[string]string{
+		"participant_session_id": "member-1",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("kick by non-owner: want status %d, got %d (body: %s)", http.StatusForbidden, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "NOT_OWNER" {
+		t.Fatalf("kick by non-owner: want code NOT_OWNER, got %q", code)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatal("a rejected kick must not disconnect anyone")
+	}
+}
+
+// TestKickSelfReturns500 pins the self-kick rejection: a plain error mapped to
+// 500 KICK_FAILED.
+func TestKickSelfReturns500(t *testing.T) {
+	mux, _, participants, lk, roomID := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/owner-1/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("self-kick: want status %d, got %d (body: %s)", http.StatusInternalServerError, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "KICK_FAILED" {
+		t.Fatalf("self-kick: want code KICK_FAILED, got %q", code)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatal("a self-kick must not disconnect anyone")
+	}
+}
+
+// TestKickTargetInOtherRoomReturns500 pins the cross-room rejection: a plain
+// error mapped to 500 KICK_FAILED.
+func TestKickTargetInOtherRoomReturns500(t *testing.T) {
+	mux, _, participants, lk, roomID := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/other-1/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("cross-room kick: want status %d, got %d (body: %s)", http.StatusInternalServerError, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "KICK_FAILED" {
+		t.Fatalf("cross-room kick: want code KICK_FAILED, got %q", code)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatal("a cross-room kick must not disconnect anyone")
+	}
+}
+
+// TestKickByOwnerRemovesAndMarksKicked pins the success contract: 200 with
+// {"kicked":true}, RemoveParticipant called for the target, and the target row
+// marked kicked with left_at set.
+func TestKickByOwnerRemovesAndMarksKicked(t *testing.T) {
+	mux, _, participants, lk, roomID := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/member-1/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("kick by owner: want status %d, got %d (body: %s)", http.StatusOK, rec.Code, rec.Body.String())
+	}
+	var body kickResponse
+	decodeBody(t, rec, &body)
+	if !body.Kicked {
+		t.Fatalf("kick by owner: want kicked=true, got %v", body.Kicked)
+	}
+	if len(lk.removeCalls) != 1 || lk.removeCalls[0] != "member-1" {
+		t.Fatalf("expected one LiveKit removal for member-1, got %v", lk.removeCalls)
+	}
+	target := participants.byID["member-1"]
+	if !target.Kicked {
+		t.Fatal("the target must be marked kicked")
+	}
+	if target.LeftAt == nil {
+		t.Fatal("the target must be marked left")
+	}
+}
+
+// TestKickIsIdempotent pins the idempotency contract: a repeated kick answers
+// 200 without repeating any effect.
+func TestKickIsIdempotent(t *testing.T) {
+	mux, _, participants, lk, roomID := kickFixture(t)
+
+	first := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/member-1/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first kick: want status %d, got %d (body: %s)", http.StatusOK, first.Code, first.Body.String())
+	}
+	second := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/member-1/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if second.Code != http.StatusOK {
+		t.Fatalf("second kick: want status %d, got %d (body: %s)", http.StatusOK, second.Code, second.Body.String())
+	}
+	if len(lk.removeCalls) != 1 || len(participants.kickCalls) != 1 {
+		t.Fatalf("a repeated kick must not repeat effects, got removes=%v kicks=%v", lk.removeCalls, participants.kickCalls)
+	}
+}
+
+// TestKickUnknownRoomReturns404 pins the room-not-found mapping.
+func TestKickUnknownRoomReturns404(t *testing.T) {
+	mux, _, _, _, _ := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/room-missing/participants/member-1/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("kick unknown room: want status %d, got %d (body: %s)", http.StatusNotFound, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "ROOM_NOT_FOUND" {
+		t.Fatalf("kick unknown room: want code ROOM_NOT_FOUND, got %q", code)
+	}
+}
+
+// TestKickUnknownTargetReturns404 pins the participant-not-found mapping.
+func TestKickUnknownTargetReturns404(t *testing.T) {
+	mux, _, _, _, roomID := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/ghost/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("kick unknown target: want status %d, got %d (body: %s)", http.StatusNotFound, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "PARTICIPANT_NOT_FOUND" {
+		t.Fatalf("kick unknown target: want code PARTICIPANT_NOT_FOUND, got %q", code)
+	}
+}
+
+// TestKickRequiresRequesterID pins the request validation: a missing requester
+// participant_session_id is 400 MISSING_REQUESTER_ID.
+func TestKickRequiresRequesterID(t *testing.T) {
+	mux, _, participants, lk, roomID := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/member-1/kick", map[string]string{
+		"participant_session_id": "",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("kick without requester: want status %d, got %d (body: %s)", http.StatusBadRequest, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "MISSING_REQUESTER_ID" {
+		t.Fatalf("kick without requester: want code MISSING_REQUESTER_ID, got %q", code)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
+		t.Fatal("a validation failure must not disconnect anyone")
+	}
+}
+
+// TestRejoinKickedReturns403 pins the kicked-rejoin rejection: after a kick,
+// the kicked session is rejected with 403 PARTICIPANT_KICKED.
+func TestRejoinKickedReturns403(t *testing.T) {
+	mux, _, _, _, roomID := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/member-1/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("kick: want status %d, got %d (body: %s)", http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	rec = postJSON(t, mux, "/api/v1/rooms/rejoin", map[string]string{
+		"participant_session_id": "member-1",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("rejoin kicked: want status %d, got %d (body: %s)", http.StatusForbidden, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "PARTICIPANT_KICKED" {
+		t.Fatalf("rejoin kicked: want code PARTICIPANT_KICKED, got %q", code)
+	}
+}
+
+// TestJoinAfterKickCreatesNewSession pins the re-entry rule: the only way back
+// for a kicked participant is a fresh join with the invite token, which creates
+// a new participant session.
+func TestJoinAfterKickCreatesNewSession(t *testing.T) {
+	mux, _, participants, _, roomID := kickFixture(t)
+
+	rec := postJSON(t, mux, "/api/v1/rooms/"+roomID+"/participants/member-1/kick", map[string]string{
+		"participant_session_id": "owner-1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("kick: want status %d, got %d (body: %s)", http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	token := service.NewInviteService(testInviteKey).GenerateToken(roomID, time.Now().UTC().Add(time.Hour))
+	rec = postJSON(t, mux, "/api/v1/rooms/join", map[string]string{
+		"invite_token": token,
+		"display_name": "Bob",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fresh join after kick: want status %d, got %d (body: %s)", http.StatusOK, rec.Code, rec.Body.String())
+	}
+	var body joinRoomResponse
+	decodeBody(t, rec, &body)
+	if body.ParticipantSessionID == "member-1" {
+		t.Fatal("a fresh join must create a new participant session, not reuse the kicked one")
+	}
+	if _, ok := participants.byID[body.ParticipantSessionID]; !ok {
+		t.Fatal("the new session must be persisted")
 	}
 }

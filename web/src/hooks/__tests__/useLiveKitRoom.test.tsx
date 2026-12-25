@@ -83,6 +83,22 @@ vi.mock('livekit-client', () => {
       Kind: { Video: 'video', Audio: 'audio' },
       Source: { Microphone: 'microphone', Camera: 'camera', ScreenShare: 'screen_share' },
     },
+    DisconnectReason: {
+      UNKNOWN_REASON: 0,
+      CLIENT_INITIATED: 1,
+      DUPLICATE_IDENTITY: 2,
+      SERVER_SHUTDOWN: 3,
+      PARTICIPANT_REMOVED: 4,
+      ROOM_DELETED: 5,
+      STATE_MISMATCH: 6,
+      JOIN_FAILURE: 7,
+      MIGRATION: 8,
+      SIGNAL_CLOSE: 9,
+      ROOM_CLOSED: 10,
+      USER_UNAVAILABLE: 11,
+      USER_REJECTED: 12,
+      SIP_TRUNK_FAILURE: 13,
+    },
     roomInstances: FakeRoom.instances,
     seedRemoteParticipants: FakeRoom.seedRemoteParticipants,
   }
@@ -96,6 +112,7 @@ vi.mock('../../utils/sounds', () => ({
 interface FakeRoomHandle {
   emit: (event: string, ...args: unknown[]) => void
   remoteParticipants: Map<string, unknown>
+  connected: boolean
 }
 
 type EventHandler = (...args: unknown[]) => void
@@ -121,6 +138,19 @@ interface FakePublication {
 const livekitMock = livekit as unknown as {
   roomInstances: FakeRoomHandle[]
   seedRemoteParticipants: FakeParticipantLike[]
+  DisconnectReason: {
+    UNKNOWN_REASON: number
+    CLIENT_INITIATED: number
+    DUPLICATE_IDENTITY: number
+    SERVER_SHUTDOWN: number
+    PARTICIPANT_REMOVED: number
+    ROOM_DELETED: number
+    JOIN_FAILURE: number
+    ROOM_CLOSED: number
+    USER_REJECTED: number
+    CONNECTION_TIMEOUT: number
+    MEDIA_FAILURE: number
+  }
 }
 
 const lkParams = { url: 'ws://livekit.test', token: 'lk-token', room_id: 'room-1' }
@@ -187,6 +217,7 @@ beforeEach(() => {
     inviteToken: null,
     role: null,
     reconnecting: false,
+    liveConnected: false,
   })
   useStreamStore.setState({
     state: 'IDLE',
@@ -389,5 +420,265 @@ describe('useLiveKitRoom stream track refs', () => {
       existingParticipant.emit('trackSubscribed', lateAudio)
     })
     expect(result.current.streamAudioTrack).toBe(lateAudio)
+  })
+})
+
+describe('useLiveKitRoom server-side removal callback', () => {
+  const mountWithRemovalCallback = async () => {
+    useRoomStore.setState({ state: 'CONNECTED' })
+    const onRemoved = vi.fn()
+    const view = renderHook(() => useLiveKitRoom(lkParams, { noiseSuppression: true, echoCancellation: true }, onRemoved))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const room = livekitMock.roomInstances[0]
+    expect(room).toBeDefined()
+    return { ...view, room, onRemoved }
+  }
+
+  it('calls onRemoved when the server removes the participant (PARTICIPANT_REMOVED)', async () => {
+    const { room, onRemoved } = await mountWithRemovalCallback()
+
+    act(() => {
+      room.emit('disconnected', livekitMock.DisconnectReason.PARTICIPANT_REMOVED)
+    })
+
+    expect(onRemoved).toHaveBeenCalledTimes(1)
+  })
+
+  it('calls onRemoved when the room is closed server-side (ROOM_CLOSED)', async () => {
+    const { room, onRemoved } = await mountWithRemovalCallback()
+
+    act(() => {
+      room.emit('disconnected', livekitMock.DisconnectReason.ROOM_CLOSED)
+    })
+
+    expect(onRemoved).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not call onRemoved for a client-initiated disconnect', async () => {
+    const { room, onRemoved } = await mountWithRemovalCallback()
+
+    act(() => {
+      room.emit('disconnected', livekitMock.DisconnectReason.CLIENT_INITIATED)
+    })
+
+    expect(onRemoved).not.toHaveBeenCalled()
+  })
+
+  it('does not call onRemoved when no reason is reported', async () => {
+    const { room, onRemoved } = await mountWithRemovalCallback()
+
+    act(() => {
+      room.emit('disconnected')
+    })
+
+    expect(onRemoved).not.toHaveBeenCalled()
+  })
+
+  it('keeps the latest onRemoved callback (no stale closure from connect)', async () => {
+    useRoomStore.setState({ state: 'CONNECTED' })
+    const first = vi.fn()
+    const second = vi.fn()
+    const { rerender } = renderHook(
+      ({ cb }: { cb: (reason: number) => void }) => useLiveKitRoom(lkParams, { noiseSuppression: true, echoCancellation: true }, cb),
+      { initialProps: { cb: first } },
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+    rerender({ cb: second })
+
+    const room = livekitMock.roomInstances[0]
+    act(() => {
+      room.emit('disconnected', livekitMock.DisconnectReason.ROOM_CLOSED)
+    })
+
+    expect(first).not.toHaveBeenCalled()
+    expect(second).toHaveBeenCalledTimes(1)
+  })
+})
+
+// Routing of RoomEvent.Disconnected by reason. The short-TTL experiment
+// (specs/contracts/livekit.md) observed that livekit-client emits Disconnected
+// without a reason once its built-in reconnect policy is exhausted, so an
+// absent reason must reach the auto-rejoin callback.
+describe('useLiveKitRoom unrecoverable disconnect callback', () => {
+  const mountWithDisconnectCallbacks = async () => {
+    useRoomStore.setState({ state: 'CONNECTED' })
+    const onRemoved = vi.fn()
+    const onUnrecoverableDisconnect = vi.fn()
+    const view = renderHook(() =>
+      useLiveKitRoom(
+        lkParams,
+        { noiseSuppression: true, echoCancellation: true },
+        onRemoved,
+        onUnrecoverableDisconnect,
+      ),
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const room = livekitMock.roomInstances[0]
+    expect(room).toBeDefined()
+    return { ...view, room, onRemoved, onUnrecoverableDisconnect }
+  }
+
+  it('calls onUnrecoverableDisconnect when no reason is reported (reconnect policy exhausted)', async () => {
+    const { room, onUnrecoverableDisconnect, onRemoved } = await mountWithDisconnectCallbacks()
+
+    act(() => {
+      room.emit('disconnected')
+    })
+
+    expect(onUnrecoverableDisconnect).toHaveBeenCalledTimes(1)
+    expect(onUnrecoverableDisconnect).toHaveBeenCalledWith(undefined)
+    expect(onRemoved).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['SERVER_SHUTDOWN', 'SERVER_SHUTDOWN'],
+    ['ROOM_DELETED', 'ROOM_DELETED'],
+    ['JOIN_FAILURE', 'JOIN_FAILURE'],
+    ['USER_REJECTED', 'USER_REJECTED'],
+    ['UNKNOWN_REASON', 'UNKNOWN_REASON'],
+    ['CONNECTION_TIMEOUT', 'CONNECTION_TIMEOUT'],
+    ['MEDIA_FAILURE', 'MEDIA_FAILURE'],
+  ] as const)('calls onUnrecoverableDisconnect for %s', async (_name, key) => {
+    const { room, onUnrecoverableDisconnect, onRemoved } = await mountWithDisconnectCallbacks()
+    const reason = livekitMock.DisconnectReason[key]
+
+    act(() => {
+      room.emit('disconnected', reason)
+    })
+
+    expect(onUnrecoverableDisconnect).toHaveBeenCalledTimes(1)
+    expect(onUnrecoverableDisconnect).toHaveBeenCalledWith(reason)
+    expect(onRemoved).not.toHaveBeenCalled()
+  })
+
+  it.each(['CLIENT_INITIATED', 'DUPLICATE_IDENTITY'] as const)(
+    'does not call onUnrecoverableDisconnect for %s',
+    async (key) => {
+      const { room, onUnrecoverableDisconnect } = await mountWithDisconnectCallbacks()
+
+      act(() => {
+        room.emit('disconnected', livekitMock.DisconnectReason[key])
+      })
+
+      expect(onUnrecoverableDisconnect).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['PARTICIPANT_REMOVED', 'ROOM_CLOSED'] as const)(
+    'routes %s to onRemoved only, never to auto-rejoin',
+    async (key) => {
+      const { room, onRemoved, onUnrecoverableDisconnect } = await mountWithDisconnectCallbacks()
+
+      act(() => {
+        room.emit('disconnected', livekitMock.DisconnectReason[key])
+      })
+
+      expect(onRemoved).toHaveBeenCalledTimes(1)
+      expect(onUnrecoverableDisconnect).not.toHaveBeenCalled()
+    },
+  )
+
+  it('reconnects with fresh params after an unrecoverable disconnect without remounting', async () => {
+    useRoomStore.setState({ state: 'CONNECTED' })
+    const onUnrecoverableDisconnect = vi.fn()
+    const { rerender } = renderHook(
+      ({ params }: { params: { url: string; token: string; room_id: string } }) =>
+        useLiveKitRoom(
+          params,
+          { noiseSuppression: true, echoCancellation: true },
+          undefined,
+          onUnrecoverableDisconnect,
+        ),
+      { initialProps: { params: lkParams } },
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(livekitMock.roomInstances).toHaveLength(1)
+    const firstRoom = livekitMock.roomInstances[0]
+
+    act(() => {
+      firstRoom.emit('disconnected')
+    })
+    expect(onUnrecoverableDisconnect).toHaveBeenCalledTimes(1)
+
+    // handleAutoRejoin passes fresh LiveKit params; the hook connects again
+    // by itself — no remount, no page reload.
+    rerender({ params: { ...lkParams, token: 'lk-token-fresh' } })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(livekitMock.roomInstances).toHaveLength(2)
+    expect(livekitMock.roomInstances[1].connected).toBe(true)
+  })
+
+  it('keeps the latest onUnrecoverableDisconnect callback (ref pattern, no stale closure)', async () => {
+    useRoomStore.setState({ state: 'CONNECTED' })
+    const first = vi.fn()
+    const second = vi.fn()
+    const { rerender } = renderHook(
+      ({ cb }: { cb: (reason?: number) => void }) =>
+        useLiveKitRoom(
+          lkParams,
+          { noiseSuppression: true, echoCancellation: true },
+          undefined,
+          cb,
+        ),
+      { initialProps: { cb: first } },
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+    rerender({ cb: second })
+
+    const room = livekitMock.roomInstances[0]
+    act(() => {
+      room.emit('disconnected')
+    })
+
+    expect(first).not.toHaveBeenCalled()
+    expect(second).toHaveBeenCalledTimes(1)
+  })
+})
+
+// liveConnected is the room store's mirror of the actual transport state; the
+// auto-rejoin loop in useSessionActions waits on it, so connect success and
+// connect failure must both be published (a failed connect never emits
+// RoomEvent.Disconnected).
+describe('useLiveKitRoom liveConnected publication', () => {
+  it('sets liveConnected after a successful connect and clears it on disconnect', async () => {
+    const { room } = await mountConnected()
+    expect(useRoomStore.getState().liveConnected).toBe(true)
+
+    act(() => {
+      room.emit('disconnected', livekitMock.DisconnectReason.CLIENT_INITIATED)
+    })
+    expect(useRoomStore.getState().liveConnected).toBe(false)
+  })
+
+  it('clears liveConnected when connect fails so the rejoin loop can retry', async () => {
+    const roomPrototype = (livekit.Room as unknown as {
+      prototype: { connect: () => Promise<void> }
+    }).prototype
+    const originalConnect = roomPrototype.connect
+    roomPrototype.connect = vi.fn().mockRejectedValue(new Error('LiveKit unreachable'))
+
+    try {
+      useRoomStore.setState({ state: 'CONNECTED' })
+      renderHook(() => useLiveKitRoom(lkParams))
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(useRoomStore.getState().liveConnected).toBe(false)
+    } finally {
+      roomPrototype.connect = originalConnect
+    }
   })
 })

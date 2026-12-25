@@ -32,7 +32,9 @@ func (h *RoomHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/rooms/rejoin", h.RejoinRoom)
 	mux.HandleFunc("GET /api/v1/rooms/{room_id}", h.GetRoom)
 	mux.HandleFunc("POST /api/v1/rooms/{room_id}/leave", h.LeaveRoom)
+	mux.HandleFunc("POST /api/v1/rooms/{room_id}/close", h.CloseRoom)
 	mux.HandleFunc("POST /api/v1/rooms/{room_id}/participants/{participant_session_id}/mute", h.MuteParticipant)
+	mux.HandleFunc("POST /api/v1/rooms/{room_id}/participants/{participant_session_id}/kick", h.KickParticipant)
 	mux.HandleFunc("POST /api/v1/auth/validate-admin-token", h.ValidateAdminToken)
 }
 
@@ -199,6 +201,10 @@ func (h *RoomHandler) RejoinRoom(w http.ResponseWriter, r *http.Request) {
 			api.WriteError(w, http.StatusNotFound, "PARTICIPANT_NOT_FOUND", "participant not found")
 			return
 		}
+		if errors.Is(err, domain.ErrParticipantKicked) {
+			api.WriteError(w, http.StatusForbidden, "PARTICIPANT_KICKED", "participant was kicked from the room")
+			return
+		}
 		if errors.Is(err, domain.ErrRoomNotFound) {
 			api.WriteError(w, http.StatusNotFound, "ROOM_NOT_FOUND", "room not found")
 			return
@@ -295,6 +301,49 @@ func (h *RoomHandler) LeaveRoom(w http.ResponseWriter, r *http.Request) {
 	api.WriteJSON(w, http.StatusOK, leaveRoomResponse{Left: true})
 }
 
+type closeRoomRequest struct {
+	ParticipantSessionID string `json:"participant_session_id"`
+}
+
+type closeRoomResponse struct {
+	Closed bool `json:"closed"`
+}
+
+func (h *RoomHandler) CloseRoom(w http.ResponseWriter, r *http.Request) {
+	roomID := r.PathValue("room_id")
+	if roomID == "" {
+		api.WriteError(w, http.StatusBadRequest, "MISSING_ROOM_ID", "room_id is required")
+		return
+	}
+
+	var req closeRoomRequest
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
+		return
+	}
+
+	if req.ParticipantSessionID == "" {
+		api.WriteError(w, http.StatusBadRequest, "MISSING_SESSION_ID", "participant_session_id is required")
+		return
+	}
+
+	result, err := h.roomService.CloseRoom(r.Context(), roomID, req.ParticipantSessionID)
+	if err != nil {
+		if errors.Is(err, domain.ErrRoomNotFound) {
+			api.WriteError(w, http.StatusNotFound, "ROOM_NOT_FOUND", "room not found")
+			return
+		}
+		if errors.Is(err, domain.ErrNotOwner) {
+			api.WriteError(w, http.StatusForbidden, "NOT_OWNER", "only room owner can close the room")
+			return
+		}
+		api.WriteError(w, http.StatusInternalServerError, "CLOSE_ROOM_FAILED", "failed to close room")
+		return
+	}
+
+	api.WriteJSON(w, http.StatusOK, closeRoomResponse{Closed: result.Closed})
+}
+
 type validateAdminTokenRequest struct {
 	AdminToken string `json:"admin_token"`
 }
@@ -365,4 +414,56 @@ func (h *RoomHandler) MuteParticipant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	api.WriteJSON(w, http.StatusOK, muteResponse{OK: true})
+}
+
+type kickParticipantRequest struct {
+	ParticipantSessionID string `json:"participant_session_id"` // requester
+}
+
+type kickResponse struct {
+	Kicked bool `json:"kicked"`
+}
+
+func (h *RoomHandler) KickParticipant(w http.ResponseWriter, r *http.Request) {
+	roomID := r.PathValue("room_id")
+	if roomID == "" {
+		api.WriteError(w, http.StatusBadRequest, "MISSING_ROOM_ID", "room_id is required")
+		return
+	}
+
+	targetSessionID := r.PathValue("participant_session_id")
+	if targetSessionID == "" {
+		api.WriteError(w, http.StatusBadRequest, "MISSING_PARTICIPANT_ID", "participant_session_id is required")
+		return
+	}
+
+	var req kickParticipantRequest
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.WriteDecodeError(w, err)
+		return
+	}
+
+	if req.ParticipantSessionID == "" {
+		api.WriteError(w, http.StatusBadRequest, "MISSING_REQUESTER_ID", "participant_session_id (requester) is required")
+		return
+	}
+
+	if err := h.roomService.KickParticipant(r.Context(), roomID, req.ParticipantSessionID, targetSessionID); err != nil {
+		if errors.Is(err, domain.ErrNotOwner) {
+			api.WriteError(w, http.StatusForbidden, "NOT_OWNER", "only room owner can kick participants")
+			return
+		}
+		if errors.Is(err, domain.ErrRoomNotFound) {
+			api.WriteError(w, http.StatusNotFound, "ROOM_NOT_FOUND", "room not found")
+			return
+		}
+		if errors.Is(err, domain.ErrParticipantNotFound) {
+			api.WriteError(w, http.StatusNotFound, "PARTICIPANT_NOT_FOUND", "participant not found")
+			return
+		}
+		api.WriteError(w, http.StatusInternalServerError, "KICK_FAILED", "failed to kick participant")
+		return
+	}
+
+	api.WriteJSON(w, http.StatusOK, kickResponse{Kicked: true})
 }

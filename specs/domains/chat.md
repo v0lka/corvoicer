@@ -6,11 +6,11 @@ Provides room text chat: real-time delivery between connected participants via L
 
 ## Key Files
 
-- `web/src/hooks/useChat.ts` — send via LiveKit, receive `RoomEvent.ChatMessage`, load history
-- `web/src/stores/chatStore.ts` — message list, dedupe, `not_persisted` reconciliation
-- `web/src/components/ChatPanel.tsx` — chat UI (emoji picker, autoscroll)
+- `web/src/hooks/useChat.ts` — send via LiveKit, receive `RoomEvent.ChatMessage`, load history, page older history (`loadOlder`)
+- `web/src/stores/chatStore.ts` — message list, dedupe, `not_persisted` reconciliation, prepend of older pages, `hasMoreHistory`
+- `web/src/components/ChatPanel.tsx` — chat UI (emoji picker, autoscroll, near-top history paging, scroll anchor)
 - `web/src/hooks/useChatActions.ts` — `handleSendChat` (send + persist)
-- `web/src/services/api.ts` — `sendChatMessage`, `getChatHistory`
+- `web/src/services/api.ts` — `sendChatMessage`, `getChatHistory` (`?limit`, `?before`)
 - `server/internal/service/message.go` — `MessageService.SendMessage`, `GetHistory`
 - `server/internal/api/handlers/messages.go` — message handlers
 - `server/internal/domain/message.go` — `ChatMessage` entity
@@ -48,9 +48,17 @@ Receive (real-time):
 
 History:
   On CONNECTED -> useChat.loadHistory
-     GET /api/v1/rooms/{room_id}/messages (limit default/max 100, optional ?before=<message_id>)
+     GET /api/v1/rooms/{room_id}/messages?limit=100
      server returns ORDER BY created_at DESC, joined with participant display_name
      chatStore.loadMessages reverses to chronological order
+     hasMoreHistory = (page length === HISTORY_PAGE_LIMIT)
+  Scrolling to the top edge -> ChatPanel.onScroll -> useChat.loadOlder
+     no-op when !historyLoaded, hasMoreHistory=false, or another page is in flight
+     cursor = message_id of the oldest rendered persisted message
+     GET /api/v1/rooms/{room_id}/messages?limit=100&before=<cursor>   (same server contract)
+     chatStore.prependMessages reverses the page, dedupes by message_id/client_message_id,
+     puts it in front of the rendered messages, and records hasMoreHistory
+     ChatPanel restores the viewport anchor by the scrollHeight delta
 ```
 
 ## Invariants
@@ -60,7 +68,14 @@ History:
 - Message text is 1–2000 characters counted as UTF-8 runes — `TestSendMessageCountsCharactersNotBytes` (service suite). Out-of-range text fails with `domain.ErrMessageEmpty` or `domain.ErrMessageTooLong` and maps to `400 INVALID_MESSAGE` — `TestSendMessageRejectsOversizeTextWith400` (handlers suite).
 - A message can only be persisted by an existing, active participant of that room — `TestSendMessageRejectsParticipantFromOtherRoom`, `TestSendMessageRejectsInactiveParticipant`, `TestSendMessageAllowsActiveParticipantOfRoom` (service suite).
 - History is returned newest-first by the server (max 100 per page) and rendered oldest-first by the client.
-- The client deduplicates messages by `client_message_id` and clears `not_persisted` only after the persist API succeeds.
+- Client-side history paging stays within the existing server contract: only `?limit` and `?before=<message_id>` are sent; no endpoint or response field changes.
+- The history cursor is the `message_id` of the oldest rendered persisted message; optimistic (`not_persisted`) messages carry a client id and are never used as a cursor.
+- An older page is prepended newest-first from the server and reversed before insertion; messages already in the store (matched by `message_id` or `client_message_id`) and duplicates inside the page are dropped, so paging never creates duplicates — `chatStore.test.ts`, `useChat.test.tsx` (`web` suite).
+- `hasMoreHistory` is derived from the page size: a page shorter than `HISTORY_PAGE_LIMIT` ends paging, and `loadOlder` then returns without a request — `useChat.test.tsx`, `ChatPanel.test.tsx` (`web` suite).
+- `loadOlder` is re-entrancy-safe: a second call while a page is in flight is a no-op — `useChat.test.tsx` (`web` suite).
+- Prepending an older page preserves the vertical scroll position: the viewport is anchored by the `scrollHeight` delta, so the previously visible message stays on screen — `ChatPanel.test.tsx` (`web` suite).
+- Autoscroll to the newest message happens only when the reader is at (or near) the bottom edge; a reader scrolled up is never pulled down by an incoming message — `ChatPanel.test.tsx` (`web` suite).
+- The client deduplicates messages by `client_message_id` and `message_id`, and clears `not_persisted` only after the persist API succeeds.
 - If persistence fails, the message remains delivered in real time and is marked `not_persisted` in the UI (`*`).
 - Per-room message count is capped at 5000 by deleting the oldest messages after insert.
 - Messages older than 30 days are deleted by the cleanup job (every 5 minutes).
@@ -73,6 +88,7 @@ History:
 | `ChatMaxPerRoom` | constant in `config.Load` | `5000` | Enforced after each insert |
 | `ChatRetentionDays` | constant in `config.Load` | `30` | Deleted by cleanup job |
 | history page limit | `MessageService.GetHistory` / handler | `100` (max 100) | Query param `limit` |
+| client history page size | `HISTORY_PAGE_LIMIT` in `web/src/hooks/useChat.ts` | `100` | Requested `?limit`; a short page ends paging |
 | message max length | `MessageService.SendMessage` | `2000` | Validation |
 | cleanup interval | `server/cmd/server/main.go` | `5m` | `CleanupRunner.Start` |
 

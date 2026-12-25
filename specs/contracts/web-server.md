@@ -24,7 +24,8 @@ counterparts in `web/src/types/index.ts`: `createRoomResponse` ↔ `RoomInfo`,
 `service.StartStreamResult` ↔ `WhipInfo` and `StartStreamResult`,
 `validateAdminTokenResponse` ↔ `ValidateAdminTokenResult`,
 `stopStreamResponse` ↔ `StopStreamResult`, `leaveRoomResponse` ↔ `LeaveResult`,
-`muteResponse` ↔ `MuteResult`, `service.SendMessageResult` ↔ `SendMessageResult`,
+`muteResponse` ↔ `MuteResult`, `closeRoomResponse` ↔ `CloseRoomResult`,
+`kickResponse` ↔ `KickResult`, `service.SendMessageResult` ↔ `SendMessageResult`,
 `api.ErrorResponse` ↔ `ApiErrorBody`. `TestWireTypesMatchTS` pins the top-level
 fields of every pair (apart from explicit client-only/server-only fields;
 nested object fields such as `active_stream` and `error` are matched by their
@@ -50,7 +51,7 @@ parent field name only) and fails if an exported interface in
 
 ## Error Propagation
 
-- Server errors use `{"error":{"code","message"}}`; `web/src/services/api.ts` surfaces `message` (not `code`) inside a thrown `Error` whose text is `<Action> failed: <message>`.
+- Server errors use `{"error":{"code","message"}}`; `web/src/services/api.ts` throws `ApiError` (an `Error` subclass) whose text is `<Action> failed: <message>` and which carries the HTTP `status` and the envelope `code`, so callers branch on stable codes (terminal rejoin answers, the removal-notice probe) instead of parsing the message.
 - `web/src/hooks/useSessionActions.ts` (create/join) and `web/src/hooks/useStreamActions.ts` (stream) catch API errors, log via `logger`, and reset the corresponding store state (`NOT_CONNECTED`, `FAILED`, etc.). Create/join failures also store the thrown message in `sessionError`, rendered by `web/src/components/LandingScreen.tsx` inside a `role="alert"` element (e.g. `Join room failed: Room is full`); the server error code (`ROOM_FULL`, `INVALID_TOKEN`, `INVALID_DISPLAY_NAME`, `ROOM_UNAVAILABLE`) is not shown in the UI.
 - `useChat` logs history/persist failures; persistence failure leaves the message with `not_persisted: true`.
 - TypeScript is the compile-time check for the contract: `npx tsc --noEmit` (and `npm run build`) must pass.

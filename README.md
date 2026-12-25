@@ -260,7 +260,9 @@ Requests and responses are `snake_case` JSON. Unknown request fields are rejecte
 | POST   | `/api/v1/rooms/rejoin`                                            | Restore an existing participant session. Body: `{"participant_session_id":"..."}` |
 | GET    | `/api/v1/rooms/{room_id}`                                         | Room info (`status`, `active_stream`, `active_broadcaster_session_id`, `participant_count`) |
 | POST   | `/api/v1/rooms/{room_id}/leave`                                   | Leave room. Body: `{"participant_session_id":"..."}` -> `{"left": true}`       |
+| POST   | `/api/v1/rooms/{room_id}/close`                                   | Owner closes the room for everyone (idempotent). Body: `{"participant_session_id":"..."}` -> `{"closed": true}`. Ends the active stream, disconnects every active participant (LiveKit `RemoveParticipant` + `left_at`). After close, join/rejoin answer `410 ROOM_UNAVAILABLE`. |
 | POST   | `/api/v1/rooms/{room_id}/participants/{participant_session_id}/mute` | Owner mute/unmute. Body: `{"participant_session_id":"<owner>","muted":true}` -> `{"ok": true}` |
+| POST   | `/api/v1/rooms/{room_id}/participants/{participant_session_id}/kick` | Owner kicks a participant (idempotent). Body: `{"participant_session_id":"<owner>"}` -> `{"kicked": true}`. Disconnects the target in LiveKit (`RemoveParticipant`) and marks the session `kicked` + `left_at`. A kicked session cannot rejoin (`403 PARTICIPANT_KICKED`); re-entry requires a fresh join with the invite token (new session). |
 
 - Create returns `room_id`, `invite_token`, `invite_url`, `owner_session_id`, `livekit_token`, `livekit_url`.
 - Join returns `room_id`, `participant_session_id`, `livekit_token`, `livekit_url`, `role`, `muted_by_owner`, and `active_stream` (when a stream is live).
@@ -292,7 +294,7 @@ Text is 1-2000 characters (counted as UTF-8 runes). `client_message_id` deduplic
 
 ### Error Codes
 
-`INVALID_REQUEST`, `INVALID_DISPLAY_NAME`, `MISSING_TOKEN`, `MISSING_SESSION_ID`, `MISSING_FIELDS`, `MISSING_ROOM_ID`, `MISSING_PARTICIPANT_ID`, `MISSING_REQUESTER_ID` (400), `INVALID_TOKEN` (401), `INVALID_ADMIN_TOKEN` / `NOT_OWNER` / `NOT_BROADCASTER` (403), `ROOM_NOT_FOUND` / `PARTICIPANT_NOT_FOUND` / `STREAM_NOT_FOUND` (404), `ROOM_FULL` / `STREAM_SLOT_OCCUPIED` (409), `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` (410), `PAYLOAD_TOO_LARGE` (413, JSON body over 64 KiB), `RATE_LIMITED` (429, per-client rate limit on `/api/v1/` and `/health/ready`), `*_FAILED` actions and `INTERNAL_ERROR` (500). The full catalog is in [`specs/contracts/http-api.md`](specs/contracts/http-api.md).
+`INVALID_REQUEST`, `INVALID_DISPLAY_NAME`, `MISSING_TOKEN`, `MISSING_SESSION_ID`, `MISSING_FIELDS`, `MISSING_ROOM_ID`, `MISSING_PARTICIPANT_ID`, `MISSING_REQUESTER_ID` (400), `INVALID_TOKEN` (401), `INVALID_ADMIN_TOKEN` / `NOT_OWNER` / `NOT_BROADCASTER` / `PARTICIPANT_KICKED` (403), `ROOM_NOT_FOUND` / `PARTICIPANT_NOT_FOUND` / `STREAM_NOT_FOUND` (404), `ROOM_FULL` / `STREAM_SLOT_OCCUPIED` (409), `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` (410), `PAYLOAD_TOO_LARGE` (413, JSON body over 64 KiB), `RATE_LIMITED` (429, per-client rate limit on `/api/v1/` and `/health/ready`), `*_FAILED` actions and `INTERNAL_ERROR` (500). The full catalog is in [`specs/contracts/http-api.md`](specs/contracts/http-api.md).
 
 ## Development
 
@@ -317,7 +319,7 @@ go vet ./...
 go test ./...
 ```
 
-`go test ./...` includes guard suites that fail on structural drift: layering rules (`internal/architecture`), spec structure (`internal/specdoc`), Go↔TS wire-type sync (`internal/api/handlers`), config defaults/constants (`internal/config`), schema contract (`internal/repository/sqlite`), plus service rules (rooms, invites, streams, chat, mute).
+`go test ./...` includes guard suites that fail on structural drift: layering rules (`internal/architecture`), spec structure (`internal/specdoc`), Go↔TS wire-type sync (`internal/api/handlers`), config defaults/constants (`internal/config`), schema contract (`internal/repository/sqlite`), plus service rules (rooms, invites, streams, chat, mute, kick).
 
 ### Frontend
 
@@ -362,7 +364,7 @@ curl -X POST http://localhost:8080/api/v1/rooms/<room_id>/messages \
 
 ## Database
 
-The server uses SQLite (`modernc.org/sqlite`, WAL mode). The schema is applied automatically on startup via migrations embedded from `server/cmd/server/migrations/` (current versions: `001_initial_schema`, `002_drop_source_columns`, `003_add_muted_by_owner`); applied versions are recorded in `schema_migrations`.
+The server uses SQLite (`modernc.org/sqlite`, WAL mode). The schema is applied automatically on startup via migrations embedded from `server/cmd/server/migrations/` (current versions: `001_initial_schema`, `002_drop_source_columns`, `003_add_muted_by_owner`, `004_add_kicked`); applied versions are recorded in `schema_migrations`.
 
 Tables: `rooms`, `participant_sessions`, `stream_sessions`, `chat_messages` (plus `schema_migrations`).
 
