@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,9 @@ func newRoomServiceForTest(rooms *stubRoomRepo, participants *stubParticipantRep
 		streams,
 		NewInviteService(testInviteSecret),
 		lk,
-		ingress,
+		// The real StreamService is the StreamEnder: RoomService delegates the
+		// whole termination sequence to it.
+		NewStreamService(rooms, streams, ingress, ""),
 		testRoomTTL,
 		testMaxParticipants,
 	)
@@ -29,8 +32,9 @@ func newRoomServiceForTest(rooms *stubRoomRepo, participants *stubParticipantRep
 func TestCreateRoomInitialState(t *testing.T) {
 	rooms := &stubRoomRepo{}
 	participants := &stubParticipantRepo{}
+	streams := &stubStreamRepo{}
 	invites := NewInviteService(testInviteSecret)
-	svc := NewRoomService(rooms, participants, &stubStreamRepo{}, invites, &stubLiveKit{}, &stubIngress{}, testRoomTTL, testMaxParticipants)
+	svc := NewRoomService(rooms, participants, streams, invites, &stubLiveKit{}, NewStreamService(rooms, streams, &stubIngress{}, ""), testRoomTTL, testMaxParticipants)
 
 	res, err := svc.CreateRoom(context.Background(), "Alice")
 	if err != nil {
@@ -119,11 +123,84 @@ func TestJoinRoomRejectsExpiredRoom(t *testing.T) {
 
 func TestJoinRoomRejectsFullRoom(t *testing.T) {
 	room := validRoomForJoin()
-	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}, activeCount: testMaxParticipants}
-	svc := newRoomServiceForTest(rooms, &stubParticipantRepo{}, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{}}
+	for i := 0; i < testMaxParticipants; i++ {
+		id := fmt.Sprintf("p-%d", i)
+		participants.byID[id] = &domain.ParticipantSession{
+			ParticipantSessionID: id,
+			RoomID:               room.RoomID,
+			DisplayName:          "Member",
+			Role:                 "member",
+			JoinedAt:             time.Now().UTC(),
+		}
+	}
+	svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
 
 	if _, err := svc.JoinRoom(context.Background(), joinTokenFor(room), "Bob"); !errors.Is(err, domain.ErrRoomFull) {
 		t.Fatalf("expected ErrRoomFull at %d active participants, got %v", testMaxParticipants, err)
+	}
+	if len(participants.created) != 0 {
+		t.Fatalf("a full room must not persist a joining participant, got %d created", len(participants.created))
+	}
+}
+
+func TestJoinRoomCreatesParticipantBelowCapacity(t *testing.T) {
+	room := validRoomForJoin()
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+	}}
+	svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
+
+	res, err := svc.JoinRoom(context.Background(), joinTokenFor(room), "Bob")
+	if err != nil {
+		t.Fatalf("JoinRoom returned error: %v", err)
+	}
+	joined, ok := participants.byID[res.ParticipantSessionID]
+	if !ok {
+		t.Fatal("joining participant was not persisted through CreateIfCapacity")
+	}
+	if joined.Role != "member" || joined.RoomID != room.RoomID {
+		t.Fatalf("joined participant = %+v, want member of %s", joined, room.RoomID)
+	}
+}
+
+// A room state failure must win over the capacity check: the service rejects a
+// closed or expired room before it ever asks the repository to insert.
+func TestJoinRoomStateCheckedBeforeCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(r *domain.Room)
+		want   error
+	}{
+		{name: "closed", mutate: func(r *domain.Room) { r.Status = "closed" }, want: domain.ErrRoomClosed},
+		{name: "expired", mutate: func(r *domain.Room) { r.ExpiresAt = time.Now().UTC().Add(-time.Hour) }, want: domain.ErrRoomExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			room := validRoomForJoin()
+			tc.mutate(room)
+			rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+			participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{}}
+			for i := 0; i < testMaxParticipants; i++ {
+				id := fmt.Sprintf("p-%d", i)
+				participants.byID[id] = &domain.ParticipantSession{
+					ParticipantSessionID: id,
+					RoomID:               room.RoomID,
+					Role:                 "member",
+					JoinedAt:             time.Now().UTC(),
+				}
+			}
+			svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
+
+			token := joinTokenExpiring(room.RoomID, time.Now().UTC().Add(time.Hour))
+			if _, err := svc.JoinRoom(context.Background(), token, "Bob"); !errors.Is(err, tc.want) {
+				t.Fatalf("expected %v, got %v", tc.want, err)
+			}
+			if len(participants.created) != 0 {
+				t.Fatalf("no participant may be created when the room state check fails, got %d", len(participants.created))
+			}
+		})
 	}
 }
 
@@ -154,6 +231,88 @@ func TestRejoinRoomRejectsClosedAndExpired(t *testing.T) {
 	room.ExpiresAt = time.Now().UTC().Add(-time.Hour)
 	if _, err := svc.RejoinRoom(context.Background(), "p1"); !errors.Is(err, domain.ErrRoomExpired) {
 		t.Fatalf("expired room: expected ErrRoomExpired, got %v", err)
+	}
+}
+
+func TestRejoinRoomRejectsFullRoom(t *testing.T) {
+	room := validRoomForJoin()
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	leftAt := time.Now().UTC()
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"p-left": {
+			ParticipantSessionID: "p-left",
+			RoomID:               room.RoomID,
+			DisplayName:          "Left",
+			Role:                 "member",
+			JoinedAt:             time.Now().UTC().Add(-time.Hour),
+			LeftAt:               &leftAt,
+		},
+	}}
+	for i := 0; i < testMaxParticipants; i++ {
+		id := fmt.Sprintf("p-%d", i)
+		participants.byID[id] = &domain.ParticipantSession{
+			ParticipantSessionID: id,
+			RoomID:               room.RoomID,
+			DisplayName:          "Member",
+			Role:                 "member",
+			JoinedAt:             time.Now().UTC(),
+		}
+	}
+	svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
+
+	if _, err := svc.RejoinRoom(context.Background(), "p-left"); !errors.Is(err, domain.ErrRoomFull) {
+		t.Fatalf("expected ErrRoomFull rejoin at %d active participants, got %v", testMaxParticipants, err)
+	}
+	if participants.byID["p-left"].LeftAt == nil {
+		t.Fatal("a rejected rejoin must leave left_at unchanged")
+	}
+}
+
+func TestRejoinRoomReactivatesBelowCapacity(t *testing.T) {
+	room := validRoomForJoin()
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	leftAt := time.Now().UTC()
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"p-left": {
+			ParticipantSessionID: "p-left",
+			RoomID:               room.RoomID,
+			DisplayName:          "Left",
+			Role:                 "member",
+			JoinedAt:             time.Now().UTC().Add(-time.Hour),
+			LeftAt:               &leftAt,
+		},
+	}}
+	svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
+
+	if _, err := svc.RejoinRoom(context.Background(), "p-left"); err != nil {
+		t.Fatalf("RejoinRoom returned error: %v", err)
+	}
+	if participants.byID["p-left"].LeftAt != nil {
+		t.Fatal("a successful rejoin must clear left_at")
+	}
+	if len(participants.clearCalls) != 1 || participants.clearCalls[0] != "p-left" {
+		t.Fatalf("expected ClearLeftAtIfCapacity for p-left, got %v", participants.clearCalls)
+	}
+}
+
+func TestRejoinRoomIsIdempotentWhenAlreadyActiveAtCap(t *testing.T) {
+	room := validRoomForJoin()
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{}}
+	for i := 0; i < testMaxParticipants; i++ {
+		id := fmt.Sprintf("p-%d", i)
+		participants.byID[id] = &domain.ParticipantSession{
+			ParticipantSessionID: id,
+			RoomID:               room.RoomID,
+			DisplayName:          "Member",
+			Role:                 "member",
+			JoinedAt:             time.Now().UTC(),
+		}
+	}
+	svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
+
+	if _, err := svc.RejoinRoom(context.Background(), "p-0"); err != nil {
+		t.Fatalf("an already-active participant must rejoin idempotently at the cap, got %v", err)
 	}
 }
 
@@ -293,5 +452,69 @@ func TestLeaveByBroadcasterEndsStreamAndClearsSlot(t *testing.T) {
 	}
 	if room.ActiveStreamSessionID != nil {
 		t.Fatal("expected the stream slot to be cleared")
+	}
+}
+
+// TestLeaveByBroadcasterDelegatesToStreamEnder proves the leave path does not
+// duplicate the termination sequence: RoomService hands the active stream to
+// the StreamEnder and never ends the session or clears the slot itself.
+func TestLeaveByBroadcasterDelegatesToStreamEnder(t *testing.T) {
+	room := validRoomForJoin()
+	room.OwnerSessionID = "owner-1"
+	room.ActiveStreamSessionID = strPtr("s1")
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+	}}
+	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
+		"s1": {
+			StreamSessionID:      "s1",
+			RoomID:               room.RoomID,
+			ParticipantSessionID: "owner-1",
+			State:                "starting",
+			IngressID:            strPtr("ing-1"),
+		},
+	}}
+	ender := &stubStreamEnder{}
+	svc := NewRoomService(rooms, participants, streams, NewInviteService(testInviteSecret), &stubLiveKit{}, ender, testRoomTTL, testMaxParticipants)
+
+	if err := svc.LeaveRoom(context.Background(), "owner-1"); err != nil {
+		t.Fatalf("LeaveRoom returned error: %v", err)
+	}
+	if len(ender.calls) != 1 || ender.calls[0].StreamSessionID != "s1" {
+		t.Fatalf("expected exactly one EndActiveStream call for s1, got %v", ender.calls)
+	}
+	if len(streams.ended) != 0 {
+		t.Fatalf("RoomService must not end the stream itself, got ended=%v", streams.ended)
+	}
+	if room.ActiveStreamSessionID == nil || *room.ActiveStreamSessionID != "s1" {
+		t.Fatalf("RoomService must not clear the slot itself, got %v", room.ActiveStreamSessionID)
+	}
+}
+
+// TestLeaveContinuesWhenStreamEnderFails guards that a failed stream end never
+// blocks the participant's leave.
+func TestLeaveContinuesWhenStreamEnderFails(t *testing.T) {
+	room := validRoomForJoin()
+	room.OwnerSessionID = "owner-1"
+	room.ActiveStreamSessionID = strPtr("s1")
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+	}}
+	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
+		"s1": {StreamSessionID: "s1", RoomID: room.RoomID, ParticipantSessionID: "owner-1", State: "starting"},
+	}}
+	ender := &stubStreamEnder{err: errors.New("stream end failed")}
+	svc := NewRoomService(rooms, participants, streams, NewInviteService(testInviteSecret), &stubLiveKit{}, ender, testRoomTTL, testMaxParticipants)
+
+	if err := svc.LeaveRoom(context.Background(), "owner-1"); err != nil {
+		t.Fatalf("LeaveRoom must succeed even when the stream end fails, got %v", err)
+	}
+	if len(participants.leftCalls) != 1 || participants.leftCalls[0] != "owner-1" {
+		t.Fatalf("expected left_at to be set for owner-1, got %v", participants.leftCalls)
+	}
+	if len(ender.calls) != 1 {
+		t.Fatalf("expected one EndActiveStream attempt, got %d", len(ender.calls))
 	}
 }

@@ -3,21 +3,41 @@ package livekit
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
 )
 
+// roomServiceClient is the subset of *lksdk.RoomServiceClient used by
+// RoomServiceClient. It exists so unit tests can substitute a fake without
+// network access.
+type roomServiceClient interface {
+	ListParticipants(ctx context.Context, req *livekit.ListParticipantsRequest) (*livekit.ListParticipantsResponse, error)
+	MutePublishedTrack(ctx context.Context, req *livekit.MuteRoomTrackRequest) (*livekit.MuteRoomTrackResponse, error)
+	UpdateParticipant(ctx context.Context, req *livekit.UpdateParticipantRequest) (*livekit.ParticipantInfo, error)
+}
+
 type RoomServiceClient struct {
-	client *lksdk.RoomServiceClient
+	client  roomServiceClient
+	timeout time.Duration
 }
 
 func NewRoomServiceClient(url, apiKey, apiSecret string) *RoomServiceClient {
-	client := lksdk.NewRoomServiceClient(url, apiKey, apiSecret)
-	return &RoomServiceClient{client: client}
+	return newRoomServiceClientWithClientAndTimeout(lksdk.NewRoomServiceClient(url, apiKey, apiSecret), DefaultCallTimeout)
+}
+
+// newRoomServiceClientWithClientAndTimeout wires a RoomServiceClient to an
+// arbitrary roomServiceClient and call timeout; tests use it to inject a fake
+// and a short timeout.
+func newRoomServiceClientWithClientAndTimeout(client roomServiceClient, timeout time.Duration) *RoomServiceClient {
+	return &RoomServiceClient{client: client, timeout: timeout}
 }
 
 func (c *RoomServiceClient) MuteParticipantTrack(ctx context.Context, roomName, identity string, muted bool) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
 	participants, err := c.client.ListParticipants(ctx, &livekit.ListParticipantsRequest{
 		Room: roomName,
 	})
@@ -63,6 +83,9 @@ func (c *RoomServiceClient) MuteParticipantTrack(ctx context.Context, roomName, 
 }
 
 func (c *RoomServiceClient) UpdateParticipantMetadata(ctx context.Context, roomName, identity string, metadata string) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
 	_, err := c.client.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
 		Room:     roomName,
 		Identity: identity,

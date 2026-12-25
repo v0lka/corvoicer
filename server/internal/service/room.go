@@ -19,7 +19,7 @@ type RoomService struct {
 	streams         repository.StreamRepository
 	invites         *InviteService
 	lkRoomService   LiveKitRoomService
-	ingress         IngressDeleter
+	streamEnder     StreamEnder
 	defaultTTL      time.Duration
 	maxParticipants int
 }
@@ -29,9 +29,11 @@ type LiveKitRoomService interface {
 	UpdateParticipantMetadata(ctx context.Context, roomName, identity string, metadata string) error
 }
 
-// IngressDeleter abstracts IngressService for room cleanup on broadcaster leave.
-type IngressDeleter interface {
-	DeleteIngress(ctx context.Context, ingressID string) error
+// StreamEnder terminates an active stream session on behalf of the room layer.
+// It is satisfied by *StreamService, which owns the single termination
+// sequence (delete ingress -> end session -> clear active-stream slot).
+type StreamEnder interface {
+	EndActiveStream(ctx context.Context, stream *domain.StreamSession) error
 }
 
 func NewRoomService(
@@ -40,7 +42,7 @@ func NewRoomService(
 	streams repository.StreamRepository,
 	invites *InviteService,
 	lkRoomService LiveKitRoomService,
-	ingress IngressDeleter,
+	streamEnder StreamEnder,
 	defaultTTL time.Duration,
 	maxParticipants int,
 ) *RoomService {
@@ -50,7 +52,7 @@ func NewRoomService(
 		streams:         streams,
 		invites:         invites,
 		lkRoomService:   lkRoomService,
-		ingress:         ingress,
+		streamEnder:     streamEnder,
 		defaultTTL:      defaultTTL,
 		maxParticipants: maxParticipants,
 	}
@@ -131,14 +133,6 @@ func (s *RoomService) JoinRoom(ctx context.Context, inviteToken string, displayN
 		return nil, domain.ErrRoomExpired
 	}
 
-	count, err := s.rooms.CountActiveParticipants(ctx, roomID)
-	if err != nil {
-		return nil, fmt.Errorf("count participants: %w", err)
-	}
-	if count >= s.maxParticipants {
-		return nil, domain.ErrRoomFull
-	}
-
 	sessionID := uuid.New().String()
 	participant := &domain.ParticipantSession{
 		ParticipantSessionID: sessionID,
@@ -148,7 +142,12 @@ func (s *RoomService) JoinRoom(ctx context.Context, inviteToken string, displayN
 		JoinedAt:             time.Now().UTC(),
 	}
 
-	if err := s.participants.Create(ctx, participant); err != nil {
+	// Capacity is checked and the session inserted atomically; the room state
+	// and expiry checks above remain a non-atomic precondition.
+	if err := s.participants.CreateIfCapacity(ctx, participant, s.maxParticipants); err != nil {
+		if errors.Is(err, domain.ErrRoomFull) {
+			return nil, domain.ErrRoomFull
+		}
 		return nil, fmt.Errorf("create participant: %w", err)
 	}
 
@@ -231,17 +230,8 @@ func (s *RoomService) LeaveRoom(ctx context.Context, participantSessionID string
 	if room.ActiveStreamSessionID != nil {
 		stream, err := s.streams.GetByID(ctx, *room.ActiveStreamSessionID)
 		if err == nil && stream.ParticipantSessionID == participantSessionID {
-			// Delete LiveKit ingress first to avoid resource leaks
-			if stream.IngressID != nil {
-				if err := s.ingress.DeleteIngress(ctx, *stream.IngressID); err != nil {
-					slog.Error("failed to delete ingress during leave", "ingress_id", *stream.IngressID, "error", err)
-				}
-			}
-			if err := s.streams.End(ctx, stream.StreamSessionID); err != nil {
+			if err := s.streamEnder.EndActiveStream(ctx, stream); err != nil {
 				slog.Error("failed to end stream during leave", "stream_session_id", stream.StreamSessionID, "error", err)
-			}
-			if err := s.rooms.SetActiveStream(ctx, room.RoomID, nil); err != nil {
-				slog.Error("failed to clear active stream during leave", "room_id", room.RoomID, "error", err)
 			}
 		} else if err != nil && !errors.Is(err, domain.ErrStreamNotActive) {
 			slog.Error("unexpected error fetching stream on leave", "error", err)
@@ -284,8 +274,12 @@ func (s *RoomService) RejoinRoom(ctx context.Context, participantSessionID strin
 		return nil, domain.ErrRoomExpired
 	}
 
-	// Clear left_at to mark participant as active again
-	if err := s.participants.ClearLeftAt(ctx, participantSessionID); err != nil {
+	// Reactivating the participant is capacity-checked atomically: a room at
+	// the active-participant cap rejects the rejoin with ErrRoomFull.
+	if err := s.participants.ClearLeftAtIfCapacity(ctx, participantSessionID, s.maxParticipants); err != nil {
+		if errors.Is(err, domain.ErrRoomFull) {
+			return nil, domain.ErrRoomFull
+		}
 		return nil, fmt.Errorf("clear left_at: %w", err)
 	}
 

@@ -5,6 +5,7 @@ import { useStreamStore } from '../stores/streamStore'
 import { useParticipantStore, type Participant as StoredParticipant } from '../stores/participantStore'
 import { logger } from '../utils/logger'
 import { playJoinSound, playLeaveSound } from '../utils/sounds'
+import { STREAM_IDENTITY_PREFIX } from '../types'
 
 interface ParticipantMetadata {
   muted_by_owner?: boolean
@@ -82,9 +83,9 @@ export function useLiveKitRoom(
         participantIdentity: participant.identity,
         trackKind: track.kind,
         trackSource: pub.source,
-        isStream: participant.identity.startsWith('stream:')
+        isStream: participant.identity.startsWith(STREAM_IDENTITY_PREFIX)
       })
-      if (participant.identity.startsWith('stream:')) {
+      if (participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
         // Handle OBS stream tracks (ingress)
         if (track.kind === Track.Kind.Video) {
           logger.debug('[LiveKit] Setting stream video track')
@@ -106,7 +107,7 @@ export function useLiveKitRoom(
         updateStreamTrack(null)
       } else if (track === streamAudioTrackRef.current) {
         updateStreamAudioTrack(null)
-      } else if (track.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone && !participant.identity.startsWith('stream:')) {
+      } else if (track.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone && !participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
         // Clean up voice audio element
         const audioEl = voiceAudioElementsRef.current.get(participant.identity)
         if (audioEl) {
@@ -155,7 +156,7 @@ export function useLiveKitRoom(
 
     room.on(RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
       logger.debug('[LiveKit] ParticipantConnected:', participant.identity)
-      const isStreamParticipant = participant.identity.startsWith('stream:')
+      const isStreamParticipant = participant.identity.startsWith(STREAM_IDENTITY_PREFIX)
 
       if (!isStreamParticipant) {
         addParticipant(participantToStored(participant, false))
@@ -168,7 +169,7 @@ export function useLiveKitRoom(
       }
 
       // Detect ingress participant joining -> stream is LIVE
-      if (participant.identity.startsWith('stream:')) {
+      if (participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
         logger.debug('[LiveKit] Stream participant detected, checking tracks:',
           Array.from(participant.trackPublications.values()).map(pub => ({
             kind: pub.kind,
@@ -195,7 +196,7 @@ export function useLiveKitRoom(
       removeParticipant(participant.identity)
 
       // Detect ingress participant disconnecting — stream has failed
-      if (participant.identity.startsWith('stream:')) {
+      if (participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
         const { state } = useStreamStore.getState()
         if (state !== 'STOPPING' && (state === 'LIVE' || state === 'AWAITING_STREAM')) {
           useStreamStore.getState().setState('FAILED')
@@ -203,7 +204,7 @@ export function useLiveKitRoom(
       }
 
       // Play leave sound for non-stream participants
-      if (!participant.identity.startsWith('stream:')) {
+      if (!participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
         playLeaveSound()
       }
     })
@@ -232,7 +233,7 @@ export function useLiveKitRoom(
       const initial: StoredParticipant[] = [
         participantToStored(room.localParticipant, true),
         ...Array.from(room.remoteParticipants.values())
-          .filter((p) => !p.identity.startsWith('stream:'))
+          .filter((p) => !p.identity.startsWith(STREAM_IDENTITY_PREFIX))
           .map((p) => participantToStored(p, false)),
       ]
       setParticipants(initial)
@@ -243,7 +244,7 @@ export function useLiveKitRoom(
 
       // Check if ingress participant is already in the room with tracks
       for (const p of room.remoteParticipants.values()) {
-        if (p.identity.startsWith('stream:')) {
+        if (p.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
           logger.debug('[LiveKit] Found existing stream participant:', p.identity)
           logger.debug('[LiveKit] Track publications:',
             Array.from(p.trackPublications.values()).map(pub => ({

@@ -211,6 +211,10 @@ func (h *RoomHandler) RejoinRoom(w http.ResponseWriter, r *http.Request) {
 			api.WriteError(w, http.StatusGone, "ROOM_EXPIRED", "room has expired")
 			return
 		}
+		if errors.Is(err, domain.ErrRoomFull) {
+			api.WriteError(w, http.StatusConflict, "ROOM_FULL", "room has reached maximum participants")
+			return
+		}
 		api.WriteError(w, http.StatusInternalServerError, "REJOIN_FAILED", "failed to rejoin room")
 		return
 	}

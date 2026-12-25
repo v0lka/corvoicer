@@ -2,19 +2,27 @@ package service
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
+	lk "github.com/vkochetkov/corvoicer/server/internal/livekit"
 )
 
 // stubRoomRepo is an in-memory RoomRepository used by the service-layer tests.
+// A mutex guards the room state so ClaimActiveStream is atomic under concurrent
+// StartStream calls.
 type stubRoomRepo struct {
+	mu          sync.Mutex
 	rooms       map[string]*domain.Room
 	activeCount int
 	created     []*domain.Room
+	events      *[]string
 }
 
 func (s *stubRoomRepo) Create(ctx context.Context, room *domain.Room) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.rooms == nil {
 		s.rooms = map[string]*domain.Room{}
 	}
@@ -24,23 +32,54 @@ func (s *stubRoomRepo) Create(ctx context.Context, room *domain.Room) error {
 }
 
 func (s *stubRoomRepo) GetByID(ctx context.Context, roomID string) (*domain.Room, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	r, ok := s.rooms[roomID]
 	if !ok {
 		return nil, domain.ErrRoomNotFound
 	}
-	return r, nil
+	// Return a copy so concurrent readers never observe a field mid-write.
+	cp := *r
+	return &cp, nil
 }
 
-func (s *stubRoomRepo) SetActiveStream(ctx context.Context, roomID string, streamSessionID *string) error {
+func (s *stubRoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	r, ok := s.rooms[roomID]
 	if !ok {
 		return domain.ErrRoomNotFound
 	}
-	r.ActiveStreamSessionID = streamSessionID
+	if r.ActiveStreamSessionID != nil {
+		return domain.ErrStreamSlotOccupied
+	}
+	id := streamSessionID
+	r.ActiveStreamSessionID = &id
+	return nil
+}
+
+func (s *stubRoomRepo) ClearActiveStream(ctx context.Context, roomID, streamSessionID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.events != nil {
+		*s.events = append(*s.events, "clear_active_stream")
+	}
+	r, ok := s.rooms[roomID]
+	if !ok {
+		return domain.ErrRoomNotFound
+	}
+	if r.ActiveStreamSessionID != nil && *r.ActiveStreamSessionID == streamSessionID {
+		r.ActiveStreamSessionID = nil
+	}
 	return nil
 }
 
 func (s *stubRoomRepo) SetStatus(ctx context.Context, roomID string, status string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	r, ok := s.rooms[roomID]
 	if !ok {
 		return domain.ErrRoomNotFound
@@ -74,6 +113,21 @@ func (s *stubParticipantRepo) Create(ctx context.Context, p *domain.ParticipantS
 	return nil
 }
 
+// CreateIfCapacity mirrors the SQLite repository: it counts active sessions of
+// the room and rejects the insert with domain.ErrRoomFull at the cap.
+func (s *stubParticipantRepo) CreateIfCapacity(ctx context.Context, p *domain.ParticipantSession, maxActive int) error {
+	active := 0
+	for _, existing := range s.byID {
+		if existing.RoomID == p.RoomID && existing.LeftAt == nil {
+			active++
+		}
+	}
+	if active >= maxActive {
+		return domain.ErrRoomFull
+	}
+	return s.Create(ctx, p)
+}
+
 func (s *stubParticipantRepo) GetByID(ctx context.Context, id string) (*domain.ParticipantSession, error) {
 	p, ok := s.byID[id]
 	if !ok {
@@ -87,7 +141,27 @@ func (s *stubParticipantRepo) SetLeftAt(ctx context.Context, id string) error {
 	return nil
 }
 
-func (s *stubParticipantRepo) ClearLeftAt(ctx context.Context, id string) error {
+// ClearLeftAtIfCapacity mirrors the SQLite repository: an already-active
+// participant is an idempotent success, otherwise it counts active sessions
+// of the room and rejects with domain.ErrRoomFull at the cap.
+func (s *stubParticipantRepo) ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error {
+	p, ok := s.byID[id]
+	if !ok {
+		return domain.ErrParticipantNotFound
+	}
+	if p.LeftAt == nil {
+		return nil
+	}
+	active := 0
+	for _, existing := range s.byID {
+		if existing.RoomID == p.RoomID && existing.LeftAt == nil {
+			active++
+		}
+	}
+	if active >= maxActive {
+		return domain.ErrRoomFull
+	}
+	p.LeftAt = nil
 	s.clearCalls = append(s.clearCalls, id)
 	return nil
 }
@@ -107,12 +181,18 @@ func (s *stubParticipantRepo) ListActiveByRoom(ctx context.Context, roomID strin
 
 // stubStreamRepo is an in-memory StreamRepository.
 type stubStreamRepo struct {
-	streams map[string]*domain.StreamSession
-	ended   []string
-	created []*domain.StreamSession
+	streams   map[string]*domain.StreamSession
+	ended     []string
+	created   []*domain.StreamSession
+	createErr error
+	endErr    error
+	events    *[]string
 }
 
 func (s *stubStreamRepo) Create(ctx context.Context, st *domain.StreamSession) error {
+	if s.createErr != nil {
+		return s.createErr
+	}
 	if s.streams == nil {
 		s.streams = map[string]*domain.StreamSession{}
 	}
@@ -155,7 +235,16 @@ func (s *stubStreamRepo) SetState(ctx context.Context, id string, state string) 
 }
 
 func (s *stubStreamRepo) End(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.ended = append(s.ended, id)
+	if s.events != nil {
+		*s.events = append(*s.events, "end_stream")
+	}
+	if s.endErr != nil {
+		return s.endErr
+	}
 	if st, ok := s.streams[id]; ok {
 		now := time.Now().UTC()
 		st.EndedAt = &now
@@ -182,15 +271,61 @@ func (s *stubLiveKit) UpdateParticipantMetadata(ctx context.Context, roomName, i
 	return s.metadataErr
 }
 
-// stubIngress is an IngressDeleter fake.
+// stubIngress is an IngressManager fake.
 type stubIngress struct {
+	created   []string
+	createErr error
+	result    *lk.IngressResult
 	deleted   []string
 	deleteErr error
+	events    *[]string
+	onCreate  func()
+	onDelete  func()
+}
+
+func (s *stubIngress) CreateWHIPIngress(ctx context.Context, roomID string) (*lk.IngressResult, error) {
+	s.created = append(s.created, roomID)
+	if s.onCreate != nil {
+		s.onCreate()
+	}
+	if s.createErr != nil {
+		return nil, s.createErr
+	}
+	if s.result != nil {
+		return s.result, nil
+	}
+	return &lk.IngressResult{
+		IngressID:           "ing-" + roomID,
+		StreamKey:           "key-" + roomID,
+		URL:                 "https://whip.test/" + roomID,
+		ParticipantIdentity: lk.StreamIdentityPrefix + roomID,
+	}, nil
 }
 
 func (s *stubIngress) DeleteIngress(ctx context.Context, ingressID string) error {
+	if s.onDelete != nil {
+		s.onDelete()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.deleted = append(s.deleted, ingressID)
+	if s.events != nil {
+		*s.events = append(*s.events, "delete_ingress")
+	}
 	return s.deleteErr
 }
 
 func strPtr(s string) *string { return &s }
+
+// stubStreamEnder is a StreamEnder fake: it records the streams handed to it
+// and returns err without touching any repository.
+type stubStreamEnder struct {
+	calls []*domain.StreamSession
+	err   error
+}
+
+func (s *stubStreamEnder) EndActiveStream(ctx context.Context, stream *domain.StreamSession) error {
+	s.calls = append(s.calls, stream)
+	return s.err
+}

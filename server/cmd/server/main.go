@@ -78,8 +78,8 @@ func main() {
 
 	// Services
 	inviteService := service.NewInviteService(cfg.InviteTokenSecret)
-	roomService := service.NewRoomService(roomRepo, participantRepo, streamRepo, inviteService, roomServiceClient, ingressService, cfg.RoomDefaultTTL, cfg.RoomMaxParticipants)
 	streamService := service.NewStreamService(roomRepo, streamRepo, ingressService, cfg.WHIPBaseURL)
+	roomService := service.NewRoomService(roomRepo, participantRepo, streamRepo, inviteService, roomServiceClient, streamService, cfg.RoomDefaultTTL, cfg.RoomMaxParticipants)
 	messageService := service.NewMessageService(messageRepo, participantRepo, cfg.ChatMaxPerRoom)
 
 	// Router
@@ -103,7 +103,7 @@ func main() {
 
 	// LiveKit webhook — handles ingress_ended events to clean up dead streams
 	webhookKeyProvider := auth.NewSimpleKeyProvider(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret)
-	mux.HandleFunc("POST /api/v1/webhook/livekit", livekitWebhook(streamRepo, roomRepo, webhookKeyProvider))
+	mux.HandleFunc("POST /api/v1/webhook/livekit", livekitWebhook(streamService, webhookKeyProvider))
 
 	// SPA serving: embed built frontend assets
 	distFS, err := fs.Sub(webAssets, "dist")
@@ -184,10 +184,22 @@ func spaHandler(fileServer http.Handler, fsys fs.FS) http.HandlerFunc {
 	}
 }
 
+// streamTerminator is the stream termination surface the LiveKit webhook needs.
+// *service.StreamService satisfies it; the webhook never touches repositories.
+type streamTerminator interface {
+	EndActiveStreamByIngress(ctx context.Context, ingressID string) error
+}
+
+// webhookCleanupTimeout bounds the webhook's persistence cleanup. The
+// ingress_ended handler performs no outbound LiveKit call (the ingress is
+// already gone) and the service's persistence steps run on their own detached
+// bounded context, so this only caps how long the request goroutine waits.
+const webhookCleanupTimeout = 15 * time.Second
+
 // livekitWebhook handles LiveKit webhook events.
 // When an ingress ends unexpectedly (OBS crash, network loss), this cleans up
 // the stream slot so the broadcaster can start a new stream.
-func livekitWebhook(streamRepo *sqlite.StreamRepo, roomRepo *sqlite.RoomRepo, provider *auth.SimpleKeyProvider) http.HandlerFunc {
+func livekitWebhook(streams streamTerminator, provider *auth.SimpleKeyProvider) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Verify webhook signature before processing
 		event, err := webhook.ReceiveWebhookEvent(r, provider)
@@ -209,32 +221,25 @@ func livekitWebhook(streamRepo *sqlite.StreamRepo, roomRepo *sqlite.RoomRepo, pr
 		}
 
 		// Only handle stream-participant identities ("stream:<room_id>")
-		if !strings.HasPrefix(ingress.ParticipantIdentity, "stream:") {
+		if !strings.HasPrefix(ingress.ParticipantIdentity, lk.StreamIdentityPrefix) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		// Detach from the request cancellation but keep a bound, so a dropped
+		// webhook connection cannot abort the persistence cleanup.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), webhookCleanupTimeout)
 		defer cancel()
 
-		// Look up the stream session by ingress ID
-		stream, err := streamRepo.GetByIngressID(ctx, ingress.IngressId)
-		if err != nil {
+		if err := streams.EndActiveStreamByIngress(ctx, ingress.IngressId); err != nil {
 			if !errors.Is(err, domain.ErrStreamNotActive) {
-				slog.Error("webhook: failed to find stream by ingress", "ingress_id", ingress.IngressId, "error", err)
+				slog.Error("webhook: failed to end stream by ingress", "ingress_id", ingress.IngressId, "error", err)
 			}
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 
-		if err := streamRepo.End(ctx, stream.StreamSessionID); err != nil {
-			slog.Error("webhook: failed to end stream", "stream_session_id", stream.StreamSessionID, "error", err)
-		}
-		if err := roomRepo.SetActiveStream(ctx, stream.RoomID, nil); err != nil {
-			slog.Error("webhook: failed to clear active stream", "room_id", stream.RoomID, "error", err)
-		}
-
-		slog.Info("webhook: cleaned up dead stream", "room_id", stream.RoomID, "ingress_id", ingress.IngressId, "stream_session_id", stream.StreamSessionID)
+		slog.Info("webhook: cleaned up dead stream", "ingress_id", ingress.IngressId)
 		w.WriteHeader(http.StatusOK)
 	}
 }

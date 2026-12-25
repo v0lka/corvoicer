@@ -9,7 +9,8 @@ import (
 type RoomRepository interface {
 	Create(ctx context.Context, room *domain.Room) error
 	GetByID(ctx context.Context, roomID string) (*domain.Room, error)
-	SetActiveStream(ctx context.Context, roomID string, streamSessionID *string) error
+	ClaimActiveStream(ctx context.Context, roomID, streamSessionID string) error
+	ClearActiveStream(ctx context.Context, roomID, streamSessionID string) error
 	SetStatus(ctx context.Context, roomID string, status string) error
 	CountActiveParticipants(ctx context.Context, roomID string) (int, error)
 	DeleteExpired(ctx context.Context) (int64, error)
@@ -17,9 +18,17 @@ type RoomRepository interface {
 
 type ParticipantRepository interface {
 	Create(ctx context.Context, p *domain.ParticipantSession) error
+	// CreateIfCapacity atomically inserts p only when the room has fewer than
+	// maxActive active participants (left_at IS NULL); otherwise it returns
+	// domain.ErrRoomFull without inserting.
+	CreateIfCapacity(ctx context.Context, p *domain.ParticipantSession, maxActive int) error
 	GetByID(ctx context.Context, id string) (*domain.ParticipantSession, error)
 	SetLeftAt(ctx context.Context, id string) error
-	ClearLeftAt(ctx context.Context, id string) error
+	// ClearLeftAtIfCapacity atomically reactivates a left participant
+	// (clears left_at) only when the room has fewer than maxActive active
+	// participants; an already-active participant is an idempotent success.
+	// Otherwise it returns domain.ErrRoomFull without reactivating.
+	ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error
 	SetMutedByOwner(ctx context.Context, participantSessionID string, muted bool) error
 	ListActiveByRoom(ctx context.Context, roomID string) ([]domain.ParticipantSession, error)
 }

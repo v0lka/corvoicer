@@ -177,6 +177,67 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	}
 }
 
+// TestMigration002PreservesDataUnderForeignKeys guards the table-rebuild
+// migration (002) on a database that already holds rows and runs with
+// foreign_keys=1: copying into stream_sessions_new, dropping the old table and
+// renaming must keep the rows, and foreign key enforcement must stay active
+// afterwards.
+func TestMigration002PreservesDataUnderForeignKeys(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "upgrade.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	var v1, rest []NamedMigration
+	for _, m := range loadTestMigrations(t) {
+		if m.Version == 1 {
+			v1 = append(v1, m)
+		} else {
+			rest = append(rest, m)
+		}
+	}
+	if err := RunMigrations(db, v1); err != nil {
+		t.Fatalf("RunMigrations(v1): %v", err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, stmt := range []string{
+		`INSERT INTO rooms (room_id, invite_token_hash, status, owner_session_id, created_at, expires_at)
+		 VALUES ('room-1', 'hash-1', 'open', 'owner-1', '` + now + `', '` + now + `')`,
+		`INSERT INTO participant_sessions (participant_session_id, room_id, display_name, role, joined_at)
+		 VALUES ('p1', 'room-1', 'Alice', 'owner', '` + now + `')`,
+		`INSERT INTO stream_sessions (stream_session_id, room_id, participant_session_id, source_kind, source_ref, include_system_audio, state, started_at)
+		 VALUES ('s1', 'room-1', 'p1', 'game', 'ref-1', 0, 'live', '` + now + `')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("seed v1 data: %v", err)
+		}
+	}
+
+	if err := RunMigrations(db, rest); err != nil {
+		t.Fatalf("RunMigrations(v2+): %v", err)
+	}
+
+	stream, err := NewStreamRepo(db).GetByID(context.Background(), "s1")
+	if err != nil {
+		t.Fatalf("GetByID after rebuild: %v", err)
+	}
+	if stream.RoomID != "room-1" || stream.ParticipantSessionID != "p1" || stream.State != "live" {
+		t.Fatalf("rebuilt stream row = %+v, want room-1/p1/live", stream)
+	}
+
+	if err := NewParticipantRepo(db).Create(context.Background(), &domain.ParticipantSession{
+		ParticipantSessionID: "orphan",
+		RoomID:               "missing-room",
+		DisplayName:          "Orphan",
+		Role:                 "member",
+		JoinedAt:             time.Now().UTC(),
+	}); err == nil {
+		t.Fatal("foreign keys must stay enforced after the rebuild migration")
+	}
+}
+
 func TestSchemaIndexes(t *testing.T) {
 	db := openMigratedDB(t)
 

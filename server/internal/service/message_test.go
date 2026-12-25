@@ -43,6 +43,10 @@ func (f *fakeParticipantRepo) Create(ctx context.Context, p *domain.ParticipantS
 	return nil
 }
 
+func (f *fakeParticipantRepo) CreateIfCapacity(ctx context.Context, p *domain.ParticipantSession, maxActive int) error {
+	return nil
+}
+
 func (f *fakeParticipantRepo) GetByID(ctx context.Context, id string) (*domain.ParticipantSession, error) {
 	p, ok := f.byID[id]
 	if !ok {
@@ -51,8 +55,11 @@ func (f *fakeParticipantRepo) GetByID(ctx context.Context, id string) (*domain.P
 	return p, nil
 }
 
-func (f *fakeParticipantRepo) SetLeftAt(ctx context.Context, id string) error   { return nil }
-func (f *fakeParticipantRepo) ClearLeftAt(ctx context.Context, id string) error { return nil }
+func (f *fakeParticipantRepo) SetLeftAt(ctx context.Context, id string) error { return nil }
+
+func (f *fakeParticipantRepo) ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error {
+	return nil
+}
 
 func (f *fakeParticipantRepo) SetMutedByOwner(ctx context.Context, participantSessionID string, muted bool) error {
 	return nil

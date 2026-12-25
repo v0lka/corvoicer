@@ -17,10 +17,11 @@ func NewParticipantRepo(db *sql.DB) *ParticipantRepo {
 	return &ParticipantRepo{db: db}
 }
 
+const insertParticipantSQL = `INSERT INTO participant_sessions (participant_session_id, room_id, display_name, role, muted_by_owner, joined_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`
+
 func (r *ParticipantRepo) Create(ctx context.Context, p *domain.ParticipantSession) error {
-	_, err := r.db.ExecContext(ctx,
-		`INSERT INTO participant_sessions (participant_session_id, room_id, display_name, role, muted_by_owner, joined_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
+	_, err := r.db.ExecContext(ctx, insertParticipantSQL,
 		p.ParticipantSessionID,
 		p.RoomID,
 		p.DisplayName,
@@ -30,6 +31,46 @@ func (r *ParticipantRepo) Create(ctx context.Context, p *domain.ParticipantSessi
 	)
 	if err != nil {
 		return fmt.Errorf("insert participant: %w", err)
+	}
+	return nil
+}
+
+// CreateIfCapacity atomically enforces the room's active-participant cap. The
+// check and the insert run in one transaction that begins with BEGIN IMMEDIATE
+// (DSN _txlock=immediate), so concurrent joiners are serialized on the write
+// lock and cannot both observe the same free slot: the active count
+// (left_at IS NULL) is re-read under the lock, and a room at or above
+// maxActive rolls back with domain.ErrRoomFull and inserts nothing.
+func (r *ParticipantRepo) CreateIfCapacity(ctx context.Context, p *domain.ParticipantSession, maxActive int) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin participant transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var count int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM participant_sessions WHERE room_id = ? AND left_at IS NULL`,
+		p.RoomID).Scan(&count); err != nil {
+		return fmt.Errorf("count active participants: %w", err)
+	}
+	if count >= maxActive {
+		return domain.ErrRoomFull
+	}
+
+	if _, err := tx.ExecContext(ctx, insertParticipantSQL,
+		p.ParticipantSessionID,
+		p.RoomID,
+		p.DisplayName,
+		p.Role,
+		p.MutedByOwner,
+		p.JoinedAt.UTC().Format(time.RFC3339),
+	); err != nil {
+		return fmt.Errorf("insert participant: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit participant: %w", err)
 	}
 	return nil
 }
@@ -82,12 +123,56 @@ func (r *ParticipantRepo) SetLeftAt(ctx context.Context, id string) error {
 	return nil
 }
 
-func (r *ParticipantRepo) ClearLeftAt(ctx context.Context, id string) error {
-	_, err := r.db.ExecContext(ctx,
-		`UPDATE participant_sessions SET left_at = NULL WHERE participant_session_id = ?`,
-		id)
+// ClearLeftAtIfCapacity atomically reactivates a left participant (clears
+// left_at) only when the room has fewer than maxActive active participants.
+// Like CreateIfCapacity it runs in one transaction that begins with BEGIN
+// IMMEDIATE (DSN _txlock=immediate), so concurrent rejoins and joins are
+// serialized on the write lock and cannot push the room past the cap. An
+// already-active participant is an idempotent success without a write; a room
+// at or above maxActive returns domain.ErrRoomFull and leaves left_at
+// unchanged.
+func (r *ParticipantRepo) ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error {
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("begin participant transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var roomID string
+	var leftAt sql.NullString
+	err = tx.QueryRowContext(ctx,
+		`SELECT room_id, left_at FROM participant_sessions WHERE participant_session_id = ?`,
+		id).Scan(&roomID, &leftAt)
+	if err == sql.ErrNoRows {
+		return domain.ErrParticipantNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("load participant: %w", err)
+	}
+
+	// Already active: idempotent rejoin, must not consume capacity twice.
+	if !leftAt.Valid {
+		return nil
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM participant_sessions WHERE room_id = ? AND left_at IS NULL`,
+		roomID).Scan(&count); err != nil {
+		return fmt.Errorf("count active participants: %w", err)
+	}
+	if count >= maxActive {
+		return domain.ErrRoomFull
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE participant_sessions SET left_at = NULL WHERE participant_session_id = ?`,
+		id); err != nil {
 		return fmt.Errorf("clear left_at: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit participant: %w", err)
 	}
 	return nil
 }

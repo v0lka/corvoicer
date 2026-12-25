@@ -43,14 +43,13 @@ The resulting room state is enforced by `TestCreateRoomInitialState` (service su
 POST /api/v1/rooms/join {invite_token, display_name}
   ├─ InviteService.ValidateToken: base64url decode -> HMAC verify -> expiry check -> roomID
   ├─ load room; require status = 'open' and now < expires_at
-  ├─ COUNT active participants (left_at IS NULL) < maxParticipants (16)
-  ├─ INSERT participant_sessions (role 'member')
+  ├─ CreateIfCapacity: BEGIN IMMEDIATE tx -> COUNT active participants (left_at IS NULL); count >= maxParticipants (16) -> rollback + 409 ROOM_FULL; else INSERT participant_sessions (role 'member') -> commit
   └─ if room.active_stream_session_id set, include active_stream {stream_session_id, state}
   ◄── {room_id, participant_session_id, livekit_token, livekit_url, role, muted_by_owner, active_stream?}
 
 POST /api/v1/rooms/rejoin {participant_session_id}
   ├─ load participant; load room; require 'open' and not expired
-  ├─ clear left_at (participant becomes active)
+  ├─ ClearLeftAtIfCapacity: BEGIN IMMEDIATE tx -> already active? idempotent success; else COUNT active participants (left_at IS NULL); count >= maxParticipants (16) -> rollback + 409 ROOM_FULL; else clear left_at -> commit
   └─ include active_stream only when this participant is the broadcaster
 ```
 
@@ -61,18 +60,21 @@ POST /api/v1/rooms/rejoin {participant_session_id}
 ```
 POST /api/v1/rooms/{id}/stream/start {participant_session_id}
   ├─ StreamService.StartStream: require requester == room.owner_session_id (else 403 NOT_OWNER)
-  ├─ require room.active_stream_session_id == NULL (else 409 STREAM_SLOT_OCCUPIED)
-  ├─ IngressService.CreateWHIPIngress(roomID) -> ingress_id, stream_key, url, identity "stream:<room_id>"
-  ├─ INSERT stream_sessions (state 'starting', ingress_id, ingress_participant_identity)
-  ├─ UPDATE rooms SET active_stream_session_id = stream_id   (rollback: delete ingress + end stream)
+  ├─ fast pre-check: room.active_stream_session_id == NULL (else 409 STREAM_SLOT_OCCUPIED)
+  ├─ stream_id = uuid; ClaimActiveStream: UPDATE rooms SET active_stream_session_id = ? WHERE room_id = ? AND active_stream_session_id IS NULL (0 rows -> 409 STREAM_SLOT_OCCUPIED)
+  ├─ IngressService.CreateWHIPIngress(roomID) -> ingress_id, stream_key, url, identity "stream:<room_id>"   (failure: ClearActiveStream on a detached bounded context)
+  ├─ INSERT stream_sessions (state 'starting', ingress_id, ingress_participant_identity)   (failure: delete ingress + ClearActiveStream, both on a detached bounded context)
   └─ whip_url = WHIP_BASE_URL if configured else ingress url
   ◄── {stream_session_id, whip_url, whip_bearer_token, ingress_id, ingress_participant_identity}
 
 POST /api/v1/rooms/{id}/stream/stop {participant_session_id, stream_session_id}
   ├─ require stream.participant_session_id == requester (else 403 NOT_BROADCASTER)
-  ├─ IngressService.DeleteIngress(ingress_id)  (log and continue on failure)
-  ├─ UPDATE stream_sessions SET ended_at=now, state='stopped'
-  └─ UPDATE rooms SET active_stream_session_id = NULL
+  ├─ require stream.room_id == {id} (else 404 STREAM_NOT_FOUND / ErrStreamNotActive)
+  └─ StreamService.EndActiveStream(stream):
+        ├─ IngressService.DeleteIngress(ingress_id)  (log and continue on failure)
+        └─ on a detached bounded context (context.WithoutCancel + timeout):
+              ├─ UPDATE stream_sessions SET ended_at=now, state='stopped'
+              └─ ClearActiveStream(room_id, stream_session_id): UPDATE rooms SET active_stream_session_id = NULL WHERE room_id = ? AND active_stream_session_id = ?  (always attempted, even when streams.End fails)
 ```
 
 ## Flow: Leave and Automatic Stream Termination
@@ -81,19 +83,22 @@ POST /api/v1/rooms/{id}/stream/stop {participant_session_id, stream_session_id}
 POST /api/v1/rooms/{id}/leave {participant_session_id}
   ├─ set participant.left_at = now
   ├─ load room; if active stream broadcaster == leaving participant:
-  │     ├─ delete LiveKit ingress (log failures)
-  │     ├─ end stream session (state 'stopped', ended_at)
-  │     └─ clear rooms.active_stream_session_id
+  │     └─ StreamEnder.EndActiveStream(stream) — RoomService delegates to StreamService:
+  │           delete LiveKit ingress (log failures) -> on a detached bounded context: end stream session (state 'stopped', ended_at) -> ClearActiveStream(room_id, stream_session_id) (always attempted, even when End fails)
   └─ 200 {left:true}
 
 LiveKit webhook POST /api/v1/webhook/livekit
   ├─ webhook.ReceiveWebhookEvent validates signature with LIVEKIT_API_KEY/SECRET
   ├─ ignore all events except ingress_ended
   ├─ match ingress participant identity prefix "stream:"
-  ├─ lookup stream by ingress_id WHERE ended_at IS NULL (ErrStreamNotActive ignored)
-  ├─ end stream session + clear rooms.active_stream_session_id
-  └─ always 200 (avoid LiveKit retries)
+  ├─ StreamService.EndActiveStreamByIngress(ingress_id):
+  │     lookup stream by ingress_id WHERE ended_at IS NULL (ErrStreamNotActive ignored)
+  │     -> persistence termination (no outbound DeleteIngress: the ingress already ended)
+  │     -> on a detached bounded context: end stream session (state 'stopped', ended_at) -> ClearActiveStream(room_id, stream_session_id) (always attempted, even when End fails)
+  └─ no outbound LiveKit call; always 200 (avoid LiveKit retries)
 ```
+
+The termination sequence (delete ingress -> end session -> clear slot) exists only in `StreamService` (`EndActiveStream` / `endStream`); `StopStream`, `LeaveRoom` (through the `StreamEnder` interface) and the webhook (through `EndActiveStreamByIngress`, which skips the outbound `DeleteIngress`) all call it — enforced by `TestEndActiveStreamRunsDeleteEndClearInOrder`, `TestStopStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamByIngressEndsStream`, `TestEndActiveStreamReleasesSlotEvenWhenEndFails`, `TestEndActiveStreamPersistenceSurvivesCancelledCallerContext` and `TestLeaveByBroadcasterDelegatesToStreamEnder` (service suite).
 
 Client-side, `useLiveKitRoom` maps the `stream:<room_id>` participant appearing to `LIVE` and disconnecting to `FAILED` (unless `STOPPING`). Broadcaster-leave cleanup is enforced by `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite).
 
@@ -128,17 +133,21 @@ History: participant ──► Control API ──► SQLite
 
 ## Invariants
 
-- A room has at most one active stream: `rooms.active_stream_session_id` is set only by `StartStream` and cleared by `StopStream`, `LeaveRoom` (broadcaster), or the `ingress_ended` webhook — slot exclusivity enforced by `TestStartStreamRejectsOccupiedSlot`, slot release by `TestStopStreamEndsSessionAndFreesSlot` and `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite).
+- A room has at most one active stream: `rooms.active_stream_session_id` is claimed atomically by `StartStream` (`ClaimActiveStream`) and cleared only when held by the ending stream (`ClearActiveStream`) — always through `StreamService` (`EndActiveStream` for `StopStream` and `LeaveRoom`, `EndActiveStreamByIngress` for the `ingress_ended` webhook) — slot exclusivity enforced by `TestStartStreamRejectsOccupiedSlot` and `TestStartStreamConcurrentSingleWinner` (service suite), conditional release by `TestClearActiveStreamOnlyReleasesOwningStream` (sqlite suite), slot release by `TestStopStreamEndsSessionAndFreesSlot` and `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite).
+- Stream termination is one sequence in `StreamService` (`endStream`: `DeleteIngress` -> `streams.End` -> `rooms.ClearActiveStream`); `StopStream` and `LeaveRoom` (through `StreamEnder`) run the full sequence, while the webhook (`EndActiveStreamByIngress`) skips the outbound `DeleteIngress` because `ingress_ended` means the ingress is already gone. The persistence steps (`streams.End` + `ClearActiveStream`) run on a detached bounded context and the slot is released even when `streams.End` fails — enforced by `TestEndActiveStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamContinuesWhenIngressDeleteFails`, `TestEndActiveStreamReleasesSlotEvenWhenEndFails`, `TestEndActiveStreamPersistenceSurvivesCancelledCallerContext`, `TestStopStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamByIngressEndsStream` and `TestLeaveByBroadcasterDelegatesToStreamEnder` (service suite).
+- Stream start compensations (release the claimed slot on ingress creation failure; delete the ingress and release the slot on stream-row insert failure) run on a detached bounded context, so a cancelled request context cannot leak the slot — enforced by `TestStartStreamIngressFailureReleasesSlot`, `TestStartStreamRowFailureDeletesIngressAndReleasesSlot`, `TestStartStreamIngressFailureReleasesSlotOnDetachedContext` and `TestStartStreamRowFailureCompensatesOnDetachedContext` (service suite).
+- `StopStream` rejects a stream session whose `room_id` differs from the path room with `ErrStreamNotActive` (no side effects) — enforced by `TestStopStreamRejectsForeignRoom` (service suite).
 - Only the room owner can start a stream; only the stream's broadcaster can stop it — enforced by `TestStartStreamRequiresOwner` and `TestStopStreamRequiresBroadcaster` (service suite).
 - The `stream:<room_id>` participant identity is the single client-side signal for stream liveness.
 - The webhook always responds `200`; invalid signatures and unknown events are ignored without side effects.
 - Chat delivery is real-time via LiveKit; persistence via the Control API is best-effort and surfaced as `not_persisted` in the UI.
-- The active-participant count is computed as `COUNT(*) WHERE room_id=? AND left_at IS NULL`.
-- Leaving sets `left_at`; rejoining clears it; the room status and expiry gate both — enforced by `TestJoinRoomRejectsClosedRoom`, `TestJoinRoomRejectsExpiredRoom`, `TestRejoinRoomRejectsClosedAndExpired` (service suite).
+- The active-participant count is computed as `COUNT(*) WHERE room_id=? AND left_at IS NULL`; a room accepts at most 16 active participants, and the count check plus the insert/reactivation are atomic: `CreateIfCapacity` (join) and `ClearLeftAtIfCapacity` (rejoin) each run one `BEGIN IMMEDIATE` transaction, so concurrent joins and rejoins never exceed the cap — enforced by `TestJoinRoomRejectsFullRoom`, `TestRejoinRoomRejectsFullRoom` (service suite), `TestCreateIfCapacityConcurrentLimit`, `TestCreateIfCapacityEnforcesSixteen`, `TestClearLeftAtIfCapacityEnforcesCap` and `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite).
+- Leaving sets `left_at`; rejoining clears it only when the room has a free active slot (already-active rejoin is idempotent); the room status and expiry gate both — enforced by `TestJoinRoomRejectsClosedRoom`, `TestJoinRoomRejectsExpiredRoom`, `TestRejoinRoomRejectsClosedAndExpired`, `TestRejoinRoomRejectsFullRoom`, `TestRejoinRoomReactivatesBelowCapacity` and `TestRejoinRoomIsIdempotentWhenAlreadyActiveAtCap` (service suite).
 
 ## Anti-Patterns
 
 - **Clearing the active stream from more than one place without the others** — stream slot state is owned by `rooms.active_stream_session_id`; every transition must update it atomically with the stream session.
-- **Blocking the return path on the webhook** — the webhook must return 200 quickly; cleanup errors are logged.
+- **Terminating a stream outside `StreamService.EndActiveStream`** — deleting the ingress, ending the session, or clearing the slot in a handler, room service, or the webhook forks the lifecycle; call `EndActiveStream` (in-process) or `EndActiveStreamByIngress` (webhook).
+- **Blocking the return path on the webhook** — the webhook must return 200 quickly; it performs no outbound LiveKit call (the ingress already ended) and cleanup errors are logged.
 - **Relying on client state for authorization** — the UI hides owner controls, but the server re-checks ownership and broadcaster identity.
 - **Optimistic chat without persistence reconciliation** — the `not_persisted` marker must be cleared only after a successful persist call.

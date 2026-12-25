@@ -52,7 +52,7 @@ Validation and error codes per endpoint:
 - `POST /api/v1/auth/validate-admin-token`: constant-time compare against `ADMIN_TOKEN`; `400 INVALID_REQUEST`.
 - `POST /api/v1/rooms`: `owner_display_name` 1–50 UTF-8 runes (`400 INVALID_DISPLAY_NAME`); constant-time admin token compare (`403 INVALID_ADMIN_TOKEN`); `500 CREATE_ROOM_FAILED`, `500 TOKEN_GENERATION_FAILED`.
 - `POST /api/v1/rooms/join`: `display_name` 1–50 UTF-8 runes (`400 INVALID_DISPLAY_NAME`), `400 MISSING_TOKEN`; `401 INVALID_TOKEN`, `410 ROOM_UNAVAILABLE`, `409 ROOM_FULL`, `500 JOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is omitted when the room has no active stream; `muted_by_owner` is `false` on a fresh join.
-- `POST /api/v1/rooms/rejoin`: `400 MISSING_SESSION_ID`; `404 PARTICIPANT_NOT_FOUND`, `404 ROOM_NOT_FOUND`, `410 ROOM_UNAVAILABLE`, `410 ROOM_EXPIRED`, `500 REJOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is present only when the rejoining participant is the active broadcaster.
+- `POST /api/v1/rooms/rejoin`: `400 MISSING_SESSION_ID`; `404 PARTICIPANT_NOT_FOUND`, `404 ROOM_NOT_FOUND`, `410 ROOM_UNAVAILABLE`, `410 ROOM_EXPIRED`, `409 ROOM_FULL`, `500 REJOIN_FAILED`, `500 TOKEN_GENERATION_FAILED`. `active_stream` is present only when the rejoining participant is the active broadcaster.
 - `GET /api/v1/rooms/{room_id}`: no authentication; `400 MISSING_ROOM_ID`, `404 ROOM_NOT_FOUND`, `500 GET_ROOM_FAILED`.
 - `POST /api/v1/rooms/{room_id}/leave`: `400 MISSING_SESSION_ID`, `404 PARTICIPANT_NOT_FOUND`, `500 LEAVE_FAILED`. A broadcaster's leave also deletes the ingress, ends the stream and clears the slot.
 - `POST .../participants/{participant_session_id}/mute`: `400 MISSING_ROOM_ID`, `400 MISSING_PARTICIPANT_ID`, `400 MISSING_REQUESTER_ID`, `403 NOT_OWNER`, `404 ROOM_NOT_FOUND`, `404 PARTICIPANT_NOT_FOUND`, `500 MUTE_FAILED`.
@@ -60,7 +60,7 @@ Validation and error codes per endpoint:
 - `POST .../stream/stop`: `400 MISSING_FIELDS`, `403 NOT_BROADCASTER`, `404 STREAM_NOT_FOUND`, `500 STOP_STREAM_FAILED`.
 - `POST .../messages`: `400 MISSING_FIELDS` (`participant_session_id` or `client_message_id` is missing), `400 INVALID_MESSAGE` (text is empty or longer than 2000 characters), `404 PARTICIPANT_NOT_FOUND` (sender is not an existing, active participant of this room), `500 SEND_FAILED` (also duplicate `client_message_id`).
 - `GET .../messages`: query `limit` (1–100; absent or out-of-range -> 100) and `before` (message ID cursor); newest-first (`created_at DESC`) with `display_name` joined from `participant_sessions`; `500 GET_MESSAGES_FAILED`.
-- `POST /api/v1/webhook/livekit`: signature verified with `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; only `ingress_ended` for a `stream:` identity is processed (ends the stream, clears the slot); always `200`. Not called by the SPA.
+- `POST /api/v1/webhook/livekit`: signature verified with `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; only `ingress_ended` for a `stream:` identity is processed (ends the stream, clears the slot); the handler performs no outbound LiveKit call (the ingress already ended) and always answers `200`. Not called by the SPA.
 
 ### Error Code Catalog
 
@@ -78,7 +78,7 @@ Validation and error codes per endpoint:
 | `INVALID_ADMIN_TOKEN` | 403 | create |
 | `INVALID_TOKEN` | 401 | join |
 | `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` | 410 | join, rejoin |
-| `ROOM_FULL` | 409 | join |
+| `ROOM_FULL` | 409 | join, rejoin |
 | `NOT_OWNER` | 403 | stream start, mute |
 | `NOT_BROADCASTER` | 403 | stream stop |
 | `STREAM_SLOT_OCCUPIED` | 409 | stream start |

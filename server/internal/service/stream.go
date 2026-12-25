@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -12,17 +13,35 @@ import (
 	"github.com/vkochetkov/corvoicer/server/internal/repository"
 )
 
+// cleanupTimeout bounds the detached compensation and persistence steps of the
+// stream lifecycle, so a dead request context or a hung LiveKit call cannot
+// leak the room's stream slot.
+const cleanupTimeout = 5 * time.Second
+
+// detachedCleanupContext returns a cleanup context detached from the caller's
+// cancellation and deadline (context.WithoutCancel) while still bounding the
+// work to cleanupTimeout.
+func detachedCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+}
+
 type StreamService struct {
 	rooms       repository.RoomRepository
 	streams     repository.StreamRepository
-	ingress     *lk.IngressService
+	ingress     IngressManager
 	whipBaseURL string
+}
+
+// IngressManager abstracts the LiveKit ingress lifecycle used by StreamService.
+type IngressManager interface {
+	CreateWHIPIngress(ctx context.Context, roomID string) (*lk.IngressResult, error)
+	DeleteIngress(ctx context.Context, ingressID string) error
 }
 
 func NewStreamService(
 	rooms repository.RoomRepository,
 	streams repository.StreamRepository,
-	ingress *lk.IngressService,
+	ingress IngressManager,
 	whipBaseURL string,
 ) *StreamService {
 	return &StreamService{rooms: rooms, streams: streams, ingress: ingress, whipBaseURL: whipBaseURL}
@@ -47,17 +66,32 @@ func (s *StreamService) StartStream(ctx context.Context, roomID, participantSess
 		return nil, domain.ErrNotOwner
 	}
 
+	// Fast pre-check: reject an obviously occupied slot before any side effect.
 	if room.ActiveStreamSessionID != nil {
 		return nil, domain.ErrStreamSlotOccupied
 	}
 
-	ingressResult, err := s.ingress.CreateWHIPIngress(ctx, roomID)
-	if err != nil {
-		return nil, fmt.Errorf("create ingress: %w", err)
+	streamID := uuid.New().String()
+
+	// Atomically claim the slot. The conditional UPDATE guarantees a single
+	// winner when two starts race for the same room.
+	if err := s.rooms.ClaimActiveStream(ctx, roomID, streamID); err != nil {
+		return nil, err
 	}
 
-	streamID := uuid.New().String()
-	now := time.Now().UTC()
+	ingressResult, err := s.ingress.CreateWHIPIngress(ctx, roomID)
+	if err != nil {
+		// The request context may be dead precisely because the ingress call
+		// failed (client gone); release the claim on a detached context so the
+		// slot cannot leak permanently.
+		cleanupCtx, cancel := detachedCleanupContext(ctx)
+		defer cancel()
+		if clearErr := s.rooms.ClearActiveStream(cleanupCtx, roomID, streamID); clearErr != nil {
+			slog.Error("failed to release stream slot after ingress creation failure",
+				"room_id", roomID, "stream_id", streamID, "error", clearErr)
+		}
+		return nil, fmt.Errorf("create ingress: %w", err)
+	}
 
 	stream := &domain.StreamSession{
 		StreamSessionID:            streamID,
@@ -66,21 +100,23 @@ func (s *StreamService) StartStream(ctx context.Context, roomID, participantSess
 		State:                      "starting",
 		IngressID:                  &ingressResult.IngressID,
 		IngressParticipantIdentity: &ingressResult.ParticipantIdentity,
-		StartedAt:                  now,
+		StartedAt:                  time.Now().UTC(),
 	}
 
 	if err := s.streams.Create(ctx, stream); err != nil {
-		s.ingress.DeleteIngress(ctx, ingressResult.IngressID)
-		return nil, fmt.Errorf("create stream session: %w", err)
-	}
-
-	if err := s.rooms.SetActiveStream(ctx, roomID, &streamID); err != nil {
-		s.ingress.DeleteIngress(ctx, ingressResult.IngressID)
-		if endErr := s.streams.End(ctx, streamID); endErr != nil {
-			slog.Error("failed to clean up orphaned stream row after SetActiveStream failure",
-				"stream_id", streamID, "error", endErr)
+		// Both compensations are best-effort cleanup that must survive a dead
+		// request context: run them on a detached, bounded context.
+		cleanupCtx, cancel := detachedCleanupContext(ctx)
+		defer cancel()
+		if delErr := s.ingress.DeleteIngress(cleanupCtx, ingressResult.IngressID); delErr != nil {
+			slog.Error("failed to delete ingress after stream session create failure",
+				"ingress_id", ingressResult.IngressID, "error", delErr)
 		}
-		return nil, fmt.Errorf("set active stream: %w", err)
+		if clearErr := s.rooms.ClearActiveStream(cleanupCtx, roomID, streamID); clearErr != nil {
+			slog.Error("failed to release stream slot after stream session create failure",
+				"room_id", roomID, "stream_id", streamID, "error", clearErr)
+		}
+		return nil, fmt.Errorf("create stream session: %w", err)
 	}
 
 	// Use configured WHIP base URL if set, otherwise use the one from LiveKit
@@ -108,20 +144,68 @@ func (s *StreamService) StopStream(ctx context.Context, roomID, participantSessi
 		return domain.ErrNotBroadcaster
 	}
 
-	if stream.IngressID != nil {
+	// A stream session belongs to exactly one room; a mismatched room must not
+	// end (or release the slot of) the session.
+	if stream.RoomID != roomID {
+		return domain.ErrStreamNotActive
+	}
+
+	return s.EndActiveStream(ctx, stream)
+}
+
+// EndActiveStream terminates an active stream session. It is the single
+// termination sequence of the stream lifecycle: tear down the LiveKit ingress
+// (logged and continued on failure), end the stream session, then release the
+// room's active-stream slot if it is still held by this stream. StopStream and
+// RoomService.LeaveRoom call it.
+func (s *StreamService) EndActiveStream(ctx context.Context, stream *domain.StreamSession) error {
+	return s.endStream(ctx, stream, true)
+}
+
+// EndActiveStreamByIngress resolves the active stream session for a LiveKit
+// ingress id and terminates it. It is the webhook path: LiveKit sends
+// ingress_ended only after the ingress is gone, so the outbound DeleteIngress
+// is skipped and only the local persistence cleanup runs. A missing session
+// returns domain.ErrStreamNotActive.
+func (s *StreamService) EndActiveStreamByIngress(ctx context.Context, ingressID string) error {
+	stream, err := s.streams.GetByIngressID(ctx, ingressID)
+	if err != nil {
+		return err
+	}
+	return s.endStream(ctx, stream, false)
+}
+
+// endStream is the shared termination sequence. deleteIngress controls whether
+// the outbound LiveKit DeleteIngress call is issued (false on the webhook path,
+// where the ingress has already ended). A failing DeleteIngress is logged and
+// cleanup continues. The persistence steps (streams.End and
+// rooms.ClearActiveStream) run on a detached, bounded context so a dead caller
+// deadline or a slow LiveKit call cannot starve the DB cleanup; the slot is
+// always released even when streams.End fails.
+func (s *StreamService) endStream(ctx context.Context, stream *domain.StreamSession, deleteIngress bool) error {
+	if stream == nil {
+		return nil
+	}
+
+	if deleteIngress && stream.IngressID != nil {
 		if err := s.ingress.DeleteIngress(ctx, *stream.IngressID); err != nil {
-			slog.Error("failed to delete ingress during stream stop", "ingress_id", *stream.IngressID, "error", err)
-			// continue with cleanup to avoid blocking the user
+			slog.Error("failed to delete ingress during stream end", "ingress_id", *stream.IngressID, "error", err)
+			// continue with cleanup to avoid blocking the caller
 		}
 	}
 
-	if err := s.streams.End(ctx, streamSessionID); err != nil {
-		return fmt.Errorf("end stream: %w", err)
+	dbCtx, cancel := detachedCleanupContext(ctx)
+	defer cancel()
+
+	var errs []error
+	if err := s.streams.End(dbCtx, stream.StreamSessionID); err != nil {
+		errs = append(errs, fmt.Errorf("end stream: %w", err))
+	}
+	// Always attempt the slot release: a failed End must not leave the room
+	// stuck at 409 STREAM_SLOT_OCCUPIED.
+	if err := s.rooms.ClearActiveStream(dbCtx, stream.RoomID, stream.StreamSessionID); err != nil {
+		errs = append(errs, fmt.Errorf("clear active stream: %w", err))
 	}
 
-	if err := s.rooms.SetActiveStream(ctx, roomID, nil); err != nil {
-		return fmt.Errorf("clear active stream: %w", err)
-	}
-
-	return nil
+	return errors.Join(errs...)
 }

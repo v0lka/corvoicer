@@ -34,12 +34,27 @@ func (m *memRoomRepo) GetByID(ctx context.Context, roomID string) (*domain.Room,
 	return r, nil
 }
 
-func (m *memRoomRepo) SetActiveStream(ctx context.Context, roomID string, streamSessionID *string) error {
+func (m *memRoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID string) error {
 	r, ok := m.rooms[roomID]
 	if !ok {
 		return domain.ErrRoomNotFound
 	}
-	r.ActiveStreamSessionID = streamSessionID
+	if r.ActiveStreamSessionID != nil {
+		return domain.ErrStreamSlotOccupied
+	}
+	id := streamSessionID
+	r.ActiveStreamSessionID = &id
+	return nil
+}
+
+func (m *memRoomRepo) ClearActiveStream(ctx context.Context, roomID, streamSessionID string) error {
+	r, ok := m.rooms[roomID]
+	if !ok {
+		return domain.ErrRoomNotFound
+	}
+	if r.ActiveStreamSessionID != nil && *r.ActiveStreamSessionID == streamSessionID {
+		r.ActiveStreamSessionID = nil
+	}
 	return nil
 }
 
@@ -67,6 +82,19 @@ func (m *memParticipantRepo) Create(ctx context.Context, p *domain.ParticipantSe
 	return nil
 }
 
+func (m *memParticipantRepo) CreateIfCapacity(ctx context.Context, p *domain.ParticipantSession, maxActive int) error {
+	active := 0
+	for _, existing := range m.byID {
+		if existing.RoomID == p.RoomID && existing.LeftAt == nil {
+			active++
+		}
+	}
+	if active >= maxActive {
+		return domain.ErrRoomFull
+	}
+	return m.Create(ctx, p)
+}
+
 func (m *memParticipantRepo) GetByID(ctx context.Context, id string) (*domain.ParticipantSession, error) {
 	p, ok := m.byID[id]
 	if !ok {
@@ -77,7 +105,26 @@ func (m *memParticipantRepo) GetByID(ctx context.Context, id string) (*domain.Pa
 
 func (m *memParticipantRepo) SetLeftAt(ctx context.Context, id string) error { return nil }
 
-func (m *memParticipantRepo) ClearLeftAt(ctx context.Context, id string) error { return nil }
+func (m *memParticipantRepo) ClearLeftAtIfCapacity(ctx context.Context, id string, maxActive int) error {
+	p, ok := m.byID[id]
+	if !ok {
+		return domain.ErrParticipantNotFound
+	}
+	if p.LeftAt == nil {
+		return nil
+	}
+	active := 0
+	for _, existing := range m.byID {
+		if existing.RoomID == p.RoomID && existing.LeftAt == nil {
+			active++
+		}
+	}
+	if active >= maxActive {
+		return domain.ErrRoomFull
+	}
+	p.LeftAt = nil
+	return nil
+}
 
 func (m *memParticipantRepo) SetMutedByOwner(ctx context.Context, participantSessionID string, muted bool) error {
 	return nil
@@ -123,13 +170,14 @@ const (
 func newTestRoomHandler() *RoomHandler {
 	rooms := &memRoomRepo{rooms: map[string]*domain.Room{}}
 	participants := &memParticipantRepo{byID: map[string]*domain.ParticipantSession{}}
+	streams := &memStreamRepo{}
 	svc := service.NewRoomService(
 		rooms,
 		participants,
-		&memStreamRepo{},
+		streams,
 		service.NewInviteService(testInviteKey),
 		nil,
-		nil,
+		service.NewStreamService(rooms, streams, nil, ""),
 		time.Hour,
 		16,
 	)
@@ -273,5 +321,61 @@ func TestDisplayNameEmptyRejected(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || roomErrorCode(rec) != "INVALID_DISPLAY_NAME" {
 		t.Fatalf("join with empty display_name: want 400 INVALID_DISPLAY_NAME, got %d %q",
 			rec.Code, roomErrorCode(rec))
+	}
+}
+
+// TestRejoinRoomFullRoomReturns409 guards that a capacity-rejected rejoin is
+// mapped to 409 ROOM_FULL, matching the join endpoint.
+func TestRejoinRoomFullRoomReturns409(t *testing.T) {
+	room := &domain.Room{
+		RoomID:         "room-1",
+		Status:         "open",
+		OwnerSessionID: "owner-1",
+		CreatedAt:      time.Now().UTC(),
+		ExpiresAt:      time.Now().UTC().Add(time.Hour),
+	}
+	leftAt := time.Now().UTC()
+	participants := &memParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"p-left": {
+			ParticipantSessionID: "p-left",
+			RoomID:               "room-1",
+			DisplayName:          "Left",
+			Role:                 "member",
+			JoinedAt:             time.Now().UTC().Add(-time.Hour),
+			LeftAt:               &leftAt,
+		},
+	}}
+	for i := 0; i < 16; i++ {
+		id := "p-" + string(rune('a'+i))
+		participants.byID[id] = &domain.ParticipantSession{
+			ParticipantSessionID: id,
+			RoomID:               "room-1",
+			DisplayName:          "Member",
+			Role:                 "member",
+			JoinedAt:             time.Now().UTC(),
+		}
+	}
+	rooms := &memRoomRepo{rooms: map[string]*domain.Room{"room-1": room}}
+	streams := &memStreamRepo{}
+	svc := service.NewRoomService(
+		rooms,
+		participants,
+		streams,
+		service.NewInviteService(testInviteKey),
+		nil,
+		service.NewStreamService(rooms, streams, nil, ""),
+		time.Hour,
+		16,
+	)
+	mux := newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminToken))
+
+	rec := postJSON(t, mux, "/api/v1/rooms/rejoin", map[string]string{
+		"participant_session_id": "p-left",
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("rejoin at cap: want status %d, got %d (body: %s)", http.StatusConflict, rec.Code, rec.Body.String())
+	}
+	if code := roomErrorCode(rec); code != "ROOM_FULL" {
+		t.Fatalf("rejoin at cap: want code ROOM_FULL, got %q", code)
 	}
 }

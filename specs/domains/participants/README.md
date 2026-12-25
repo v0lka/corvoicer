@@ -9,7 +9,7 @@ The Participants domain manages participant sessions within a room: who joined, 
 - `server/internal/domain/participant.go` — `ParticipantSession` entity
 - `server/internal/service/room.go` — session creation (join), clearing `left_at` (rejoin), setting `left_at` (leave), `MuteParticipant`
 - `server/internal/api/handlers/rooms.go` — join / rejoin / leave / mute handlers
-- `server/internal/repository/sqlite/participants.go` — participant SQL
+- `server/internal/repository/sqlite/participants.go` — participant SQL; atomic capacity-checked join insert (`CreateIfCapacity`) and rejoin reactivation (`ClearLeftAtIfCapacity`)
 - `server/internal/livekit/roomservice.go` — LiveKit mute + metadata update
 - `web/src/stores/participantStore.ts` — client participant list state
 - `web/src/hooks/useLiveKitRoom.ts` — LiveKit participant events, metadata, speaking, sounds
@@ -23,9 +23,13 @@ The Participants domain manages participant sessions within a room: who joined, 
 
 ```
 Create room -> INSERT participant_sessions(role='owner', left_at=NULL)
-Join        -> INSERT participant_sessions(role='member', left_at=NULL, muted_by_owner=0)
+Join        -> CreateIfCapacity: one BEGIN IMMEDIATE transaction checks active
+               count < maxParticipants, then INSERT participant_sessions(
+               role='member', left_at=NULL, muted_by_owner=0), else ErrRoomFull
               -> LiveKit token identity = participant_session_id, name = display_name
-Rejoin      -> clear left_at (participant is active again)
+Rejoin      -> ClearLeftAtIfCapacity: one BEGIN IMMEDIATE transaction; already
+               active -> idempotent success; else active count <
+               maxParticipants -> clear left_at, else ErrRoomFull
 Leave       -> set left_at = now
 ```
 
@@ -42,7 +46,7 @@ Participant list is sorted local-first, then alphabetically by display name.
 
 - `participant_session_id` is the participant's identity in LiveKit and the credential for rejoin, leave, stream and chat calls.
 - A participant has exactly one role, `owner` or `member`; only the creator is `owner` — `TestCreateRoomInitialState` (service suite).
-- A participant is active while `left_at IS NULL`; room capacity counts only active participants — `TestJoinRoomRejectsFullRoom` (service suite).
+- A participant is active while `left_at IS NULL`; room capacity counts only active participants and is enforced atomically with the join insert by `ParticipantRepository.CreateIfCapacity` and with rejoin reactivation by `ParticipantRepository.ClearLeftAtIfCapacity` — `TestJoinRoomRejectsFullRoom`, `TestRejoinRoomRejectsFullRoom` (service suite), `TestCreateIfCapacityConcurrentLimit`, `TestClearLeftAtIfCapacityEnforcesCap`, `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite).
 - Display names are 1–50 UTF-8 runes, validated at create/join before any service call — `TestCreateRoomDisplayNameLengthCountsRunes`, `TestJoinRoomDisplayNameLengthCountsRunes` (handlers suite).
 - `muted_by_owner` is persisted (`participant_sessions.muted_by_owner`, default 0 — `TestMutedByOwnerDefaultsToZero`, sqlite suite) and mirrored into LiveKit participant metadata — `TestMuteMirrorsMetadata` (service suite).
 - The `stream:<room_id>` participant is an ingress identity, not a user participant.

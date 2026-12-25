@@ -8,9 +8,9 @@ The service layer depends on repository interfaces in `server/internal/repositor
 
 | Interface | Package | Consumed By | Purpose |
 | --- | --- | --- | --- |
-| `RoomRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, `CleanupRunner` | Rooms CRUD, active stream slot, participant count, expiry deletion |
-| `ParticipantRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `MessageService` | Participant sessions, `left_at`, `muted_by_owner`, active listing |
-| `StreamRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, webhook | Stream sessions, lookup by ID/ingress, state, end |
+| `RoomRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService`, `CleanupRunner` | Rooms CRUD, atomic active-stream slot claim and conditional clear, participant count, expiry deletion |
+| `ParticipantRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `MessageService` | Participant sessions, `left_at`, `muted_by_owner`, active listing, atomic capacity-checked join insert (`CreateIfCapacity`) and rejoin reactivation (`ClearLeftAtIfCapacity`) |
+| `StreamRepository` | `server/internal/repository/interfaces.go` | `RoomService`, `StreamService` | Stream sessions, lookup by ID/ingress, state, end |
 | `MessageRepository` | `server/internal/repository/interfaces.go` | `MessageService`, `CleanupRunner` | Messages create/list/count/trim/expire |
 
 Method signatures are defined by `server/internal/repository/interfaces.go` (the
@@ -18,7 +18,7 @@ compiler enforces them).
 
 ## Initialization
 
-1. `sqlite.Open(cfg.DatabasePath)` — DSN `file:<path>?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on&_synchronous=NORMAL`, `SetMaxOpenConns(1)`, `SetMaxIdleConns(1)`, ping.
+1. `sqlite.Open(cfg.DatabasePath)` — DSN `file:<path>?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate`, `SetMaxOpenConns(1)`, `SetMaxIdleConns(1)`, ping. Pragmas travel only through the driver's `_pragma=name(value)` parameter (`modernc.org/sqlite` ignores mattn-style `_journal_mode`/`_busy_timeout` keys), so each connection runs with WAL, `busy_timeout=5000`, `foreign_keys=1` and `synchronous=NORMAL` — enforced by `TestOpenAppliesPragmas` (sqlite suite). `_txlock=immediate` makes every `BeginTx` issue `BEGIN IMMEDIATE`, taking the write lock at transaction start.
 2. `sqlite.RunMigrations(db, migrations)` — creates `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT DEFAULT datetime('now'))`, applies each unapplied migration in a transaction, records its version. Statements are split on `;`-terminated lines; `--` comment lines and blanks are skipped. Re-running is a no-op — enforced by `TestMigrationsAreIdempotent` (sqlite suite).
 3. Repositories are constructed: `NewRoomRepo`, `NewParticipantRepo`, `NewStreamRepo`, `NewMessageRepo`.
 4. `CleanupRunner` starts a goroutine ticking every `5m` calling `RunOnce(ctx, retentionDays)`.
@@ -42,7 +42,9 @@ and the applied migration versions by `TestMigrationsRecorded` (sqlite suite).
 Tables: `rooms`, `participant_sessions`, `stream_sessions`, `chat_messages`,
 `schema_migrations`. Key constraints: `UNIQUE(room_id, client_message_id)` on
 `chat_messages`, `CHECK(status IN ('open','closed'))`,
-`CHECK(role IN ('owner','member'))`, `ON DELETE CASCADE` from `rooms`.
+`CHECK(role IN ('owner','member'))`, `ON DELETE CASCADE` from `rooms` (active
+because `foreign_keys=1`, so deleting a room removes its participants, streams
+and messages — enforced by `TestForeignKeysEnforced`, sqlite suite).
 
 ### Conversions
 
@@ -50,7 +52,10 @@ Tables: `rooms`, `participant_sessions`, `stream_sessions`, `chat_messages`,
 - Nullable columns via `sql.NullString` -> pointer fields (`*time.Time`, `*string`).
 - `muted_by_owner` stored as INTEGER, exposed as `bool`, default `0` — enforced by `TestMutedByOwnerDefaultsToZero` (sqlite suite).
 - `ListByRoom` joins `participant_sessions` to populate `ChatMessage.DisplayName` (not stored on the message row) and returns newest-first; `before` uses the `created_at` of the cursor message.
-- `End` sets `ended_at = now` and `state = 'stopped'`; active lookups use `ended_at IS NULL` (`GetByIngressID`, `GetActiveByRoom`).
+- `End` sets `ended_at = now` and `state = 'stopped'`; active lookups use `ended_at IS NULL` (`GetByIngressID`, `GetActiveByRoom`). `GetByIngressID` backs `StreamService.EndActiveStreamByIngress`, the webhook's path into the termination sequence.
+- The active stream slot is mutated only via `ClaimActiveStream` (`UPDATE rooms SET active_stream_session_id = ? WHERE room_id = ? AND active_stream_session_id IS NULL`) and `ClearActiveStream` (`UPDATE rooms SET active_stream_session_id = NULL WHERE room_id = ? AND active_stream_session_id = ?`); a zero row count on claim returns `domain.ErrStreamSlotOccupied` — enforced by `TestClaimActiveStreamIsExclusive` and `TestClearActiveStreamOnlyReleasesOwningStream` (sqlite suite).
+- `CreateIfCapacity(p, maxActive)` runs one IMMEDIATE transaction: `SELECT COUNT(*) FROM participant_sessions WHERE room_id = ? AND left_at IS NULL`; `count >= maxActive` rolls back with `domain.ErrRoomFull` and inserts nothing; otherwise it inserts the row and commits. Active rows only (`left_at IS NULL`) count toward the cap; rows of other rooms do not — enforced by `TestCreateIfCapacityConcurrentLimit`, `TestCreateIfCapacityEnforcesSixteen`, `TestCreateIfCapacityIgnoresLeftParticipants` and `TestCreateIfCapacityScopedToRoom` (sqlite suite).
+- `ClearLeftAtIfCapacity(id, maxActive)` runs one IMMEDIATE transaction: loads the participant (missing -> `domain.ErrParticipantNotFound`); an already-active participant (`left_at IS NULL`) is an idempotent success; otherwise it counts active rows of the participant's room and clears `left_at` only when `count < maxActive`, else rolls back with `domain.ErrRoomFull` — enforced by `TestClearLeftAtIfCapacityReactivatesBelowCap`, `TestClearLeftAtIfCapacityEnforcesCap`, `TestClearLeftAtIfCapacityIdempotentWhenActive`, `TestClearLeftAtIfCapacityUnknownParticipant` and `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite).
 - `DeleteOlderThan(roomID, maxCount)` keeps the newest `maxCount` messages and deletes the rest.
 - `DeleteExpired` (rooms) deletes `expires_at < now AND status='open'`; (messages) deletes `created_at < now - retentionDays`.
 
@@ -61,6 +66,9 @@ Tables: `rooms`, `participant_sessions`, `stream_sessions`, `chat_messages`,
 | No row on room lookup | `domain.ErrRoomNotFound` |
 | No row on participant lookup | `domain.ErrParticipantNotFound` |
 | No row on stream lookup | `domain.ErrStreamNotActive` |
+| Claim active stream when the slot is occupied | `domain.ErrStreamSlotOccupied` — enforced by `TestClaimActiveStreamIsExclusive` (sqlite suite) |
+| `CreateIfCapacity` when the room already has `maxActive` active participants | `domain.ErrRoomFull` — enforced by `TestCreateIfCapacityEnforcesSixteen` (sqlite suite) |
+| `ClearLeftAtIfCapacity` when the room already has `maxActive` active participants | `domain.ErrRoomFull` — enforced by `TestClearLeftAtIfCapacityEnforcesCap` (sqlite suite) |
 | Duplicate `(room_id, client_message_id)` | `domain.ErrMessageDuplicate` — enforced by `TestChatMessageUniquePerRoom` (sqlite suite) |
 | Other SQL error | wrapped with `fmt.Errorf("<query>: %w", err)` |
 

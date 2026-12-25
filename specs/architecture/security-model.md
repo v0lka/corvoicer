@@ -31,13 +31,13 @@ Corvoicer is invite-only and has no user accounts. Every authorization decision 
 | Create a room | `admin_token` in request body | `crypto/subtle.ConstantTimeCompare` against `ADMIN_TOKEN` (>= 8 chars) |
 | Validate admin token (UI unlock) | `admin_token` in request body | same constant-time compare; returns `{valid}` |
 | Join a room | `invite_token` | HMAC-SHA256 + embedded expiry + room open/not expired + capacity |
-| Rejoin / leave / chat post | `participant_session_id` (UUID, bearer-equivalent) | existence; chat post also requires an active participant of that room; rejoin also checks room open/not expired |
+| Rejoin / leave / chat post | `participant_session_id` (UUID, bearer-equivalent) | existence; chat post also requires an active participant of that room; rejoin also checks room open/not expired and active-participant capacity |
 | Start a stream | `participant_session_id` | requester equals `rooms.owner_session_id` |
 | Stop a stream | `participant_session_id` + `stream_session_id` | requester equals `stream_sessions.participant_session_id` |
 | Mute a participant | `participant_session_id` (requester) | requester equals `rooms.owner_session_id`; target in same room and active |
 | Connect to LiveKit | LiveKit JWT | minted by server with `VideoGrant{RoomJoin, Room}`; valid 1 hour |
 
-Every check in that table is enforced server-side: `TestJoinRoomRejects*`, `TestSendMessageRejectsParticipantFromOtherRoom`, `TestSendMessageRejectsInactiveParticipant`, `TestRejoinRoomRejectsClosedAndExpired`, `TestStartStreamRequiresOwner`, `TestStopStreamRequiresBroadcaster`, `TestMuteRequiresOwner`, `TestMuteRejectsTargetInOtherRoom`, `TestMuteRejectsInactiveTarget` (service suite).
+Every check in that table is enforced server-side: `TestJoinRoomRejects*`, `TestSendMessageRejectsParticipantFromOtherRoom`, `TestSendMessageRejectsInactiveParticipant`, `TestRejoinRoomRejectsClosedAndExpired`, `TestRejoinRoomRejectsFullRoom`, `TestStartStreamRequiresOwner`, `TestStopStreamRequiresBroadcaster`, `TestMuteRequiresOwner`, `TestMuteRejectsTargetInOtherRoom`, `TestMuteRejectsInactiveTarget` (service suite).
 
 Roles are `owner` and `member` (`participant_sessions.role`). The creator is `owner`; everyone joining by invite is `member`. "Broadcaster" is not a stored role — it is derived from the active stream's `participant_session_id`.
 

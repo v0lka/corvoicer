@@ -13,7 +13,7 @@ The Rooms domain owns the room lifecycle: admin-gated creation, invite-based joi
 - `server/internal/domain/participant.go` — `ParticipantSession` entity
 - `server/internal/domain/errors.go` — sentinel errors (`ErrRoomNotFound`, `ErrRoomClosed`, `ErrRoomExpired`, `ErrRoomFull`, `ErrInvalidInviteToken`, `ErrNotOwner`)
 - `server/internal/repository/sqlite/rooms.go` — room SQL; active participant count; expiry deletion
-- `server/internal/repository/sqlite/participants.go` — participant session SQL
+- `server/internal/repository/sqlite/participants.go` — participant session SQL; atomic capacity-checked join insert (`CreateIfCapacity`) and rejoin reactivation (`ClearLeftAtIfCapacity`)
 - `server/internal/config/config.go` — `RoomDefaultTTL`, `RoomMaxParticipants`
 - `web/src/hooks/useSessionActions.ts` — create / join / leave orchestration; `web/src/hooks/useSessionRestore.ts` — session restore
 - `web/src/components/LandingScreen.tsx` — create / join / admin screen and create/join error display
@@ -41,15 +41,18 @@ Join (invite):
   JoinRoom(invite_token, display_name)
     -> validate HMAC + expiry -> roomId
     -> room must be status 'open' and now < expires_at
-    -> active participants (left_at IS NULL) < maxParticipants
-    -> INSERT participant_sessions(role=member)
+    -> CreateIfCapacity(participant, maxParticipants): one BEGIN IMMEDIATE
+       transaction, active participants (left_at IS NULL) < maxParticipants
+       -> INSERT participant_sessions(role=member), else ErrRoomFull
     <- {room_id, participant_session_id, livekit_token, livekit_url, role,
         muted_by_owner, active_stream?}
 
 Rejoin (page reload / session restore):
   RejoinRoom(participant_session_id)
     -> participant exists; room 'open' and not expired
-    -> clear left_at (participant active again)
+    -> ClearLeftAtIfCapacity(participant, maxParticipants): one BEGIN IMMEDIATE
+       transaction; already active -> idempotent success; else active count
+       (left_at IS NULL) < maxParticipants -> clear left_at, else ErrRoomFull
     <- {..., display_name, muted_by_owner, active_stream? (only if broadcaster)}
 
 Leave:
@@ -79,10 +82,10 @@ Explicit leave (`web/src/hooks/useSessionActions.ts`, `handleLeave`): when the u
 - A newly created room has `status = 'open'`, `active_stream_session_id = NULL`, and `expires_at = created_at + ROOM_DEFAULT_TTL`; the creator is recorded as the `owner` participant — enforced by `TestCreateRoomInitialState` (service suite).
 - All invite joiners are `member`.
 - A room is joinable and rejoignable only while `status = 'open'` and `now < expires_at` — enforced by `TestJoinRoomRejectsClosedRoom`, `TestJoinRoomRejectsExpiredRoom` and `TestRejoinRoomRejectsClosedAndExpired` (service suite).
-- Active participant count is `COUNT(*) WHERE room_id=? AND left_at IS NULL`; a room accepts at most 16 active participants — capacity enforced by `TestJoinRoomRejectsFullRoom` (service suite) and the cap by `TestConfigConstants` (config suite).
+- Active participant count is `COUNT(*) WHERE room_id=? AND left_at IS NULL`; a room accepts at most 16 active participants, and the count check plus the insert/reactivation are atomic: `ParticipantRepository.CreateIfCapacity` (join) and `ParticipantRepository.ClearLeftAtIfCapacity` (rejoin) each run one `BEGIN IMMEDIATE` transaction, so concurrent joins and rejoins never exceed the cap — enforced by `TestJoinRoomRejectsFullRoom`, `TestRejoinRoomRejectsFullRoom` (service suite), `TestCreateIfCapacityConcurrentLimit`, `TestCreateIfCapacityEnforcesSixteen`, `TestClearLeftAtIfCapacityEnforcesCap`, `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite), and the cap by `TestConfigConstants` (config suite).
 - Only the SHA-256 hash of the invite token is stored; the raw token is returned once at creation — enforced by `TestHashTokenIsSHA256OfToken` (service suite).
 - `GET /api/v1/rooms/{room_id}` exposes room metadata without authentication.
-- Leaving marks `left_at`; rejoining clears it; both are idempotent with respect to the room's active stream slot.
+- Leaving marks `left_at`; rejoining clears it only when the room has a free active slot (an already-active rejoin is idempotent, a full room returns `ErrRoomFull`); both are idempotent with respect to the room's active stream slot — enforced by `TestRejoinRoomRejectsFullRoom`, `TestRejoinRoomReactivatesBelowCapacity` and `TestRejoinRoomIsIdempotentWhenAlreadyActiveAtCap` (service suite).
 - When the leaving participant is the active broadcaster, leaving also deletes the ingress and frees the stream slot — enforced by `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite).
 
 ## Configuration

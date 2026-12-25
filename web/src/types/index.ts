@@ -1,6 +1,11 @@
 export type RoomState = 'NOT_CONNECTED' | 'CONNECTING' | 'CONNECTED' | 'DISCONNECTED'
 export type StreamState = 'IDLE' | 'PROVISIONING' | 'AWAITING_STREAM' | 'LIVE' | 'STOPPING' | 'FAILED'
 
+// STREAM_IDENTITY_PREFIX prefixes the LiveKit participant identity of the
+// stream ingress participant; the full identity is the prefix + room ID. It
+// mirrors livekit.StreamIdentityPrefix on the server.
+export const STREAM_IDENTITY_PREFIX = 'stream:'
+
 export interface WhipInfo {
   whip_url: string
   whip_bearer_token: string

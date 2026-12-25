@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { StreamState } from '../../types'
+import { STREAM_IDENTITY_PREFIX, type StreamState } from '../../types'
 import { api } from '../../services/api'
 import { loadSessionFromStorage, useRoomStore } from '../../stores/roomStore'
 import { useStreamStore } from '../../stores/streamStore'
@@ -18,7 +18,7 @@ const startStreamResult = {
   whip_url: 'https://whip.example/1',
   whip_bearer_token: 'token-1',
   ingress_id: 'ingress-1',
-  ingress_participant_identity: 'stream:room-1',
+  ingress_participant_identity: `${STREAM_IDENTITY_PREFIX}room-1`,
 }
 
 beforeEach(() => {

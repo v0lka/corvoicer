@@ -41,12 +41,36 @@ func (r *RoomRepo) GetByID(ctx context.Context, roomID string) (*domain.Room, er
 		 FROM rooms WHERE room_id = ?`, roomID))
 }
 
-func (r *RoomRepo) SetActiveStream(ctx context.Context, roomID string, streamSessionID *string) error {
-	_, err := r.db.ExecContext(ctx,
-		`UPDATE rooms SET active_stream_session_id = ? WHERE room_id = ?`,
+// ClaimActiveStream atomically occupies the room's single stream slot. The
+// conditional UPDATE guarantees at most one caller wins a concurrent race: a
+// zero row count means the slot was already occupied and ErrStreamSlotOccupied
+// is returned.
+func (r *RoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID string) error {
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE rooms SET active_stream_session_id = ? WHERE room_id = ? AND active_stream_session_id IS NULL`,
 		streamSessionID, roomID)
 	if err != nil {
-		return fmt.Errorf("set active stream: %w", err)
+		return fmt.Errorf("claim active stream: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("claim active stream rows affected: %w", err)
+	}
+	if affected == 0 {
+		return domain.ErrStreamSlotOccupied
+	}
+	return nil
+}
+
+// ClearActiveStream releases the room's stream slot only when it is still held
+// by streamSessionID, so a newer stream that already claimed the slot is never
+// clobbered by a stale cleanup.
+func (r *RoomRepo) ClearActiveStream(ctx context.Context, roomID, streamSessionID string) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE rooms SET active_stream_session_id = NULL WHERE room_id = ? AND active_stream_session_id = ?`,
+		roomID, streamSessionID)
+	if err != nil {
+		return fmt.Errorf("clear active stream: %w", err)
 	}
 	return nil
 }

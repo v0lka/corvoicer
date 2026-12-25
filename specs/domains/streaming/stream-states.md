@@ -63,14 +63,14 @@ stream_sessions.state: "starting"  --End()-->  "stopped"
                                             (also sets ended_at)
 ```
 
-- `StartStream` inserts `state = 'starting'` with `ingress_id` and `ingress_participant_identity = stream:<room_id>`.
-- `End` (called by Stop, broadcaster Leave, and webhook) sets `ended_at = now` and `state = 'stopped'` — the stop path is enforced by `TestStopStreamEndsSessionAndFreesSlot` (service suite).
+- `StartStream` claims the room slot (`ClaimActiveStream`) before creating the ingress, then inserts `state = 'starting'` with `ingress_id` and `ingress_participant_identity = stream:<room_id>`.
+- `End` (called by Stop, broadcaster Leave, and webhook) sets `ended_at = now` and `state = 'stopped'` — the stop path is enforced by `TestStopStreamEndsSessionAndFreesSlot` (service suite); on the webhook path no outbound `DeleteIngress` is issued (the ingress already ended) and the persistence steps run on a detached bounded context.
 - Active-stream detection is by `ended_at IS NULL` (repository `GetActiveByRoom`, `GetByIngressID`).
 - On join/rejoin the server returns `active_stream {stream_session_id, state}`; the client maps `starting|active` to `LIVE`, otherwise `IDLE`.
 
 ## Error Handling
 
-- Start failures set `streamStore.error` and state `FAILED`; server error codes include `409 STREAM_SLOT_OCCUPIED`, `403 NOT_OWNER`, `404 ROOM_NOT_FOUND`, `500 START_STREAM_FAILED` — the two authorization/slot guards are enforced by `TestStartStreamRequiresOwner`, `TestStartStreamRejectsOccupiedSlot`, `TestStartStreamRequiresExistingRoom` (service suite).
+- Start failures set `streamStore.error` and state `FAILED`; server error codes include `409 STREAM_SLOT_OCCUPIED`, `403 NOT_OWNER`, `404 ROOM_NOT_FOUND`, `500 START_STREAM_FAILED` — the two authorization/slot guards are enforced by `TestStartStreamRequiresOwner`, `TestStartStreamRejectsOccupiedSlot`, `TestStartStreamRequiresExistingRoom` (service suite). A lost concurrent slot race maps to `ErrStreamSlotOccupied` (`409 STREAM_SLOT_OCCUPIED`) — `TestStartStreamConcurrentSingleWinner` (service suite) — and an ingress creation failure releases the claimed slot on a detached bounded context — `TestStartStreamIngressFailureReleasesSlot`, `TestStartStreamIngressFailureReleasesSlotOnDetachedContext` (service suite).
 - Stop failures are logged client-side; `resetStream()` still returns UI to `IDLE`.
 - If the ingress participant disappears while the stream was `LIVE`/`AWAITING_STREAM` and state is not `STOPPING`, the client enters `FAILED`; the server slot is reclaimed by the webhook or by the broadcaster leaving.
 - Client `stream_state` restoration is derived from the server `active_stream.state` on rejoin.
@@ -82,7 +82,7 @@ stream_sessions.state: "starting"  --End()-->  "stopped"
 - `streamStore.error` survives every transition except `IDLE` and `PROVISIONING`, which clear it.
 - Viewers never enter `PROVISIONING`/`STOPPING`; they move `IDLE <-> LIVE <-> FAILED`. On explicit leave, only the owner (broadcaster) sets `STOPPING` and calls `stopStream` before `leaveRoom`; viewers only call `leaveRoom`.
 - The server is authoritative for slot occupancy (`rooms.active_stream_session_id`); the client state is a projection — slot release on stop enforced by `TestStopStreamEndsSessionAndFreesSlot`, on broadcaster leave by `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite).
-- A stream session row is created only after the ingress exists, and the ingress is deleted if the row or slot update fails.
+- A stream session row is created only after the slot is claimed and the ingress exists; the slot is released if ingress creation fails, and the ingress is deleted and the slot released if the row insert fails. Both compensations run on a detached bounded context so a cancelled request cannot leak the slot.
 
 ## Related Specs
 

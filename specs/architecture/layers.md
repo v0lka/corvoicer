@@ -38,7 +38,9 @@ internal/domain             entities and sentinel errors, stdlib only
 | Domain | `server/internal/domain` | `Room`, `ParticipantSession`, `StreamSession`, `ChatMessage`, sentinel errors | stdlib only |
 | Config | `server/internal/config` | Environment variable parsing and validation | stdlib |
 
-`RoomService` depends on narrow interfaces it defines itself (`LiveKitRoomService`, `IngressDeleter`) so the service layer stays mockable; `StreamService` takes a concrete `*lk.IngressService`.
+`RoomService` depends on narrow interfaces it defines itself (`LiveKitRoomService`, `StreamEnder`) and `StreamService` depends on `IngressManager` (`CreateWHIPIngress`, `DeleteIngress`), so the service layer stays mockable; `*StreamService` satisfies `StreamEnder` and `*livekit.IngressService` satisfies `IngressManager`.
+
+The LiveKit webhook (`livekitWebhook` in `server/cmd/server/main.go`) sits in the entry layer and depends on one narrow interface, `streamTerminator` (`EndActiveStreamByIngress`), satisfied by `*service.StreamService`; it receives no repository instances, so the `ingress_ended` path reaches persistence only through the service layer and issues no outbound LiveKit call (the ingress already ended).
 
 ## Web Layers (React + TypeScript)
 
@@ -72,6 +74,7 @@ components/        presentational React components (VideoPanel, ChatPanel, Parti
 - `internal/api` and `internal/config` import stdlib only — `TestTransportHelpersAreStdlibOnly`, `TestConfigIsStdlibOnly` (architecture suite).
 - `internal/livekit` depends on LiveKit SDKs and `internal/domain`, not on service/api/repository — `TestLiveKitAdapterDoesNotImportOuterLayers` (architecture suite).
 - Business rules (limits, slot exclusivity, role checks, token signing) live in `internal/service`, not in handlers or repositories.
+- Stream termination is a single service sequence (`StreamService.endStream`: delete ingress -> end session -> clear active-stream slot); `StopStream` and `RoomService.LeaveRoom` (through `StreamEnder`) run it, while the webhook (through `EndActiveStreamByIngress`) skips the outbound `DeleteIngress` because the ingress already ended. The persistence steps run on a detached bounded context and the slot is released even when `streams.End` fails — enforced by `TestEndActiveStreamRunsDeleteEndClearInOrder`, `TestEndActiveStreamReleasesSlotEvenWhenEndFails`, `TestEndActiveStreamPersistenceSurvivesCancelledCallerContext`, `TestStopStreamRunsDeleteEndClearInOrder` and `TestLeaveByBroadcasterDelegatesToStreamEnder` (service suite).
 - Errors cross from lower to upper layers wrapped with `fmt.Errorf("...: %w", err)` and are matched with `errors.Is` against sentinels in `server/internal/domain/errors.go`.
 - Time values cross the persistence boundary as UTC RFC 3339 strings; API responses format time with `api.FormatTime` — `TestFormatTimeIsUTCRFC3339` (api suite).
 - Every REST call from the frontend goes through `web/src/services/api.ts` — `TestWebRestCallsGoThroughAPIService` (architecture suite).
@@ -81,6 +84,7 @@ components/        presentational React components (VideoPanel, ChatPanel, Parti
 
 - **SQL in a handler** — bypasses repository interfaces and makes the service untestable; put queries in `internal/repository/sqlite` (caught by `TestHandlersDoNotImportSQLite`).
 - **Handler importing `sqlite`** — breaks the persistence boundary; wire repositories in `server/cmd/server/main.go` only (caught by `TestHandlersDoNotImportSQLite`).
+- **Passing repositories into the webhook handler** — the webhook is an entry-layer callback; depend on `StreamService.EndActiveStreamByIngress` through an interface so termination stays in the service layer. The webhook performs no outbound LiveKit call: `ingress_ended` means the ingress is already gone, so only the persistence cleanup runs.
 - **`domain` importing `service` or SDKs** — inverts the dependency direction and creates import cycles (caught by `TestDomainImportsStdlibOnly`).
 - **Calling `fetch` from a component** — fragments error handling and API shape; add a function to `web/src/services/api.ts` (caught by `TestWebRestCallsGoThroughAPIService`).
 - **Duplicating business checks in the frontend** — the UI may hide controls for UX, but the server remains the authority (e.g. owner-only stream start is enforced by `StreamService.StartStream`).

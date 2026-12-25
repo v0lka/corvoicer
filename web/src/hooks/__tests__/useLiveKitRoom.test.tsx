@@ -4,6 +4,7 @@ import * as livekit from 'livekit-client'
 import { useParticipantStore } from '../../stores/participantStore'
 import { useRoomStore } from '../../stores/roomStore'
 import { useStreamStore } from '../../stores/streamStore'
+import { STREAM_IDENTITY_PREFIX } from '../../types'
 import { useLiveKitRoom } from '../useLiveKitRoom'
 
 // The room-event handlers are the only place where the stream state machine
@@ -161,7 +162,7 @@ const makeTrack = (kind: 'video' | 'audio') => ({
 
 const makePublication = (source: string) => ({ source })
 
-const streamParticipant = () => makeParticipant('stream:room-1', 'OBS Ingress')
+const streamParticipant = () => makeParticipant(`${STREAM_IDENTITY_PREFIX}room-1`, 'OBS Ingress')
 const voiceParticipant = () => makeParticipant('participant-2', 'Bob')
 
 const mountConnected = async () => {
@@ -371,7 +372,7 @@ describe('useLiveKitRoom stream track refs', () => {
 
   it('picks up tracks already published by a stream participant present on connect', async () => {
     const existingVideo = makeTrack('video')
-    const existingParticipant = makeParticipant('stream:room-1', 'OBS Ingress', [
+    const existingParticipant = makeParticipant(`${STREAM_IDENTITY_PREFIX}room-1`, 'OBS Ingress', [
       { track: existingVideo },
     ])
     livekitMock.seedRemoteParticipants.push(existingParticipant)
