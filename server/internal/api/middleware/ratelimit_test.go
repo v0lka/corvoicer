@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,10 +10,12 @@ import (
 )
 
 // rateLimitTestLimits mirrors the production constants from
-// internal/config: general 10 rps / burst 20, messages 1 rps / burst 5.
+// internal/config: general 10 rps / burst 20, messages 1 rps / burst 5,
+// readiness 5 rps / burst 10.
 var rateLimitTestLimits = RateLimits{
-	General:  BucketLimits{RefillPerSecond: 10, Burst: 20},
-	Messages: BucketLimits{RefillPerSecond: 1, Burst: 5},
+	General:   BucketLimits{RefillPerSecond: 10, Burst: 20},
+	Messages:  BucketLimits{RefillPerSecond: 1, Burst: 5},
+	Readiness: BucketLimits{RefillPerSecond: 5, Burst: 10},
 }
 
 // fakeClock is a deterministic Clock: tests advance it explicitly instead
@@ -165,16 +168,16 @@ func TestRateLimitExemptPathsAreNotLimited(t *testing.T) {
 	rl, _ := newTestRateLimiter(t)
 	h := newRateLimitedHandler(rl)
 
-	// 60 requests each: far above the 20-token burst, so any of these
-	// paths being limited would produce a 429.
+	// 60 requests each: far above any burst, so any of these paths being
+	// limited would produce a 429. /health/ready is deliberately absent:
+	// it carries its own readiness bucket (see the readiness tests).
 	paths := []string{
 		"/health",
-		"/health/ready",
 		"/metrics",
 		"/",
 		"/index.html",
 		"/api",
-		"/api/v1/webhook/livekit", // trusted, signature-verified channel
+		"/api/v1/webhook/livekit", // trusted channel from the LiveKit Server
 	}
 	for _, path := range paths {
 		for i := 0; i < 60; i++ {
@@ -235,6 +238,209 @@ func TestRateLimitMessagesStrictBucket(t *testing.T) {
 	}
 	if rec := doRateLimitedRequest(h, http.MethodGet, "/api/v1/rooms", addr); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("general bucket exhausted one request early or late: status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+	}
+}
+
+func TestRateLimitReadinessBucketBurstThen429(t *testing.T) {
+	rl, _ := newTestRateLimiter(t)
+	h := newRateLimitedHandler(rl)
+	addr := "192.0.2.1:1000"
+
+	for i := 0; i < 10; i++ {
+		rec := doRateLimitedRequest(h, http.MethodGet, "/health/ready", addr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("probe %d within burst: status = %d, want %d", i+1, rec.Code, http.StatusOK)
+		}
+	}
+	rec := doRateLimitedRequest(h, http.MethodGet, "/health/ready", addr)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("probe after burst: status = %d, want %d (the readiness bucket must cap anonymous floods)", rec.Code, http.StatusTooManyRequests)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	want := "{\"error\":{\"code\":\"RATE_LIMITED\",\"message\":\"rate limit exceeded\"}}\n"
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("unexpected response body:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestRateLimitReadinessBucketAppliesToEveryMethod(t *testing.T) {
+	rl, _ := newTestRateLimiter(t)
+	h := newRateLimitedHandler(rl)
+	addr := "192.0.2.1:1000"
+
+	// The mux registers the probe as "GET /health/ready", which per
+	// net/http also serves HEAD, and every other verb still passes this
+	// middleware before the mux answers 405 — so no method may bypass
+	// the bucket (a one-word verb change must not unlock unlimited
+	// full-cost probes). Drain the burst (10) with mixed-method probes.
+	mixed := []string{
+		http.MethodGet, http.MethodHead,
+		http.MethodGet, http.MethodHead,
+		http.MethodGet, http.MethodHead,
+		http.MethodGet, http.MethodHead,
+		http.MethodGet, http.MethodHead,
+	}
+	for i, method := range mixed {
+		if rec := doRateLimitedRequest(h, method, "/health/ready", addr); rec.Code != http.StatusOK {
+			t.Fatalf("%s probe %d within burst: status = %d, want %d", method, i+1, rec.Code, http.StatusOK)
+		}
+	}
+
+	// With the bucket drained, every method is limited: HEAD and GET
+	// (both routed to the full-cost readiness handler) as well as verbs
+	// the mux itself would answer 405.
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete} {
+		if rec := doRateLimitedRequest(h, method, "/health/ready", addr); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s after burst: status = %d, want %d (the readiness bucket must be method-agnostic)", method, rec.Code, http.StatusTooManyRequests)
+		}
+	}
+}
+
+func TestRateLimitReadinessBucketIndependentOfAPIBuckets(t *testing.T) {
+	rl, _ := newTestRateLimiter(t)
+	h := newRateLimitedHandler(rl)
+	addr := "192.0.2.1:1000"
+
+	// Drain the readiness bucket: 10 probes (burst 10).
+	for i := 0; i < 10; i++ {
+		if rec := doRateLimitedRequest(h, http.MethodGet, "/health/ready", addr); rec.Code != http.StatusOK {
+			t.Fatalf("probe %d: status = %d", i+1, rec.Code)
+		}
+	}
+	if rec := doRateLimitedRequest(h, http.MethodGet, "/health/ready", addr); rec.Code != http.StatusTooManyRequests {
+		t.Fatal("expected 429 with a drained readiness bucket")
+	}
+
+	// The general and messages buckets are untouched: API traffic from
+	// the same client still passes.
+	if rec := doRateLimitedRequest(h, http.MethodGet, "/api/v1/rooms", addr); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/rooms after readiness exhaustion: status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if rec := doRateLimitedRequest(h, http.MethodPost, "/api/v1/rooms/room-1/messages", addr); rec.Code != http.StatusOK {
+		t.Fatalf("POST .../messages after readiness exhaustion: status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	// The liveness probe stays unlimited even from a drained client.
+	for i := 0; i < 30; i++ {
+		if rec := doRateLimitedRequest(h, http.MethodGet, "/health", addr); rec.Code != http.StatusOK {
+			t.Fatalf("GET /health request %d: status = %d, want %d (liveness is never limited)", i+1, rec.Code, http.StatusOK)
+		}
+	}
+
+	// ...and draining the general bucket does not limit the readiness
+	// probe either. A fresh client keeps the token arithmetic simple.
+	addr2 := "192.0.2.2:1000"
+	for i := 0; i < 20; i++ {
+		if rec := doRateLimitedRequest(h, http.MethodGet, "/api/v1/rooms", addr2); rec.Code != http.StatusOK {
+			t.Fatalf("general-bucket request %d: status = %d", i+1, rec.Code)
+		}
+	}
+	if rec := doRateLimitedRequest(h, http.MethodGet, "/api/v1/rooms", addr2); rec.Code != http.StatusTooManyRequests {
+		t.Fatal("expected 429 with a drained general bucket")
+	}
+	if rec := doRateLimitedRequest(h, http.MethodGet, "/health/ready", addr2); rec.Code != http.StatusOK {
+		t.Fatalf("GET /health/ready after general exhaustion: status = %d, want %d (buckets are independent)", rec.Code, http.StatusOK)
+	}
+}
+
+// newTrustedProxyLimiter builds a limiter that trusts the loopback network
+// as a proxy, with a fresh fake clock.
+func newTrustedProxyLimiter(t *testing.T) (*RateLimiter, *fakeClock) {
+	t.Helper()
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	_, loopback, err := net.ParseCIDR("127.0.0.1/32")
+	if err != nil {
+		t.Fatalf("parse test CIDR: %v", err)
+	}
+	limits := rateLimitTestLimits
+	limits.TrustedProxies = []*net.IPNet{loopback}
+	rl := NewRateLimiter(limits, clock)
+	t.Cleanup(rl.Stop)
+	return rl, clock
+}
+
+// doProxiedRequest performs one request with the given peer address and
+// X-Real-IP header value and returns the recorder.
+func doProxiedRequest(h http.Handler, method, path, remoteAddr, realIP string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	req.RemoteAddr = remoteAddr
+	if realIP != "" {
+		req.Header.Set("X-Real-IP", realIP)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRateLimitTrustedProxyKeysBucketsByRealIP(t *testing.T) {
+	rl, _ := newTrustedProxyLimiter(t)
+	h := newRateLimitedHandler(rl)
+
+	// Two clients behind the trusted proxy: separate buckets keyed by the
+	// X-Real-IP the proxy sets, so one client's burst leaves the other's
+	// untouched — the aggregation bug behind a reverse proxy.
+	for i := 0; i < 20; i++ {
+		rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "127.0.0.1:1000", "203.0.113.1")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client A request %d: status = %d", i+1, rec.Code)
+		}
+	}
+	if rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "127.0.0.1:1000", "203.0.113.1"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("client A after burst: status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+	}
+	if rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "127.0.0.1:1000", "203.0.113.2"); rec.Code != http.StatusOK {
+		t.Fatalf("client B: status = %d, want %d (per-client buckets behind the trusted proxy)", rec.Code, http.StatusOK)
+	}
+
+	// A trusted-proxy request without the header falls back to the proxy
+	// address itself and shares that bucket (local probes, ops curl).
+	for i := 0; i < 20; i++ {
+		rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "127.0.0.1:1000", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("headerless request %d: status = %d", i+1, rec.Code)
+		}
+	}
+	if rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "127.0.0.1:1000", ""); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("headerless after burst: status = %d, want %d (the proxy address is its own bucket)", rec.Code, http.StatusTooManyRequests)
+	}
+}
+
+func TestRateLimitUntrustedPeerCannotRotateBucketsWithRealIPHeader(t *testing.T) {
+	rl, _ := newTrustedProxyLimiter(t)
+	h := newRateLimitedHandler(rl)
+
+	// A peer outside the trusted networks claims a different X-Real-IP on
+	// every request: the header must be ignored there, or an attacker
+	// would rotate to a fresh bucket per request.
+	for i := 0; i < 20; i++ {
+		rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "192.0.2.1:1000", fmt.Sprintf("203.0.113.%d", i+1))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d: status = %d", i+1, rec.Code)
+		}
+	}
+	rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "192.0.2.1:1000", "203.0.113.99")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want %d (X-Real-IP from an untrusted peer must not widen the key space)", rec.Code, http.StatusTooManyRequests)
+	}
+}
+
+func TestRateLimitTrustedProxyInvalidRealIPFallsBackToPeer(t *testing.T) {
+	rl, _ := newTrustedProxyLimiter(t)
+	h := newRateLimitedHandler(rl)
+
+	// A malformed header value from the trusted proxy must not create a
+	// garbage key or panic: it falls back to the peer address.
+	for i := 0; i < 20; i++ {
+		rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "127.0.0.1:1000", "not-an-ip")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d: status = %d", i+1, rec.Code)
+		}
+	}
+	rec := doProxiedRequest(h, http.MethodGet, "/api/v1/rooms", "127.0.0.1:1000", "not-an-ip")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want %d (malformed X-Real-IP falls back to the shared peer bucket)", rec.Code, http.StatusTooManyRequests)
 	}
 }
 

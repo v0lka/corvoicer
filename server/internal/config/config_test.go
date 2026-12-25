@@ -19,7 +19,7 @@ func setBaselineEnv(t *testing.T) {
 	for _, key := range []string{
 		"SERVER_PORT", "BIND_ADDR", "TLS_CERT_PATH", "TLS_KEY_PATH", "DATABASE_PATH",
 		"LIVEKIT_HOST", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "WHIP_BASE_URL",
-		"ROOM_DEFAULT_TTL", "LOG_LEVEL", "ALLOWED_ORIGINS",
+		"ROOM_DEFAULT_TTL", "LOG_LEVEL", "ALLOWED_ORIGINS", "TRUSTED_PROXY_CIDRS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -102,6 +102,9 @@ func TestLoadDefaults(t *testing.T) {
 	if len(cfg.AllowedOrigins) != 0 {
 		t.Errorf("ALLOWED_ORIGINS default = %v, want empty (same-origin only)", cfg.AllowedOrigins)
 	}
+	if len(cfg.TrustedProxyCIDRs) != 0 {
+		t.Errorf("TRUSTED_PROXY_CIDRS default = %v, want empty (proxy headers never trusted)", cfg.TrustedProxyCIDRs)
+	}
 	if cfg.TLSEnabled() {
 		t.Error("TLS must be disabled when no cert/key paths are set")
 	}
@@ -139,6 +142,87 @@ func TestLoadAllowedOriginsEmptyEntriesOnly(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsInvalidAllowedOrigins(t *testing.T) {
+	// The CORS middleware matches origins exactly, so an entry that no
+	// browser would ever send as Origin (wrong shape or extra parts) must
+	// fail startup instead of silently matching nothing.
+	for _, origin := range []string{
+		"app.example.com",              // no scheme
+		"ftp://app.example.com",        // wrong scheme
+		"https://app.example.com/",     // trailing slash (Origin never has one)
+		"https://app.example.com/app",  // path
+		"https://app.example.com/?q=1", // query
+		"https://user@app.example.com", // userinfo
+		"HTTP://app.example.com",       // upper-case scheme (browsers send lowercase)
+		"https://APP.example.com",      // upper-case host
+		"https://",                     // no host
+	} {
+		setBaselineEnv(t)
+		t.Setenv("ALLOWED_ORIGINS", origin)
+
+		if _, err := Load(); err == nil {
+			t.Errorf("ALLOWED_ORIGINS %q: expected Load to reject the invalid origin", origin)
+		}
+	}
+}
+
+func TestLoadAcceptsValidAllowedOrigins(t *testing.T) {
+	setBaselineEnv(t)
+	t.Setenv("ALLOWED_ORIGINS", "https://app.example.com,http://localhost:5173,https://app.example.com:8443")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	want := []string{
+		"https://app.example.com",
+		"http://localhost:5173",
+		"https://app.example.com:8443",
+	}
+	if len(cfg.AllowedOrigins) != len(want) {
+		t.Fatalf("AllowedOrigins = %v, want %v", cfg.AllowedOrigins, want)
+	}
+	for i := range want {
+		if cfg.AllowedOrigins[i] != want[i] {
+			t.Errorf("AllowedOrigins[%d] = %q, want %q", i, cfg.AllowedOrigins[i], want[i])
+		}
+	}
+}
+
+func TestLoadParsesTrustedProxyCIDRs(t *testing.T) {
+	setBaselineEnv(t)
+	t.Setenv("TRUSTED_PROXY_CIDRS", " 127.0.0.1/32 , ::1/128 ,, 10.0.0.0/8 ")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	want := []string{"127.0.0.1/32", "::1/128", "10.0.0.0/8"}
+	if len(cfg.TrustedProxyCIDRs) != len(want) {
+		t.Fatalf("TrustedProxyCIDRs = %v, want %v", cfg.TrustedProxyCIDRs, want)
+	}
+	for i := range want {
+		if got := cfg.TrustedProxyCIDRs[i].String(); got != want[i] {
+			t.Errorf("TrustedProxyCIDRs[%d] = %q, want %q", i, got, want[i])
+		}
+	}
+}
+
+func TestLoadRejectsInvalidTrustedProxyCIDRs(t *testing.T) {
+	for _, value := range []string{
+		"127.0.0.1", // bare IP: CIDR notation is required
+		"not-a-cidr",
+		"10.0.0.0/99", // invalid mask
+	} {
+		setBaselineEnv(t)
+		t.Setenv("TRUSTED_PROXY_CIDRS", value)
+
+		if _, err := Load(); err == nil {
+			t.Errorf("TRUSTED_PROXY_CIDRS %q: expected Load to reject the invalid network", value)
+		}
+	}
+}
+
 func TestConfigConstants(t *testing.T) {
 	setBaselineEnv(t)
 	cfg, err := Load()
@@ -165,6 +249,12 @@ func TestConfigConstants(t *testing.T) {
 	}
 	if cfg.RateLimitMessagesBurst != 5 {
 		t.Errorf("RateLimitMessagesBurst = %d, want 5", cfg.RateLimitMessagesBurst)
+	}
+	if cfg.RateLimitReadinessPerSecond != 5 {
+		t.Errorf("RateLimitReadinessPerSecond = %v, want 5", cfg.RateLimitReadinessPerSecond)
+	}
+	if cfg.RateLimitReadinessBurst != 10 {
+		t.Errorf("RateLimitReadinessBurst = %d, want 10", cfg.RateLimitReadinessBurst)
 	}
 }
 

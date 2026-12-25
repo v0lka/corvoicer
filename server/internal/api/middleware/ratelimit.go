@@ -12,13 +12,32 @@ import (
 
 const (
 	// apiPrefix is the path scope of the rate limiter: only requests under
-	// /api/v1/ are limited. /health, /health/ready, /metrics and the SPA
-	// never match the prefix.
+	// /api/v1/ are limited. /health, /metrics and the SPA never match the
+	// prefix.
 	apiPrefix = "/api/v1/"
 
-	// webhookPath is the LiveKit webhook — a trusted, signature-verified
-	// channel from LiveKit Server, so it is never rate limited.
+	// webhookPath is the LiveKit webhook — a trusted channel from the
+	// LiveKit Server, so it is never rate limited. Its requests carry no
+	// client-controlled cost before verification: the handler caps the
+	// body at 256 KiB before anything reads it, and signature verification
+	// happens before any processing. A 429 here would only risk dropped
+	// ingress_ended events (dead-stream cleanup), which the exemption
+	// avoids.
 	webhookPath = "/api/v1/webhook/livekit"
+
+	// readinessPath is the readiness probe — the only path outside
+	// /api/v1/ that carries a bucket (RateLimits.Readiness): every probe
+	// drives a SQLite ping and a LiveKit ListRooms call, so an unlimited
+	// endpoint would be an anonymous lever on both dependencies. The
+	// bucket is deliberately generous: load balancers and orchestrators
+	// poll at a fraction of it.
+	readinessPath = "/health/ready"
+
+	// realIPHeader names the header a trusted proxy sets to the real
+	// client address. Only X-Real-IP is honored (never the append-style
+	// X-Forwarded-For): the proxy overwrites X-Real-IP unconditionally,
+	// so a client cannot pre-forge the value that reaches the limiter.
+	realIPHeader = "X-Real-IP"
 
 	// roomsPrefix and messagesSuffix detect the chat-post endpoint that
 	// carries the stricter messages bucket:
@@ -50,13 +69,26 @@ type BucketLimits struct {
 	Burst           float64
 }
 
-// RateLimits groups the per-IP token buckets applied by the rate limiter.
+// RateLimits groups the per-client token buckets applied by the rate limiter.
 type RateLimits struct {
 	// General limits every /api/v1/ request except the LiveKit webhook.
 	General BucketLimits
 	// Messages additionally limits POST /api/v1/rooms/{room_id}/messages:
 	// such a request must pass both buckets.
 	Messages BucketLimits
+	// Readiness limits every request to /health/ready — GET and HEAD
+	// both reach the readiness handler, and every other verb still hits
+	// the bucket before the mux answers 405 — the only limited path
+	// outside /api/v1/. Generous, because load balancers and
+	// orchestrators poll it routinely while anonymous floods must not
+	// drive unbounded dependency checks.
+	Readiness BucketLimits
+	// TrustedProxies lists proxy networks (TRUSTED_PROXY_CIDRS): when the
+	// transport-level peer address falls inside one of them, the bucket
+	// key is the X-Real-IP header the proxy overwrites with the real
+	// client address. Empty (the default) means proxy headers are never
+	// trusted and the key is always the RemoteAddr host.
+	TrustedProxies []*net.IPNet
 }
 
 // bucket is the token-bucket state of one IP for one limit class.
@@ -85,25 +117,32 @@ func (l BucketLimits) refillTime() time.Duration {
 	return time.Duration(l.Burst / l.RefillPerSecond * float64(time.Second))
 }
 
-// clientBuckets is the per-IP rate-limit state.
+// clientBuckets is the per-client rate-limit state.
 type clientBuckets struct {
-	general  bucket
-	messages bucket
-	lastSeen time.Time
+	general   bucket
+	messages  bucket
+	readiness bucket
+	lastSeen  time.Time
 }
 
-// RateLimiter applies per-IP token-bucket rate limits (D-02). The client
-// key is the host part of RemoteAddr — the transport-level peer address.
-// Proxy headers such as X-Forwarded-For are never read: a client can forge
-// them to dodge per-IP buckets, so only the connection address is trusted.
+// RateLimiter applies per-client token-bucket rate limits (D-02). The
+// default client key is the host part of RemoteAddr — the transport-level
+// peer address; proxy headers are ignored, because a client can forge
+// them to dodge per-client buckets. The one exception: when the peer
+// itself is a configured trusted proxy (TRUSTED_PROXY_CIDRS), the key is
+// the X-Real-IP the proxy overwrites unconditionally — the header value
+// clients cannot pre-forge. This restores per-client buckets behind the
+// reverse proxy while keeping the unforgeability guarantee everywhere
+// else.
 //
 // A background sweeper removes entries whose buckets have been idle long
 // enough to have refilled to capacity; recreating them on the next request
 // is behavior-neutral. Stop terminates the sweeper and is idempotent; the
 // limiter itself keeps working afterwards.
 type RateLimiter struct {
-	limits RateLimits
-	clock  Clock
+	limits         RateLimits
+	clock          Clock
+	trustedProxies []*net.IPNet
 
 	mu      sync.Mutex
 	clients map[string]*clientBuckets
@@ -121,13 +160,14 @@ func NewRateLimiter(limits RateLimits, clock Clock) *RateLimiter {
 		clock = systemClock{}
 	}
 	rl := &RateLimiter{
-		limits:  limits,
-		clock:   clock,
-		clients: make(map[string]*clientBuckets),
+		limits:         limits,
+		clock:          clock,
+		trustedProxies: limits.TrustedProxies,
+		clients:        make(map[string]*clientBuckets),
 		// A bucket idle for Burst/RefillPerSecond seconds has refilled to
 		// capacity, so removing it then is behavior-neutral. Keep the
 		// entry while any of its buckets could still be refilling.
-		idleTTL: max(limits.General.refillTime(), limits.Messages.refillTime()),
+		idleTTL: max(limits.General.refillTime(), limits.Messages.refillTime(), limits.Readiness.refillTime()),
 		stopCh:  make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -136,11 +176,12 @@ func NewRateLimiter(limits RateLimits, clock Clock) *RateLimiter {
 }
 
 // Middleware returns the rate-limiting middleware. Requests to paths under
-// /api/v1/ — except the signature-verified LiveKit webhook — must pass the
-// per-IP general bucket; POST /api/v1/rooms/{room_id}/messages must
-// additionally pass the stricter messages bucket. Everything else
-// (/health, /health/ready, /metrics, the SPA) is unlimited. Rejected
-// requests are answered with 429 RATE_LIMITED.
+// /api/v1/ — except the LiveKit webhook — must pass the per-client general
+// bucket; POST /api/v1/rooms/{room_id}/messages must additionally pass the
+// stricter messages bucket; every request to /health/ready, whatever its
+// method, must pass its own generous readiness bucket. Everything else
+// (/health, /metrics, the SPA) is unlimited. Rejected requests are
+// answered with 429 RATE_LIMITED.
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rl.limited(r) {
@@ -151,11 +192,19 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// limited reports whether r exceeds its per-IP budget, consuming a token
-// from every matching bucket when it does not.
+// limited reports whether r exceeds its per-client budget, consuming a
+// token from every matching bucket when it does not.
 func (rl *RateLimiter) limited(r *http.Request) bool {
 	path := r.URL.Path
-	if !strings.HasPrefix(path, apiPrefix) {
+
+	// The readiness probe is the one limited path outside /api/v1/.
+	// Deliberately method-agnostic: the mux registers the handler as
+	// "GET /health/ready", which per net/http also serves HEAD, and the
+	// remaining verbs still pass through this middleware before the mux
+	// answers 405. Gating on GET would let a one-word verb change (HEAD)
+	// bypass the bucket while keeping the probe's full per-request cost.
+	readiness := path == readinessPath
+	if !readiness && !strings.HasPrefix(path, apiPrefix) {
 		return false
 	}
 	if path == webhookPath {
@@ -163,23 +212,35 @@ func (rl *RateLimiter) limited(r *http.Request) bool {
 	}
 
 	now := rl.clock.Now()
-	ip := clientIP(r.RemoteAddr)
+	key := rl.clientKey(r)
 	strict := isMessagePost(path, r.Method)
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	cb := rl.clients[ip]
+	cb := rl.clients[key]
 	if cb == nil {
 		cb = &clientBuckets{
-			general:  bucket{tokens: rl.limits.General.Burst, last: now},
-			messages: bucket{tokens: rl.limits.Messages.Burst, last: now},
+			general:   bucket{tokens: rl.limits.General.Burst, last: now},
+			messages:  bucket{tokens: rl.limits.Messages.Burst, last: now},
+			readiness: bucket{tokens: rl.limits.Readiness.Burst, last: now},
 		}
-		rl.clients[ip] = cb
+		rl.clients[key] = cb
 	}
 	cb.lastSeen = now
 
 	cb.general.refill(now, rl.limits.General)
 	cb.messages.refill(now, rl.limits.Messages)
+	cb.readiness.refill(now, rl.limits.Readiness)
+
+	if readiness {
+		// The probe consumes only its own bucket, and no other request
+		// class consumes this one.
+		if cb.readiness.tokens < 1 {
+			return true
+		}
+		cb.readiness.tokens--
+		return false
+	}
 
 	// Check both buckets first and consume only when both pass, so a
 	// request rejected by one bucket does not drain the other.
@@ -207,6 +268,34 @@ func clientIP(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		return remoteAddr
+	}
+	return host
+}
+
+// clientKey resolves the per-client bucket key. The default is the host
+// part of RemoteAddr — the transport-level peer. When that peer is inside
+// a configured trusted-proxy network, the key is the X-Real-IP header
+// instead: the proxy overwrites that header with the real client address
+// on every request, so a client cannot pre-forge the value that reaches
+// the limiter. From untrusted peers the header is ignored (it would be
+// freely forgeable there); a missing or malformed header from a trusted
+// peer falls back to the peer address itself.
+func (rl *RateLimiter) clientKey(r *http.Request) string {
+	host := clientIP(r.RemoteAddr)
+	if len(rl.trustedProxies) == 0 {
+		return host
+	}
+	peer := net.ParseIP(host)
+	if peer == nil {
+		return host
+	}
+	for _, network := range rl.trustedProxies {
+		if network.Contains(peer) {
+			if real := net.ParseIP(strings.TrimSpace(r.Header.Get(realIPHeader))); real != nil {
+				return real.String()
+			}
+			return host
+		}
 	}
 	return host
 }

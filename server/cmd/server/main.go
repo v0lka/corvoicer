@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -94,8 +95,11 @@ func main() {
 	})
 
 	// Readiness probe: dependency checks (SQLite ping + LiveKit API
-	// reachability). /health above stays the static liveness probe; both sit
-	// outside /api/v1/ and are never rate-limited.
+	// reachability), run concurrently under one bounded context.
+	// /health above stays the static liveness probe; both sit outside
+	// /api/v1/. The readiness probe carries its own generous rate-limit
+	// bucket (LoadBalancer polling stays far below it, anonymous floods
+	// do not); /health and /metrics remain unlimited.
 	mux.HandleFunc("GET /health/ready", healthReady(db, roomServiceClient))
 
 	// Prometheus metrics (D-06): exposition endpoint on the default registry
@@ -126,12 +130,18 @@ func main() {
 	fileServer := http.FileServer(http.FS(distFS))
 	mux.Handle("GET /", spaHandler(fileServer, distFS))
 
-	// Rate limiting (D-02): per-IP token buckets keyed by the RemoteAddr
-	// host (proxy headers are never trusted). General bucket for every
-	// /api/v1/ request except the LiveKit webhook (a trusted,
-	// signature-verified channel); a stricter bucket additionally for
-	// POST .../messages. /health, /health/ready, /metrics and the SPA are
-	// outside /api/v1/ and never limited.
+	// Rate limiting (D-02): per-client token buckets keyed by the
+	// transport-level RemoteAddr host — proxy headers are ignored unless
+	// the peer itself is a trusted proxy (TRUSTED_PROXY_CIDRS), in which
+	// case the key is the X-Real-IP the proxy overwrites unconditionally,
+	// restoring per-client buckets behind a reverse proxy. General bucket
+	// for every /api/v1/ request except the LiveKit webhook (a trusted
+	// channel from the LiveKit Server whose body is capped before
+	// verification — see livekitWebhook); a stricter bucket additionally
+	// for POST .../messages; a generous bucket for /health/ready (every
+	// method: the "GET /health/ready" route also serves HEAD), the only
+	// limited path outside /api/v1_. /health, /metrics and the SPA
+	// are never limited.
 	rateLimiter := middleware.NewRateLimiter(middleware.RateLimits{
 		General: middleware.BucketLimits{
 			RefillPerSecond: cfg.RateLimitGeneralPerSecond,
@@ -141,6 +151,11 @@ func main() {
 			RefillPerSecond: cfg.RateLimitMessagesPerSecond,
 			Burst:           float64(cfg.RateLimitMessagesBurst),
 		},
+		Readiness: middleware.BucketLimits{
+			RefillPerSecond: cfg.RateLimitReadinessPerSecond,
+			Burst:           float64(cfg.RateLimitReadinessBurst),
+		},
+		TrustedProxies: cfg.TrustedProxyCIDRs,
 	}, nil)
 	defer rateLimiter.Stop()
 
@@ -262,23 +277,35 @@ type readinessResponse struct {
 // the database answers a ping and the LiveKit Server API answers a room-list
 // call, and 503 otherwise — a load balancer or orchestrator removes the
 // instance from rotation on 503 while the process itself may stay up
-// (GET /health is the liveness probe). Both checks always run so the body
-// reports every dependency; failure reasons are logged server-side and never
-// leaked to the client.
+// (GET /health is the liveness probe). The two checks run concurrently under
+// the shared budget, each getting the full ~3 s: a slow or hung first
+// dependency must not eat into the second's budget, so the body always
+// reports every dependency's own state instead of cascading a timeout into
+// "unavailable" for a healthy dependency. Failure reasons are logged
+// server-side and never leaked to the client.
 func healthReady(db dbPinger, rooms lkChecker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), healthReadyTimeout)
 		defer cancel()
 
 		checks := readinessChecks{Database: "ok", LiveKit: "ok"}
-		if err := db.PingContext(ctx); err != nil {
-			checks.Database = "unavailable"
-			slog.Warn("readiness: database ping failed", "error", err)
-		}
-		if err := rooms.ListRooms(ctx); err != nil {
-			checks.LiveKit = "unavailable"
-			slog.Warn("readiness: livekit list rooms failed", "error", err)
-		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := db.PingContext(ctx); err != nil {
+				checks.Database = "unavailable"
+				slog.Warn("readiness: database ping failed", "error", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := rooms.ListRooms(ctx); err != nil {
+				checks.LiveKit = "unavailable"
+				slog.Warn("readiness: livekit list rooms failed", "error", err)
+			}
+		}()
+		wg.Wait()
 
 		resp := readinessResponse{Status: "ok", Checks: checks}
 		status := http.StatusOK
@@ -302,16 +329,37 @@ type streamTerminator interface {
 // bounded context, so this only caps how long the request goroutine waits.
 const webhookCleanupTimeout = 15 * time.Second
 
+// webhookMaxBodyBytes caps the webhook request body BEFORE signature
+// verification: ReceiveWebhookEvent (livekit/protocol) reads the whole body
+// into memory with io.ReadAll and only then checks the auth header and the
+// SHA-256 signature, so this cap is what bounds the memory cost of an
+// anonymous request. LiveKit events are small protobuf-JSON documents, so
+// 256 KiB is a generous ceiling, and the limit is enforced before any
+// secret-dependent work runs.
+const webhookMaxBodyBytes int64 = 256 << 10
+
 // livekitWebhook handles LiveKit webhook events.
 // When an ingress ends unexpectedly (OBS crash, network loss), this cleans up
 // the stream slot so the broadcaster can start a new stream.
 func livekitWebhook(streams streamTerminator, provider *auth.SimpleKeyProvider) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Cap the body before anything reads it: verification itself
+		// buffers the whole payload, so the limit must come first to
+		// bound the pre-verification memory footprint of anonymous
+		// requests. The error path is shared with signature failures
+		// (counted in metrics, answered 200 to avoid LiveKit retries).
+		r.Body = http.MaxBytesReader(w, r.Body, webhookMaxBodyBytes)
+
 		// Verify webhook signature before processing
 		event, err := webhook.ReceiveWebhookEvent(r, provider)
 		if err != nil {
 			metrics.IncWebhookError("verify")
-			slog.Error("webhook: signature validation failed", "error", err)
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				slog.Error("webhook: body exceeds size limit", "limit_bytes", webhookMaxBodyBytes)
+			} else {
+				slog.Error("webhook: signature validation failed", "error", err)
+			}
 			w.WriteHeader(http.StatusOK) // 200 to avoid LiveKit retries
 			return
 		}

@@ -197,9 +197,10 @@ All configuration is via environment variables (`server/internal/config/config.g
 | `ADMIN_TOKEN`         | _(required)_                         | Admin token for room creation (min 8 chars)              |
 | `ROOM_DEFAULT_TTL`    | `24h`                                | Room time-to-live (Go duration format)                   |
 | `LOG_LEVEL`           | `info`                               | Log level: `debug`, `info`, `warn`, `error`              |
-| `ALLOWED_ORIGINS`     | _(empty)_                            | Origins allowed by CORS (comma-separated); empty = no CORS headers (same-origin only) |
+| `ALLOWED_ORIGINS`     | _(empty)_                            | Origins allowed by CORS (comma-separated; validated at startup — absolute `http`/`https` origins only); empty = no CORS headers (same-origin only) |
+| `TRUSTED_PROXY_CIDRS` | _(empty)_                            | CIDR networks whose `X-Real-IP` is trusted for rate-limit bucket keys (e.g. `127.0.0.1/32,::1/128` behind nginx); empty = proxy headers never trusted |
 
-Loading fails fast when `INVITE_TOKEN_SECRET` is missing/shorter than 32 bytes, `ADMIN_TOKEN` is missing/shorter than 8 chars, or `ROOM_DEFAULT_TTL` is not a valid duration.
+Loading fails fast when `INVITE_TOKEN_SECRET` is missing/shorter than 32 bytes, `ADMIN_TOKEN` is missing/shorter than 8 chars, `ROOM_DEFAULT_TTL` is not a valid duration, an `ALLOWED_ORIGINS` entry is not an absolute `http`/`https` origin (scheme + host, no path/query/userinfo), or a `TRUSTED_PROXY_CIDRS` entry is not valid CIDR notation.
 
 Not configurable via environment (constants in `config.Load`): max participants per room `16`, chat retention `30` days, max messages per room `5000`.
 
@@ -233,7 +234,7 @@ Production RTC configuration notes (details in DEPLOY.md sections 8-9 and troubl
 
 Base URL: `http://localhost:8080` (or `https://localhost:8080` when TLS is enabled)
 
-Requests and responses are `snake_case` JSON. Unknown request fields are rejected (`400 INVALID_REQUEST`), request bodies are capped at 64 KiB (`413 PAYLOAD_TOO_LARGE`), and `/api/v1/` requests are rate-limited per client IP — 10 req/s with burst 20 generally, 1 req/s with burst 5 for message posts (`429 RATE_LIMITED`; the LiveKit webhook, health probes and `/metrics` are exempt). Every response carries an `X-Request-ID` header matching the `request_id` in the server logs. Errors use the envelope `{"error":{"code":"...","message":"..."}}`.
+Requests and responses are `snake_case` JSON. Unknown request fields are rejected (`400 INVALID_REQUEST`), request bodies are capped at 64 KiB (`413 PAYLOAD_TOO_LARGE`), and requests are rate-limited per client IP — 10 req/s with burst 20 generally, 1 req/s with burst 5 for message posts, 5 req/s with burst 10 for the `/health/ready` probe (any method; `429 RATE_LIMITED`; the LiveKit webhook — whose body is capped at 256 KiB before signature verification — `/health` and `/metrics` are exempt). The bucket key is the transport-level peer address; when the peer is inside `TRUSTED_PROXY_CIDRS`, the key is the `X-Real-IP` the proxy overwrites, so per-client buckets survive a reverse proxy. Every response carries an `X-Request-ID` header matching the `request_id` in the server logs. Errors use the envelope `{"error":{"code":"...","message":"..."}}`.
 
 ### Health & SPA
 
@@ -291,7 +292,7 @@ Text is 1-2000 characters (counted as UTF-8 runes). `client_message_id` deduplic
 
 ### Error Codes
 
-`INVALID_REQUEST`, `INVALID_DISPLAY_NAME`, `MISSING_TOKEN`, `MISSING_SESSION_ID`, `MISSING_FIELDS`, `MISSING_ROOM_ID`, `MISSING_PARTICIPANT_ID`, `MISSING_REQUESTER_ID` (400), `INVALID_TOKEN` (401), `INVALID_ADMIN_TOKEN` / `NOT_OWNER` / `NOT_BROADCASTER` (403), `ROOM_NOT_FOUND` / `PARTICIPANT_NOT_FOUND` / `STREAM_NOT_FOUND` (404), `ROOM_FULL` / `STREAM_SLOT_OCCUPIED` (409), `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` (410), `PAYLOAD_TOO_LARGE` (413, JSON body over 64 KiB), `RATE_LIMITED` (429, per-IP rate limit on `/api/v1/`), `*_FAILED` actions and `INTERNAL_ERROR` (500). The full catalog is in [`specs/contracts/http-api.md`](specs/contracts/http-api.md).
+`INVALID_REQUEST`, `INVALID_DISPLAY_NAME`, `MISSING_TOKEN`, `MISSING_SESSION_ID`, `MISSING_FIELDS`, `MISSING_ROOM_ID`, `MISSING_PARTICIPANT_ID`, `MISSING_REQUESTER_ID` (400), `INVALID_TOKEN` (401), `INVALID_ADMIN_TOKEN` / `NOT_OWNER` / `NOT_BROADCASTER` (403), `ROOM_NOT_FOUND` / `PARTICIPANT_NOT_FOUND` / `STREAM_NOT_FOUND` (404), `ROOM_FULL` / `STREAM_SLOT_OCCUPIED` (409), `ROOM_UNAVAILABLE` / `ROOM_EXPIRED` (410), `PAYLOAD_TOO_LARGE` (413, JSON body over 64 KiB), `RATE_LIMITED` (429, per-client rate limit on `/api/v1/` and `/health/ready`), `*_FAILED` actions and `INTERNAL_ERROR` (500). The full catalog is in [`specs/contracts/http-api.md`](specs/contracts/http-api.md).
 
 ## Development
 

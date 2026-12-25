@@ -47,8 +47,9 @@ func TestHTTPMiddlewareIncrementsRequestCounterByCode(t *testing.T) {
 }
 
 func TestHTTPMiddlewareObservesDurationHistogram(t *testing.T) {
-	// A method unique to this test so no other test created its child.
-	const method = "PROPFIND"
+	// A real method no other test in this package sends, so its duration
+	// child is created by this test alone.
+	const method = http.MethodTrace
 	before := testutil.CollectAndCount(httpRequestDuration)
 
 	handler := HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +59,34 @@ func TestHTTPMiddlewareObservesDurationHistogram(t *testing.T) {
 
 	if after := testutil.CollectAndCount(httpRequestDuration); after != before+1 {
 		t.Errorf("duration histogram gained %d series, want 1", after-before)
+	}
+}
+
+func TestHTTPMiddlewareNormalizesUnknownMethodToOther(t *testing.T) {
+	// net/http validates only token grammar, so clients can send arbitrary
+	// method strings. Distinct unknown methods must collapse into a single
+	// "other" child instead of creating new series in either family.
+	httpRequests.WithLabelValues("other", "200") // ensure the child exists so the delta is observable
+	httpRequestDuration.WithLabelValues("other")
+
+	beforeCounter := testutil.ToFloat64(httpRequests.WithLabelValues("other", "200"))
+	beforeCounters := testutil.CollectAndCount(httpRequests)
+	beforeHistograms := testutil.CollectAndCount(httpRequestDuration)
+
+	handler := HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("PROPFIND", "/x", nil))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("XUNIQUE12345", "/x", nil))
+
+	if got := testutil.ToFloat64(httpRequests.WithLabelValues("other", "200")) - beforeCounter; got != 2 {
+		t.Errorf("counter for other/200 delta = %v, want 2 (both unknown methods collapse into \"other\")", got)
+	}
+	if got := testutil.CollectAndCount(httpRequests); got != beforeCounters {
+		t.Errorf("counter family gained %d series, want 0", got-beforeCounters)
+	}
+	if got := testutil.CollectAndCount(httpRequestDuration); got != beforeHistograms {
+		t.Errorf("duration histogram gained %d series, want 0 (both unknown methods share the \"other\" child)", got-beforeHistograms)
 	}
 }
 

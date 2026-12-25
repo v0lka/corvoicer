@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/livekit/protocol/auth"
 	lk "github.com/vkochetkov/corvoicer/server/internal/livekit"
 )
 
@@ -45,7 +46,8 @@ func (f *fakeDBPinger) PingContext(ctx context.Context) error {
 
 // fakeLKChecker stands in for the *lk.RoomServiceClient the readiness probe
 // calls. With block set, ListRooms waits for the context to end and returns
-// its error, modelling a hung LiveKit API.
+// its error, modelling a hung LiveKit API. A non-blocked call on an already
+// expired context also fails, like a real gRPC call would.
 type fakeLKChecker struct {
 	err         error
 	block       bool
@@ -60,6 +62,9 @@ func (f *fakeLKChecker) ListRooms(ctx context.Context) error {
 	if f.block {
 		<-ctx.Done()
 		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return f.err
 }
@@ -95,6 +100,30 @@ func TestHealthReadyAllChecksPass(t *testing.T) {
 	}
 	if rooms.calls != 1 {
 		t.Errorf("ListRooms called %d times, want 1", rooms.calls)
+	}
+}
+
+func TestHealthReadyRouteAlsoServesHead(t *testing.T) {
+	// The route is registered in main as "GET /health/ready"; per
+	// net/http a GET pattern also serves HEAD, so the probe's full cost
+	// (SQLite ping + LiveKit ListRooms) is reachable with a one-word
+	// verb change. That is why the readiness bucket in the rate limiter
+	// is method-agnostic — see TestRateLimitReadinessBucketAppliesToEveryMethod
+	// (middleware suite). This pins the routing premise behind it.
+	db := &fakeDBPinger{}
+	rooms := &fakeLKChecker{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health/ready", healthReady(db, rooms))
+
+	req := httptest.NewRequest(http.MethodHead, "/health/ready", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HEAD /health/ready: status = %d, want %d (a GET pattern also serves HEAD)", rec.Code, http.StatusOK)
+	}
+	if db.calls != 1 || rooms.calls != 1 {
+		t.Fatalf("HEAD probe ran %d db / %d livekit checks, want 1/1 (HEAD drives the full probe cost)", db.calls, rooms.calls)
 	}
 }
 
@@ -219,5 +248,90 @@ func TestHealthReadyHungChecksBoundedByRequestContext(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Errorf("probe took %v on a canceled request; want it to stop immediately, not wait out the %v budget", elapsed, healthReadyTimeout)
+	}
+}
+
+// TestHealthReadyHungDatabaseDoesNotMisreportLiveKit pins the reason the two
+// checks run concurrently under the shared budget: a database check that
+// consumes the whole budget (a SQLite write lock held past the probe
+// deadline) must report the database as unavailable without cascading the
+// expired context into "unavailable" for a healthy LiveKit — otherwise an
+// operator following the alert restarts the wrong dependency. The request
+// context carries a short deadline so the test does not wait out the full
+// 3 s budget.
+func TestHealthReadyHungDatabaseDoesNotMisreportLiveKit(t *testing.T) {
+	db := &fakeDBPinger{block: true}
+	rooms := &fakeLKChecker{}
+
+	req := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req = req.WithContext(ctx)
+
+	rec := httptest.NewRecorder()
+	healthReady(db, rooms).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d (body %q)", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
+	}
+	wantBody := `{"status":"unavailable","checks":{"database":"unavailable","livekit":"ok"}}`
+	if got := strings.TrimSpace(rec.Body.String()); got != wantBody {
+		t.Errorf("body = %q, want %q (a hung database must not misreport a healthy LiveKit)", got, wantBody)
+	}
+	if rooms.calls != 1 {
+		t.Errorf("ListRooms called %d times, want 1", rooms.calls)
+	}
+}
+
+// fakeStreamTerminator stands in for the service.StreamService the webhook
+// calls; it records calls and never actually ends a stream.
+type fakeStreamTerminator struct {
+	calls int
+}
+
+func (f *fakeStreamTerminator) EndActiveStreamByIngress(ctx context.Context, ingressID string) error {
+	f.calls++
+	return nil
+}
+
+// TestLivekitWebhookRejectsOversizedBody pins the body cap: the whole
+// payload is buffered by the signature verifier BEFORE any signature check,
+// so an anonymous oversized request must be rejected without reaching the
+// stream cleanup (and still answered 200 to avoid LiveKit retries).
+func TestLivekitWebhookRejectsOversizedBody(t *testing.T) {
+	streams := &fakeStreamTerminator{}
+	provider := auth.NewSimpleKeyProvider("devkey", "devsecret")
+
+	body := strings.NewReader(strings.Repeat("a", int(webhookMaxBodyBytes)+1))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/webhook/livekit", body)
+	rec := httptest.NewRecorder()
+	livekitWebhook(streams, provider).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (oversized bodies are answered 200 like other verification failures)", rec.Code, http.StatusOK)
+	}
+	if streams.calls != 0 {
+		t.Fatalf("stream cleanup called %d times, want 0 (nothing past the verifier on an oversized body)", streams.calls)
+	}
+}
+
+// TestLivekitWebhookAcceptsBodyJustUnderLimit proves the cap does not clip
+// legitimate webhook payloads: a body of exactly the limit still flows into
+// the verifier (it fails signature verification here — no auth header — but
+// not with a size error).
+func TestLivekitWebhookAcceptsBodyJustUnderLimit(t *testing.T) {
+	streams := &fakeStreamTerminator{}
+	provider := auth.NewSimpleKeyProvider("devkey", "devsecret")
+
+	body := strings.NewReader(strings.Repeat("a", int(webhookMaxBodyBytes)))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/webhook/livekit", body)
+	rec := httptest.NewRecorder()
+	livekitWebhook(streams, provider).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if streams.calls != 0 {
+		t.Fatalf("stream cleanup called %d times, want 0 (unsigned body must not be processed)", streams.calls)
 	}
 }

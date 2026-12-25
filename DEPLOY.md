@@ -745,12 +745,14 @@ Corvoicer is configured via environment variables. Values are set in the systemd
 | `ADMIN_TOKEN`         | Your token from section 7         | Administrator token (min 8 chars)     |
 | `ROOM_DEFAULT_TTL`    | `24h`                             | Room lifetime                         |
 | `LOG_LEVEL`           | `info`                            | Log level                             |
-| `ALLOWED_ORIGINS`     | _(empty)_                         | Origins allowed by CORS (comma-separated) |
+| `ALLOWED_ORIGINS`     | _(empty)_                         | Origins allowed by CORS (comma-separated; validated at startup) |
+| `TRUSTED_PROXY_CIDRS` | `127.0.0.1/32,::1/128`            | Proxy networks whose `X-Real-IP` is trusted for rate-limit keys (CIDR notation) |
 
 Notes:
 
-- `INVITE_TOKEN_SECRET` must be at least 32 bytes and `ADMIN_TOKEN` at least 8 characters; the server exits at startup if either is missing or too short, or if `ROOM_DEFAULT_TTL` is not a valid Go duration.
-- `ALLOWED_ORIGINS` can stay empty in the standard deployment: nginx serves the SPA and the API on one origin, so no cross-origin headers are needed. Set it only when a separate frontend origin must call the API directly (entries must match the browser `Origin` exactly).
+- `INVITE_TOKEN_SECRET` must be at least 32 bytes and `ADMIN_TOKEN` at least 8 characters; the server exits at startup if either is missing or too short, if `ROOM_DEFAULT_TTL` is not a valid Go duration, if an `ALLOWED_ORIGINS` entry is not an absolute `http`/`https` origin (scheme + host, no path/query/userinfo), or if a `TRUSTED_PROXY_CIDRS` entry is not valid CIDR notation.
+- `ALLOWED_ORIGINS` can stay empty in the standard deployment: nginx serves the SPA and the API on one origin, so no cross-origin headers are needed. Set it only when a separate frontend origin must call the API directly. Entries must be exact origins as browsers send them (`https://app.example.com`, `http://localhost:5173`; a port is allowed, a trailing slash is not) — the server validates the shape at startup so a typo fails fast instead of silently matching no `Origin`.
+- `TRUSTED_PROXY_CIDRS` restores per-client rate-limit buckets behind the reverse proxy: with the nginx setup from section 12 every proxied client otherwise arrives as `127.0.0.1` and would share one bucket. When the transport-level peer address falls inside a listed network, the bucket key is the `X-Real-IP` header (the nginx config from section 12.3 sets `proxy_set_header X-Real-IP $remote_addr` at the server level, so every location that proxies — including the static-assets regex location, which also matches `/api/v1/*.js`-style paths, not just bundled assets — overwrites the header with the client's real address; clients cannot pre-forge the value that reaches the limiter). Leave it empty when the server is reachable directly — then `X-Real-IP` is ignored and the peer address itself is the key. See section 17.3.
 - `WHIP_BASE_URL` is optional: when unset, the WHIP URL returned by LiveKit Ingress is used.
 - `TLS_CERT_PATH`/`TLS_KEY_PATH` are not used in this setup — TLS terminates at Nginx (section 12).
 - Not configurable by environment (constants in the server): max 16 participants per room, chat retention 30 days, max 5000 chat messages per room.
@@ -870,6 +872,7 @@ Environment="INVITE_TOKEN_SECRET=<INVITE_TOKEN_SECRET>"
 Environment="ADMIN_TOKEN=<ADMIN_TOKEN>"
 Environment="ROOM_DEFAULT_TTL=24h"
 Environment="LOG_LEVEL=info"
+Environment="TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128"
 
 ExecStart=/opt/corvoicer/server-bin
 Restart=always
@@ -902,6 +905,7 @@ Environment="LIVEKIT_API_SECRET=kF2x9vBzN3mQ8pR5tY7wE1aD4gJ6hL0S9uI2oP5qW8e="
 Environment="WHIP_BASE_URL=https://voice.example.com/whip"
 Environment="INVITE_TOKEN_SECRET=mN7bV2cX8zQ1wE4rT6yU9iO3pA5sD0fG7hJ2kL4nM8b="
 Environment="ADMIN_TOKEN=xK9mN2vB5cX8zQ1wE4rT6yU9iO3p"
+Environment="TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128"
 ```
 
 ### 11.5. Reload systemd Configuration
@@ -991,16 +995,35 @@ server {
     gzip_types text/plain text/css application/json application/javascript text/xml application/xml;
     gzip_min_length 1000;
 
-    # Main location - proxy to API
+    # Every endpoint the API exposes accepts at most 256 KiB of request
+    # body (the JSON API caps bodies at 64 KiB, the LiveKit webhook at
+    # 256 KiB before signature verification), so the edge rejects anything
+    # larger without buffering it to the application.
+    client_max_body_size 256k;
+
+    # Proxy headers are defined ONCE, at the server level, on purpose.
+    # nginx inherits proxy_set_header into a location only when that
+    # location defines none of its own, so with the set placed here every
+    # location that proxies — location /, /health and the static-assets
+    # regex location below (which also matches /api/v1/*.js-style paths,
+    # not just bundled assets) — sends the nginx-overwritten X-Real-IP
+    # that the application's TRUSTED_PROXY_CIDRS rate-limit keying
+    # (section 17.3) relies on: a client must never be able to pre-forge
+    # that header on any proxied path. The /livekit location repeats the
+    # full set because it adds websocket headers — remember that a
+    # location defining ANY proxy_set_header inherits none: if you ever
+    # add a header inside a location, repeat the whole set there, or
+    # X-Real-IP silently becomes client-forgeable on that location's
+    # paths.
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # Main location - proxy to API (inherits the server-level headers)
     location / {
         proxy_pass http://corvoicer_api;
         proxy_http_version 1.1;
-
-        # Headers
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
 
         # Timeouts
         proxy_connect_timeout 60s;
@@ -1013,7 +1036,21 @@ server {
         proxy_buffers 8 4k;
     }
 
-    # Health check endpoint (no logs)
+    # Readiness probe: same-host only, like /metrics (Prometheus and the
+    # blackbox probe hit 127.0.0.1:8080 directly, sections 17.1-17.2). The
+    # probe drives a SQLite ping and a LiveKit API call on every request,
+    # so it must not be anonymously reachable from the outside; answer 404
+    # (not 403) so the endpoint's existence is not confirmed. The
+    # application rate-limits the endpoint itself as a backstop for
+    # direct-access deployments.
+    location = /health/ready {
+        return 404;
+    }
+
+    # Liveness endpoint (no logs): a static response with no dependency
+    # calls, cheap for external uptime monitors. The readiness probe is
+    # NOT served here — see the exact-match block above. Inherits the
+    # server-level proxy headers like every other proxied location.
     location /health {
         proxy_pass http://corvoicer_api/health;
         access_log off;
@@ -1026,14 +1063,22 @@ server {
         return 404;
     }
 
-    # Static files (caching)
+    # Static files (caching). It has no proxy_set_header of its own on
+    # purpose: this regex location wins over the prefix location / for
+    # any asset-suffixed path (including /api/v1/x.js), so it MUST
+    # inherit the server-level header set — with a partial or missing
+    # set here, a client-supplied X-Real-IP would reach the application
+    # un-overwritten and become a forgeable rate-limit key (section 17.3).
     location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2)$ {
         proxy_pass http://corvoicer_api;
         expires 30d;
         add_header Cache-Control "public, immutable";
     }
 
-    # LiveKit WebSocket proxy
+    # LiveKit WebSocket proxy. The full header set is repeated here (not
+    # inherited): this location adds the websocket Upgrade/Connection
+    # headers, and a location that defines ANY proxy_set_header inherits
+    # none of them — see the comment at the server level.
     location /livekit {
         proxy_pass http://127.0.0.1:7880/;
         proxy_http_version 1.1;
@@ -1047,14 +1092,10 @@ server {
         proxy_send_timeout 86400;
     }
 
-    # WHIP endpoint for OBS streaming
+    # WHIP endpoint for OBS streaming (inherits the server-level headers)
     location /whip {
         proxy_pass http://127.0.0.1:7985/w;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 86400;
         proxy_send_timeout 86400;
     }
@@ -1340,14 +1381,12 @@ Expected response:
 { "status": "ok" }
 ```
 
-`/health` is the liveness probe: it proves only that the process is serving HTTP. The readiness probe `/health/ready` additionally checks that SQLite answers a ping and the LiveKit Server API is reachable:
+`/health` is the liveness probe: it proves only that the process is serving HTTP. It is reachable both locally and through Nginx (external uptime monitors may use it). The readiness probe `/health/ready` additionally checks that SQLite answers a ping and the LiveKit Server API is reachable:
 
 ```bash
-# Locally
+# On the server (the readiness probe is same-host only: Nginx answers 404
+# for /health/ready from the outside, like it does for /metrics — section 12.3)
 curl http://localhost:8080/health/ready
-
-# Via Nginx (HTTPS) — covered by the `location /health` block from section 12.3
-curl https://YOUR_DOMAIN/health/ready
 ```
 
 Expected response when both dependencies are healthy:
@@ -1362,7 +1401,7 @@ When a dependency is down, the endpoint answers `503` with the failed check repo
 { "status": "unavailable", "checks": { "database": "ok", "livekit": "unavailable" } }
 ```
 
-Both checks always run (each bounded by a ~3 s budget) and the body never contains error details — failure reasons are logged server-side (`journalctl -u corvoicer`). A `503` means "stop routing traffic to this instance" while the process itself may stay alive (`/health` keeps returning `200`); alert on sustained 503s with the `CorvoicerReadinessDown` rule from section 17.2.
+Both checks run concurrently under one bounded ~3 s budget (each gets the full budget, so a hung database does not cascade into a false `"livekit": "unavailable"`), and the body never contains error details — failure reasons are logged server-side (`journalctl -u corvoicer`). A `503` means "stop routing traffic to this instance" while the process itself may stay alive (`/health` keeps returning `200`); alert on sustained 503s with the `CorvoicerReadinessDown` rule from section 17.2. The endpoint is rate-limited by its own generous bucket (5 req/s, burst 10 per client) so anonymous floods cannot drive unbounded dependency checks; normal local polling (section 17.2: one probe every 15 s) is far below it.
 
 ### 16.3. Check Logs
 
@@ -1404,7 +1443,7 @@ In OBS:
 
 ### 16.6. Check the LiveKit Webhook Endpoint
 
-The webhook handler always answers `200`, even for an unsigned request (signature/decoding failures are logged and ignored):
+The webhook handler always answers `200`, even for an unsigned request (signature/decoding failures are logged and ignored). Request bodies over 256 KiB are rejected the same way before signature verification — the verifier buffers the whole payload in memory, so the cap bounds the cost of anonymous requests (Nginx enforces the same limit at the edge, section 12.3):
 
 ```bash
 curl -i -X POST https://YOUR_DOMAIN/api/v1/webhook/livekit
@@ -1422,13 +1461,13 @@ A line `webhook: cleaned up dead stream` means LiveKit delivered `ingress_ended`
 
 ## 17. Monitoring and Alerts
 
-Corvoicer exposes three operational endpoints, all outside `/api/v1/` and never rate-limited:
+Corvoicer exposes three operational endpoints, all outside `/api/v1/`:
 
 | Endpoint            | Purpose                                                                                                                      |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health`       | Liveness: static `{"status":"ok"}` — proves the process serves HTTP (section 16.2).                                           |
-| `GET /health/ready` | Readiness: SQLite ping + LiveKit API reachability; `503` when either dependency is down (section 16.2).                        |
-| `GET /metrics`      | Prometheus exposition: `corvoicer_*` application metrics plus standard `go_*`/`process_*` runtime metrics (section 17.1).      |
+| `GET /health`       | Liveness: static `{"status":"ok"}` — proves the process serves HTTP (section 16.2). Not rate-limited.                        |
+| `GET /health/ready` | Readiness: SQLite ping + LiveKit API reachability; `503` when either dependency is down (section 16.2). Rate-limited by its own generous bucket (5 req/s, burst 10 per client, every method — the `GET` route also serves `HEAD`) so floods cannot drive unbounded dependency checks. |
+| `GET /metrics`      | Prometheus exposition: `corvoicer_*` application metrics plus standard `go_*`/`process_*` runtime metrics (section 17.1). Not rate-limited. |
 
 ### 17.1. Prometheus Scraping
 
@@ -1464,8 +1503,8 @@ Metric catalogue (the authoritative list lives in `specs/architecture/network-to
 
 | Metric                                                                                          | Kind      | Labels                        | Meaning                                                                     |
 | ----------------------------------------------------------------------------------------------- | --------- | ----------------------------- | ---------------------------------------------------------------------------- |
-| `corvoicer_http_requests_total`                                                                 | counter   | `method`, `code`              | Every HTTP response, including limiter `429`s and panic `500`s.              |
-| `corvoicer_http_request_duration_seconds`                                                       | histogram | `method`                      | Request latency.                                                             |
+| `corvoicer_http_requests_total`                                                                 | counter   | `method`, `code`              | Every HTTP response, including limiter `429`s and panic `500`s. The `method` label is normalized to the nine RFC 9110 methods plus `other`, so client-sent method strings cannot grow the series count. |
+| `corvoicer_http_request_duration_seconds`                                                       | histogram | `method`                      | Request latency. The `method` label is normalized like the counter's.                                                                       |
 | `corvoicer_webhook_events_total`                                                                | counter   | `event`                       | Verified LiveKit webhook events received.                                    |
 | `corvoicer_webhook_errors_total`                                                                | counter   | `kind` (`verify`/`handle`)    | Webhook signature-verification and handling failures.                        |
 | `corvoicer_cleanup_deleted_total`                                                               | counter   | `kind` (`rooms`/`messages`)   | Entities deleted by the background cleanup job.                              |
@@ -1583,21 +1622,24 @@ apt install -y prometheus-blackbox-exporter
         replacement: localhost:9115   # prometheus-blackbox-exporter
 ```
 
-If something already probes `/health/ready` on a schedule (an uptime monitor, a load balancer), the application counter is an alternative: every `503` the endpoint emits is counted, so `increase(corvoicer_http_requests_total{code="503"}[15m]) > 0` fires on sustained unavailability.
+If something already probes `/health/ready` on a schedule from the same host, the application counter is an alternative: every `503` the endpoint emits is counted, so `increase(corvoicer_http_requests_total{code="503"}[15m]) > 0` fires on sustained unavailability. External uptime monitors cannot reach `/health/ready` (Nginx answers 404, section 12.3) — point them at `/health` for liveness, or run the probe on the host itself.
 
 Alert delivery (email, messengers, on-call) is Alertmanager territory (`apt install prometheus-alertmanager`); configuring it is out of scope for this guide. Without Alertmanager the rules are still visible in the Prometheus UI at `http://localhost:9090/alerts`.
 
-### 17.3. Reverse Proxy and Rate Limiting (accepted trade-off D-02)
+### 17.3. Reverse Proxy and Rate Limiting (D-02)
 
-The rate limiter lives in the application, not in the proxy: every `/api/v1/` request (except the LiveKit webhook) passes a per-IP token bucket — 10 req/s with a burst of 20 for general endpoints, 1 req/s with a burst of 5 for message posts. An exhausted bucket is answered with `429 RATE_LIMITED` (counted in `corvoicer_http_requests_total{code="429"}` and logged with its `request_id`).
+The rate limiter lives in the application, not in the proxy: every `/api/v1/` request (except the LiveKit webhook) passes a per-client token bucket — 10 req/s with a burst of 20 for general endpoints, 1 req/s with a burst of 5 for message posts — and every request to `/health/ready` (any method: the route is registered as `GET`, which per net/http also serves `HEAD`, and the bucket deliberately does not gate on the verb) passes its own generous bucket (5 req/s, burst 10). An exhausted bucket is answered with `429 RATE_LIMITED` (counted in `corvoicer_http_requests_total{code="429"}` and logged with its `request_id`).
 
-The bucket key is the transport-level peer address. Behind a reverse proxy **all clients appear to the application as one address** and share a single bucket — in this deployment every visitor arrives from `127.0.0.1`, so the numbers above are aggregate limits for the whole deployment. This is an accepted trade-off (decision D-02):
+The bucket key is the transport-level peer address by default. Proxy headers are never trusted from arbitrary peers: any client can forge `X-Forwarded-For`/`X-Real-IP` directly against the application, and trusting those headers there would let an attacker rotate to a fresh bucket per request. The one exception is `TRUSTED_PROXY_CIDRS` (set to `127.0.0.1/32,::1/128` in the systemd unit from section 11.3): when the transport-level peer is one of the listed proxy networks, the key is the `X-Real-IP` header instead — nginx overwrites `X-Real-IP` with the real client address on every proxied request, so a client cannot pre-forge the value that reaches the limiter. That guarantee is a property of the section 12.3 config: the `proxy_set_header X-Real-IP $remote_addr` (and the rest of the set) is defined at the server level, and nginx inherits these directives into a location only when that location defines none of its own — so every location that proxies (`location /`, `/health` and the static-assets regex location, which also matches `/api/v1/*.js`-style paths and therefore serves API traffic too) carries the overwritten header. This is why the headers live at the server level and why `/livekit` repeats the full set (it adds websocket headers, and a location defining any `proxy_set_header` inherits none — never add a partial set to a location). If you swap nginx for a different proxy, that proxy must likewise overwrite `X-Real-IP` on every path it forwards, or `TRUSTED_PROXY_CIDRS` must be dropped — otherwise the bucket key is forgeable. With it configured, every proxied client keeps its own bucket in this deployment; without it, all proxied clients share the proxy's address and the numbers above become aggregate limits for the whole deployment (the messages bucket would then cap the whole server's chat, not one user — do not omit the variable).
 
-- The limiter never trusts `X-Forwarded-For` / `X-Real-IP`: any client can forge those headers, and trusting them would let an attacker rotate to a fresh bucket per request.
-- A shared 10 req/s / burst 20 aggregate is ample for the intended scale (self-hosted single node, rooms of up to 16 participants).
-- If true per-client edge limits ever become necessary, optional `limit_req`-style rules keyed on the real client address can be added to the reverse proxy — the application-level limiter then acts as a backstop, not the primary control. Nothing in the application depends on such configuration.
+Remaining properties and trade-offs (decision D-02):
 
-The limits are compile-time constants (`server/internal/config/config.go`), not environment variables; changing them requires rebuilding the binary (section 19).
+- `X-Forwarded-For` is never used as a key: it is append-style, and a value clients can influence must not widen the key space.
+- `POST /api/v1/webhook/livekit` is exempt from the buckets. Its anonymous cost is bounded before any trust decision: the application caps the body at 256 KiB *before* signature verification (the verifier buffers the whole payload in memory), and Nginx additionally rejects bodies over 256 KiB at the edge (`client_max_body_size 256k`, section 12.3). The events themselves come from the LiveKit Server — a 429 would only risk dropping `ingress_ended` cleanup events.
+- `/health`, `/metrics` and the SPA are never limited; `/health/ready`'s own bucket (5 req/s, burst 10) is far above any sane prober (the blackbox probe from section 17.2 does one request per 15 s).
+- Optional `limit_req`-style rules keyed on the real client address can still be added to the reverse proxy — the application-level limiter then acts as a backstop, not the primary control. Nothing in the application depends on such configuration.
+
+The bucket rates are compile-time constants (`server/internal/config/config.go`), not environment variables; changing them requires rebuilding the binary (section 19). `TRUSTED_PROXY_CIDRS` itself is validated at startup: every entry must be valid CIDR notation.
 
 ---
 
@@ -1896,7 +1938,7 @@ After completing all steps, verify:
 
 - [ ] All services running: `systemctl status redis-server livekit livekit-ingress corvoicer nginx`
 - [ ] Health endpoint responds: `curl https://YOUR_DOMAIN/health`
-- [ ] Readiness endpoint responds: `curl https://YOUR_DOMAIN/health/ready` (section 16.2)
+- [ ] Readiness endpoint responds on the host: `curl http://localhost:8080/health/ready` (section 16.2 — same-host only: Nginx answers `404` for `/health/ready` from the outside, exactly like for `/metrics`; external uptime monitors should use `/health`)
 - [ ] Prometheus scrapes `localhost:8080/metrics`; alert rules loaded (section 17)
 - [ ] Metrics are not exposed through Nginx: `curl -i https://YOUR_DOMAIN/metrics` answers `404` (section 17.1)
 - [ ] LiveKit `webhook:` points at `https://YOUR_DOMAIN/api/v1/webhook/livekit` and responds `200` (section 16.6)
