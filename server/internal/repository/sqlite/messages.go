@@ -44,14 +44,23 @@ func (r *MessageRepo) ListByRoom(ctx context.Context, roomID string, limit int, 
 	var err error
 
 	if beforeID != "" {
+		// Composite (created_at, message_id) cursor: created_at is stored at
+		// second resolution, so a strict created_at < cursor comparison
+		// permanently skips same-second siblings past a page boundary. The
+		// boundary row is resolved once and the page takes everything before
+		// it in the composite order; message_id is a UUIDv4, so the
+		// within-second order is arbitrary but total and stable — exact,
+		// duplicate-free paging with no wire or client change.
 		rows, err = r.db.QueryContext(ctx,
 			`SELECT m.message_id, m.room_id, m.participant_session_id, m.client_message_id, m.text, m.created_at,
 			        COALESCE(p.display_name, '') AS display_name
 			 FROM chat_messages m
+			 CROSS JOIN (SELECT created_at, message_id FROM chat_messages WHERE message_id = ?) b
 			 LEFT JOIN participant_sessions p ON m.participant_session_id = p.participant_session_id
-			 WHERE m.room_id = ? AND m.created_at < (SELECT created_at FROM chat_messages WHERE message_id = ?)
-			 ORDER BY m.created_at DESC
-			 LIMIT ?`, roomID, beforeID, limit)
+			 WHERE m.room_id = ?
+			   AND (m.created_at < b.created_at OR (m.created_at = b.created_at AND m.message_id < b.message_id))
+			 ORDER BY m.created_at DESC, m.message_id DESC
+			 LIMIT ?`, beforeID, roomID, limit)
 	} else {
 		rows, err = r.db.QueryContext(ctx,
 			`SELECT m.message_id, m.room_id, m.participant_session_id, m.client_message_id, m.text, m.created_at,
@@ -59,7 +68,7 @@ func (r *MessageRepo) ListByRoom(ctx context.Context, roomID string, limit int, 
 			 FROM chat_messages m
 			 LEFT JOIN participant_sessions p ON m.participant_session_id = p.participant_session_id
 			 WHERE m.room_id = ?
-			 ORDER BY m.created_at DESC
+			 ORDER BY m.created_at DESC, m.message_id DESC
 			 LIMIT ?`, roomID, limit)
 	}
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
 )
@@ -14,6 +15,9 @@ func newRoomWithOwner(roomID, ownerID string) *domain.Room {
 		RoomID:         roomID,
 		Status:         "open",
 		OwnerSessionID: ownerID,
+		// Future expiry: the expiry gate in StartStream must not fire in tests
+		// that exercise other guards (mirror Join/Rejoin's gate order).
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
 	}
 }
 
@@ -21,10 +25,49 @@ func TestStartStreamRequiresOwner(t *testing.T) {
 	room := newRoomWithOwner("room-a", "owner-1")
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
 	// nil ingress: reaching it would panic, proving the guard fires first.
-	svc := NewStreamService(rooms, &stubStreamRepo{}, nil, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, &stubStreamRepo{}, nil, "")
 
 	if _, err := svc.StartStream(context.Background(), "room-a", "member-1"); !errors.Is(err, domain.ErrNotOwner) {
 		t.Fatalf("expected ErrNotOwner, got %v", err)
+	}
+	if room.ActiveStreamSessionID != nil {
+		t.Fatal("slot must stay free after a rejected start")
+	}
+}
+
+// TestStartStreamRejectsClosedRoom pins the room-status gate: a closed room
+// rejects new stream starts with ErrRoomClosed (surfaced by the handler as
+// 410 ROOM_UNAVAILABLE), aligning StartStream with Join/Rejoin so a start
+// racing a room close cannot bring a fresh ingress into a closed room.
+func TestStartStreamRejectsClosedRoom(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	room.Status = "closed"
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
+	// nil ingress: reaching it would panic, proving the guard fires first.
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, &stubStreamRepo{}, nil, "")
+
+	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); !errors.Is(err, domain.ErrRoomClosed) {
+		t.Fatalf("expected ErrRoomClosed, got %v", err)
+	}
+	if room.ActiveStreamSessionID != nil {
+		t.Fatal("slot must stay free after a rejected start")
+	}
+}
+
+// TestStartStreamRejectsExpiredRoom pins the expiry gate: an expired-but-open
+// room (the cleanup reap has not caught up yet, or DeleteExpired failed)
+// rejects new stream starts with ErrRoomExpired (surfaced by the handler as
+// 410 ROOM_EXPIRED) — the same gates Join/Rejoin apply, so a fresh WHIP
+// ingress cannot start in a room whose joins already answer 410.
+func TestStartStreamRejectsExpiredRoom(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	room.ExpiresAt = time.Now().UTC().Add(-time.Hour)
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
+	// nil ingress: reaching it would panic, proving the guard fires first.
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, &stubStreamRepo{}, nil, "")
+
+	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); !errors.Is(err, domain.ErrRoomExpired) {
+		t.Fatalf("expected ErrRoomExpired, got %v", err)
 	}
 	if room.ActiveStreamSessionID != nil {
 		t.Fatal("slot must stay free after a rejected start")
@@ -35,7 +78,7 @@ func TestStartStreamRejectsOccupiedSlot(t *testing.T) {
 	room := newRoomWithOwner("room-a", "owner-1")
 	room.ActiveStreamSessionID = strPtr("existing-stream")
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
-	svc := NewStreamService(rooms, &stubStreamRepo{}, nil, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, &stubStreamRepo{}, nil, "")
 
 	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); !errors.Is(err, domain.ErrStreamSlotOccupied) {
 		t.Fatalf("expected ErrStreamSlotOccupied, got %v", err)
@@ -47,7 +90,7 @@ func TestStartStreamRejectsOccupiedSlot(t *testing.T) {
 
 func TestStartStreamRequiresExistingRoom(t *testing.T) {
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{}}
-	svc := NewStreamService(rooms, &stubStreamRepo{}, nil, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, &stubStreamRepo{}, nil, "")
 
 	if _, err := svc.StartStream(context.Background(), "missing-room", "owner-1"); !errors.Is(err, domain.ErrRoomNotFound) {
 		t.Fatalf("expected ErrRoomNotFound, got %v", err)
@@ -59,7 +102,7 @@ func TestStopStreamRequiresBroadcaster(t *testing.T) {
 		"s1": {StreamSessionID: "s1", RoomID: "room-a", ParticipantSessionID: "broadcaster-1", State: "starting"},
 	}}
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": newRoomWithOwner("room-a", "owner-1")}}
-	svc := NewStreamService(rooms, streams, nil, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, nil, "")
 
 	if err := svc.StopStream(context.Background(), "room-a", "member-1", "s1"); !errors.Is(err, domain.ErrNotBroadcaster) {
 		t.Fatalf("expected ErrNotBroadcaster, got %v", err)
@@ -70,7 +113,7 @@ func TestStopStreamRequiresBroadcaster(t *testing.T) {
 }
 
 func TestStopStreamRejectsUnknownStream(t *testing.T) {
-	svc := NewStreamService(&stubRoomRepo{}, &stubStreamRepo{}, nil, "")
+	svc := NewStreamService(&stubRoomRepo{}, &stubParticipantRepo{}, &stubStreamRepo{}, nil, "")
 
 	if err := svc.StopStream(context.Background(), "room-a", "broadcaster-1", "nope"); !errors.Is(err, domain.ErrStreamNotActive) {
 		t.Fatalf("expected ErrStreamNotActive, got %v", err)
@@ -84,7 +127,7 @@ func TestStopStreamEndsSessionAndFreesSlot(t *testing.T) {
 		"s1": {StreamSessionID: "s1", RoomID: "room-a", ParticipantSessionID: "owner-1", State: "starting"},
 	}}
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
-	svc := NewStreamService(rooms, streams, nil, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, nil, "")
 
 	if err := svc.StopStream(context.Background(), "room-a", "owner-1", "s1"); err != nil {
 		t.Fatalf("StopStream returned error: %v", err)
@@ -105,7 +148,7 @@ func TestStartStreamConcurrentSingleWinner(t *testing.T) {
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
 	streams := &stubStreamRepo{}
 	ingress := &stubIngress{}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, activeParticipantRepo("room-a", "owner-1"), streams, ingress, "")
 
 	const callers = 2
 	var wg sync.WaitGroup
@@ -150,7 +193,7 @@ func TestStartStreamIngressFailureReleasesSlot(t *testing.T) {
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
 	streams := &stubStreamRepo{}
 	ingress := &stubIngress{createErr: errors.New("livekit unavailable")}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); err == nil {
 		t.Fatal("StartStream must fail when ingress creation fails")
@@ -171,7 +214,7 @@ func TestStartStreamStreamRowFailureDeletesIngressAndReleasesSlot(t *testing.T) 
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
 	streams := &stubStreamRepo{createErr: errors.New("insert failed")}
 	ingress := &stubIngress{}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); err == nil {
 		t.Fatal("StartStream must fail when the stream row cannot be inserted")
@@ -181,6 +224,57 @@ func TestStartStreamStreamRowFailureDeletesIngressAndReleasesSlot(t *testing.T) 
 	}
 	if len(ingress.deleted) != 1 || ingress.deleted[0] != "ing-room-a" {
 		t.Fatalf("expected the ingress to be deleted, got %v", ingress.deleted)
+	}
+}
+
+// TestStartStreamAbortsWhenBroadcasterLeftDuringStart pins the claim→insert
+// window: LeaveRoom resolves the stream from the room's slot and cannot see a
+// claimed-but-not-yet-inserted row, so a broadcaster leave landing between
+// ClaimActiveStream and the row insert would otherwise leak the slot and the
+// live ingress. StartStream re-checks the broadcaster after the insert and
+// runs the full termination sequence when the session has left (or is gone).
+func TestStartStreamAbortsWhenBroadcasterLeftDuringStart(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
+	leftAt := time.Now().UTC()
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1": {ParticipantSessionID: "owner-1", RoomID: "room-a", Role: "owner", LeftAt: &leftAt},
+	}}
+	streams := &stubStreamRepo{}
+	ingress := &stubIngress{}
+	svc := NewStreamService(rooms, participants, streams, ingress, "")
+
+	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); !errors.Is(err, domain.ErrBroadcasterGone) {
+		t.Fatalf("expected ErrBroadcasterGone, got %v", err)
+	}
+	if room.ActiveStreamSessionID != nil {
+		t.Fatalf("slot must be released after the broadcaster-left abort, got %q", *room.ActiveStreamSessionID)
+	}
+	if len(streams.ended) != 1 {
+		t.Fatalf("the stream row must be ended, got %v", streams.ended)
+	}
+	if len(ingress.deleted) != 1 || ingress.deleted[0] != "ing-room-a" {
+		t.Fatalf("the ingress must be deleted, got %v", ingress.deleted)
+	}
+}
+
+// TestStartStreamKeepsRunningWhenBroadcasterCheckFails pins the degraded
+// path: a transient broadcaster lookup failure is logged and the start
+// proceeds — LeaveRoom covers a leave that lands after the re-check.
+func TestStartStreamKeepsRunningWhenBroadcasterCheckFails(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
+	participants := &stubParticipantRepo{getErr: errors.New("db unavailable")}
+	streams := &stubStreamRepo{}
+	ingress := &stubIngress{}
+	svc := NewStreamService(rooms, participants, streams, ingress, "")
+
+	res, err := svc.StartStream(context.Background(), "room-a", "owner-1")
+	if err != nil {
+		t.Fatalf("a transient broadcaster lookup failure must not fail the start, got %v", err)
+	}
+	if room.ActiveStreamSessionID == nil || *room.ActiveStreamSessionID != res.StreamSessionID {
+		t.Fatalf("slot must stay claimed when the broadcaster is still active, got %v", room.ActiveStreamSessionID)
 	}
 }
 
@@ -196,7 +290,7 @@ func TestStartStreamIngressFailureReleasesSlotOnDetachedContext(t *testing.T) {
 		createErr: context.Canceled,
 		onCreate:  cancel, // request context dies during the LiveKit call
 	}
-	svc := NewStreamService(rooms, &stubStreamRepo{}, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, &stubStreamRepo{}, ingress, "")
 
 	if _, err := svc.StartStream(ctx, "room-a", "owner-1"); err == nil {
 		t.Fatal("StartStream must fail when ingress creation fails")
@@ -216,7 +310,7 @@ func TestStartStreamRowFailureCompensatesOnDetachedContext(t *testing.T) {
 	defer cancel()
 	ingress := &stubIngress{onCreate: cancel} // context dies right after ingress creation
 	streams := &stubStreamRepo{createErr: errors.New("insert failed")}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if _, err := svc.StartStream(ctx, "room-a", "owner-1"); err == nil {
 		t.Fatal("StartStream must fail when the stream row cannot be inserted")
@@ -245,7 +339,7 @@ func TestStopStreamRejectsForeignRoom(t *testing.T) {
 		},
 	}}
 	ingress := &stubIngress{}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if err := svc.StopStream(context.Background(), "room-a", "owner-1", "s1"); !errors.Is(err, domain.ErrStreamNotActive) {
 		t.Fatalf("expected ErrStreamNotActive for a foreign room, got %v", err)
@@ -279,7 +373,7 @@ func TestStopStreamRunsDeleteEndClearInOrder(t *testing.T) {
 		events: &events,
 	}
 	ingress := &stubIngress{events: &events}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if err := svc.StopStream(context.Background(), "room-a", "owner-1", "s1"); err != nil {
 		t.Fatalf("StopStream returned error: %v", err)
@@ -313,7 +407,7 @@ func TestEndActiveStreamRunsDeleteEndClearInOrder(t *testing.T) {
 		events: &events,
 	}
 	ingress := &stubIngress{events: &events}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if err := svc.EndActiveStream(context.Background(), streams.streams["s1"]); err != nil {
 		t.Fatalf("EndActiveStream returned error: %v", err)
@@ -343,7 +437,7 @@ func TestEndActiveStreamContinuesWhenIngressDeleteFails(t *testing.T) {
 		},
 	}}
 	ingress := &stubIngress{deleteErr: errors.New("livekit unavailable")}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if err := svc.EndActiveStream(context.Background(), streams.streams["s1"]); err != nil {
 		t.Fatalf("EndActiveStream must not fail when only the ingress delete fails, got %v", err)
@@ -374,7 +468,7 @@ func TestEndActiveStreamByIngressEndsStream(t *testing.T) {
 		},
 	}}
 	ingress := &stubIngress{}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if err := svc.EndActiveStreamByIngress(context.Background(), "ing-1"); err != nil {
 		t.Fatalf("EndActiveStreamByIngress returned error: %v", err)
@@ -409,7 +503,7 @@ func TestEndActiveStreamPersistenceSurvivesCancelledCallerContext(t *testing.T) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ingress := &stubIngress{deleteErr: context.Canceled, onDelete: cancel}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if err := svc.EndActiveStream(ctx, streams.streams["s1"]); err != nil {
 		t.Fatalf("EndActiveStream must persist cleanup despite a dead caller context, got %v", err)
@@ -442,7 +536,7 @@ func TestEndActiveStreamReleasesSlotEvenWhenEndFails(t *testing.T) {
 		endErr: endErr,
 	}
 	ingress := &stubIngress{}
-	svc := NewStreamService(rooms, streams, ingress, "")
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	err := svc.EndActiveStream(context.Background(), streams.streams["s1"])
 	if !errors.Is(err, endErr) {
@@ -454,7 +548,7 @@ func TestEndActiveStreamReleasesSlotEvenWhenEndFails(t *testing.T) {
 }
 
 func TestEndActiveStreamByIngressUnknownIngress(t *testing.T) {
-	svc := NewStreamService(&stubRoomRepo{}, &stubStreamRepo{}, &stubIngress{}, "")
+	svc := NewStreamService(&stubRoomRepo{}, &stubParticipantRepo{}, &stubStreamRepo{}, &stubIngress{}, "")
 
 	if err := svc.EndActiveStreamByIngress(context.Background(), "missing"); !errors.Is(err, domain.ErrStreamNotActive) {
 		t.Fatalf("expected ErrStreamNotActive, got %v", err)

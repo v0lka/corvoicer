@@ -85,7 +85,7 @@ func main() {
 
 	// Services
 	inviteService := service.NewInviteService(cfg.InviteTokenSecret)
-	streamService := service.NewStreamService(roomRepo, streamRepo, ingressService, cfg.WHIPBaseURL)
+	streamService := service.NewStreamService(roomRepo, participantRepo, streamRepo, ingressService, cfg.WHIPBaseURL)
 	roomService := service.NewRoomService(roomRepo, participantRepo, streamRepo, inviteService, roomServiceClient, streamService, cfg.RoomDefaultTTL, cfg.RoomMaxParticipants)
 	messageService := service.NewMessageService(messageRepo, participantRepo, cfg.ChatMaxPerRoom)
 
@@ -456,9 +456,14 @@ func cleanupReporter(stats sqlite.CleanupStats) {
 // for closed rooms that are not yet expired (see
 // RoomService.ReconcileClosedRooms): a participant whose removal failed
 // during close stays connected to a room that already rejects every join and
-// rejoin, and the reconciliation pass bounds that orphan's lifetime to the
-// reconciliation interval. The immediate first pass also covers orphans left
-// by a restart after a partial close.
+// rejoin; the pass re-attempts the disconnect + left_at pair on every tick
+// (a session whose removal failed is left active for the next tick), so the
+// orphan's lifetime is bounded by the room's expiry. The pass also ends any
+// active stream still attached to a closed room: a start slipping past
+// CloseRoom's post-commit re-read leaves exactly such an orphan (live WHIP
+// ingress, 409-locked slot), which the pass terminates on every tick while
+// the room is closed and unexpired. The immediate first pass also covers
+// orphans left by a restart after a partial close.
 func runCloseReconciliation(ctx context.Context, rooms *service.RoomService, interval time.Duration) {
 	run := func() {
 		if err := rooms.ReconcileClosedRooms(ctx); err != nil {

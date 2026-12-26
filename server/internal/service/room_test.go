@@ -23,7 +23,7 @@ func newRoomServiceForTest(rooms *stubRoomRepo, participants *stubParticipantRep
 		lk,
 		// The real StreamService is the StreamEnder: RoomService delegates the
 		// whole termination sequence to it.
-		NewStreamService(rooms, streams, ingress, ""),
+		NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, ""),
 		testRoomTTL,
 		testMaxParticipants,
 	)
@@ -34,7 +34,7 @@ func TestCreateRoomInitialState(t *testing.T) {
 	participants := &stubParticipantRepo{}
 	streams := &stubStreamRepo{}
 	invites := NewInviteService(testInviteSecret)
-	svc := NewRoomService(rooms, participants, streams, invites, &stubLiveKit{}, NewStreamService(rooms, streams, &stubIngress{}, ""), testRoomTTL, testMaxParticipants)
+	svc := NewRoomService(rooms, participants, streams, invites, &stubLiveKit{}, NewStreamService(rooms, &stubParticipantRepo{}, streams, &stubIngress{}, ""), testRoomTTL, testMaxParticipants)
 
 	res, err := svc.CreateRoom(context.Background(), "Alice")
 	if err != nil {
@@ -627,6 +627,35 @@ func TestCloseRoomIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestCloseRoomReportsSuccessWhenListActiveParticipantsFails pins the
+// best-effort close contract: after the status commit a failing
+// ListActiveByRoom is logged and the close still reports success — the
+// reconciliation pass retries the disconnect + left_at pair for sessions
+// still marked active on later ticks.
+func TestCloseRoomReportsSuccessWhenListActiveParticipantsFails(t *testing.T) {
+	room := validRoomForJoin()
+	room.OwnerSessionID = "owner-1"
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{listErr: errors.New("db unavailable")}
+	lk := &stubLiveKit{}
+	ender := &stubStreamEnder{}
+	svc := NewRoomService(rooms, participants, &stubStreamRepo{}, NewInviteService(testInviteSecret), lk, ender, testRoomTTL, testMaxParticipants)
+
+	res, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1")
+	if err != nil {
+		t.Fatalf("CloseRoom must report success after the status commit despite a failing ListActiveByRoom, got %v", err)
+	}
+	if !res.Closed {
+		t.Fatal("CloseRoom result must report closed=true")
+	}
+	if rooms.rooms[room.RoomID].Status != "closed" {
+		t.Fatalf("room status = %q, want closed", rooms.rooms[room.RoomID].Status)
+	}
+	if len(lk.removeCalls) != 0 || len(participants.leftCalls) != 0 {
+		t.Fatalf("no disconnect work may run when the active list cannot be read, removes=%v lefts=%v", lk.removeCalls, participants.leftCalls)
+	}
+}
+
 // TestCloseRoomDelegatesToStreamEnder proves the close path does not
 // duplicate the termination sequence: the active stream is handed to the
 // StreamEnder exactly once and the room layer never ends it itself.
@@ -705,6 +734,44 @@ func TestCloseRoomContinuesWhenStreamEnderFails(t *testing.T) {
 	}
 }
 
+// TestCloseRoomEndsStreamClaimedDuringClose pins the post-commit re-check:
+// the close resolves the active stream from the stream repository after the
+// status commit — not from the pre-close snapshot — so a start that claims
+// the slot in the window between the close's room read and its status commit
+// is still terminated with the room.
+func TestCloseRoomEndsStreamClaimedDuringClose(t *testing.T) {
+	room := validRoomForJoin()
+	room.RoomID = "room-close"
+	room.OwnerSessionID = "owner-1"
+	// No active-stream snapshot on the room: the slot was claimed after the
+	// close read it, but the stream row is already live in the repository.
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
+	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
+		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+	}}
+	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
+		"s1": {
+			StreamSessionID:      "s1",
+			RoomID:               room.RoomID,
+			ParticipantSessionID: "owner-1",
+			State:                "starting",
+			IngressID:            strPtr("ing-1"),
+		},
+	}}
+	ender := &stubStreamEnder{}
+	svc := NewRoomService(rooms, participants, streams, NewInviteService(testInviteSecret), &stubLiveKit{}, ender, testRoomTTL, testMaxParticipants)
+
+	if _, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1"); err != nil {
+		t.Fatalf("CloseRoom returned error: %v", err)
+	}
+	if len(ender.calls) != 1 || ender.calls[0].StreamSessionID != "s1" {
+		t.Fatalf("the stream claimed during the close must still be ended via StreamEnder, got %v", ender.calls)
+	}
+	if rooms.rooms[room.RoomID].Status != "closed" {
+		t.Fatalf("room status = %q, want closed", rooms.rooms[room.RoomID].Status)
+	}
+}
+
 // TestReconcileClosedRoomsReDisconnectsActiveSessions proves the
 // reconciliation pass re-runs the best-effort close effects: every session a
 // failed close left active in a closed room is removed from LiveKit and
@@ -755,8 +822,9 @@ func TestReconcileClosedRoomsIsIdempotentForCleanRooms(t *testing.T) {
 }
 
 // TestReconcileClosedRoomsContinuesWhenRemoveParticipantFails proves a
-// failing LiveKit removal does not skip the left_at write, so the next
-// reconciliation tick converges on the DB side first.
+// failing LiveKit removal does not write the orphan away: the session stays
+// marked active (no left_at write), so the next tick retries the
+// disconnect + left_at pair until the room expires and is reaped.
 func TestReconcileClosedRoomsContinuesWhenRemoveParticipantFails(t *testing.T) {
 	rooms, participants, lk, svc, _ := closeRoomFixture()
 	rooms.closedRoomIDs = []string{"room-close"}
@@ -765,8 +833,11 @@ func TestReconcileClosedRoomsContinuesWhenRemoveParticipantFails(t *testing.T) {
 	if err := svc.ReconcileClosedRooms(context.Background()); err != nil {
 		t.Fatalf("ReconcileClosedRooms must not fail on LiveKit errors, got %v", err)
 	}
-	if len(participants.leftCalls) != 2 {
-		t.Fatalf("expected left_at writes even when RemoveParticipant fails, got %v", participants.leftCalls)
+	if len(lk.removeCalls) != 2 {
+		t.Fatalf("both participants must still be attempted, got %v", lk.removeCalls)
+	}
+	if len(participants.leftCalls) != 0 {
+		t.Fatalf("a failed removal must not write left_at; sessions must stay retryable, got %v", participants.leftCalls)
 	}
 }
 
@@ -786,9 +857,63 @@ func TestReconcileClosedRoomsOnlyTouchesClosedRooms(t *testing.T) {
 	}
 }
 
+// TestReconcileClosedRoomsEndsOrphanStream pins the closed-room stream
+// backstop: a start slipping between CloseRoom's status commit and its
+// post-commit re-read — or after the re-read, while the participant loop
+// runs — can leave a live WHIP ingress and a 409-locked slot in a closed
+// room. The reconciliation pass treats any active stream attached to a
+// closed room as an orphan and runs the full termination sequence on it
+// (real StreamService as the StreamEnder: delete ingress -> end session ->
+// release slot); once ended, the next pass leaves the room untouched.
+func TestReconcileClosedRoomsEndsOrphanStream(t *testing.T) {
+	room := validRoomForJoin()
+	room.RoomID = "room-close"
+	room.OwnerSessionID = "owner-1"
+	room.ActiveStreamSessionID = strPtr("s1")
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}, closedRoomIDs: []string{room.RoomID}}
+	// No active participant sessions: the participant part of the pass is a
+	// no-op; the orphan stream is the only work to do.
+	participants := &stubParticipantRepo{}
+	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
+		"s1": {
+			StreamSessionID:      "s1",
+			RoomID:               room.RoomID,
+			ParticipantSessionID: "owner-1",
+			State:                "starting",
+			IngressID:            strPtr("ing-1"),
+		},
+	}}
+	ingress := &stubIngress{}
+	svc := NewRoomService(rooms, participants, streams, NewInviteService(testInviteSecret), &stubLiveKit{},
+		NewStreamService(rooms, participants, streams, ingress, ""), testRoomTTL, testMaxParticipants)
+
+	if err := svc.ReconcileClosedRooms(context.Background()); err != nil {
+		t.Fatalf("ReconcileClosedRooms returned error: %v", err)
+	}
+	if len(ingress.deleted) != 1 || ingress.deleted[0] != "ing-1" {
+		t.Fatalf("the orphan ingress must be deleted, got %v", ingress.deleted)
+	}
+	if streams.streams["s1"].EndedAt == nil {
+		t.Fatal("the orphan stream session must be marked ended")
+	}
+	if rooms.rooms[room.RoomID].ActiveStreamSessionID != nil {
+		t.Fatalf("the room's slot must be released, got %v", rooms.rooms[room.RoomID].ActiveStreamSessionID)
+	}
+
+	// Idempotent across ticks: with the orphan ended, the next pass is a no-op.
+	if err := svc.ReconcileClosedRooms(context.Background()); err != nil {
+		t.Fatalf("second ReconcileClosedRooms returned error: %v", err)
+	}
+	if len(ingress.deleted) != 1 {
+		t.Fatalf("an ended orphan must not be re-ended, got ingress deletions %v", ingress.deleted)
+	}
+}
+
 // TestCloseRoomContinuesWhenRemoveParticipantFails guards that a failed
 // LiveKit disconnect of one participant neither fails the close nor skips
-// the remaining participants.
+// the remaining participants — and leaves the failed session marked active
+// (no left_at write), so the close-reconciliation pass retries the
+// disconnect + left_at pair instead of writing the orphan connection away.
 func TestCloseRoomContinuesWhenRemoveParticipantFails(t *testing.T) {
 	_, participants, lk, svc, room := closeRoomFixture()
 	lk.removeErrFor = map[string]error{"owner-1": errors.New("livekit down")}
@@ -803,8 +928,8 @@ func TestCloseRoomContinuesWhenRemoveParticipantFails(t *testing.T) {
 	if len(lk.removeCalls) != 2 {
 		t.Fatalf("both participants must be attempted, got %v", lk.removeCalls)
 	}
-	if len(participants.leftCalls) != 2 {
-		t.Fatalf("left_at must be set for both participants, got %v", participants.leftCalls)
+	if len(participants.leftCalls) != 1 || participants.leftCalls[0] != "member-1" {
+		t.Fatalf("only member-1 must be marked left; owner-1 must stay active for reconciliation, got %v", participants.leftCalls)
 	}
 }
 

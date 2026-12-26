@@ -47,8 +47,20 @@ func (h *StreamHandler) StartStream(w http.ResponseWriter, r *http.Request) {
 			api.WriteError(w, http.StatusForbidden, "NOT_OWNER", "only the room owner can start a stream")
 			return
 		}
+		if errors.Is(err, domain.ErrRoomClosed) {
+			api.WriteError(w, http.StatusGone, "ROOM_UNAVAILABLE", "room is no longer available")
+			return
+		}
+		if errors.Is(err, domain.ErrRoomExpired) {
+			api.WriteError(w, http.StatusGone, "ROOM_EXPIRED", "room has expired")
+			return
+		}
 		if errors.Is(err, domain.ErrStreamSlotOccupied) {
 			api.WriteError(w, http.StatusConflict, "STREAM_SLOT_OCCUPIED", "another stream is already active in this room")
+			return
+		}
+		if errors.Is(err, domain.ErrBroadcasterGone) {
+			api.WriteError(w, http.StatusConflict, "BROADCASTER_GONE", "the broadcaster left the room during stream start; the stream was aborted")
 			return
 		}
 		if errors.Is(err, domain.ErrRoomNotFound) {

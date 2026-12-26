@@ -107,12 +107,25 @@ func (s *stubRoomRepo) CountActive(ctx context.Context) (int, error) { return 0,
 type stubParticipantRepo struct {
 	byID          map[string]*domain.ParticipantSession
 	created       []*domain.ParticipantSession
+	getErr        error
+	listErr       error
 	leftCalls     []string
 	kickCalls     []string
 	kickErr       error
 	clearCalls    []string
 	mutedStates   map[string]bool
 	mutedSetOrder []bool
+}
+
+// activeParticipantRepo returns a participant stub in which the given session
+// ids are active (not left) members of roomID — the state StartStream's
+// post-insert broadcaster re-check expects for a streaming owner.
+func activeParticipantRepo(roomID string, ids ...string) *stubParticipantRepo {
+	s := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{}}
+	for _, id := range ids {
+		s.byID[id] = &domain.ParticipantSession{ParticipantSessionID: id, RoomID: roomID, Role: "owner"}
+	}
+	return s
 }
 
 func (s *stubParticipantRepo) Create(ctx context.Context, p *domain.ParticipantSession) error {
@@ -140,6 +153,9 @@ func (s *stubParticipantRepo) CreateIfCapacity(ctx context.Context, p *domain.Pa
 }
 
 func (s *stubParticipantRepo) GetByID(ctx context.Context, id string) (*domain.ParticipantSession, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
 	p, ok := s.byID[id]
 	if !ok {
 		return nil, domain.ErrParticipantNotFound
@@ -207,6 +223,9 @@ func (s *stubParticipantRepo) SetMutedByOwner(ctx context.Context, participantSe
 }
 
 func (s *stubParticipantRepo) ListActiveByRoom(ctx context.Context, roomID string) ([]domain.ParticipantSession, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
 	var active []domain.ParticipantSession
 	for _, p := range s.byID {
 		if p.RoomID == roomID && p.LeftAt == nil {

@@ -234,7 +234,7 @@ func newTestRoomHandler() *RoomHandler {
 		streams,
 		service.NewInviteService(testInviteKey),
 		nil,
-		service.NewStreamService(rooms, streams, nil, ""),
+		service.NewStreamService(rooms, participants, streams, nil, ""),
 		time.Hour,
 		16,
 	)
@@ -420,7 +420,7 @@ func TestRejoinRoomFullRoomReturns409(t *testing.T) {
 		streams,
 		service.NewInviteService(testInviteKey),
 		nil,
-		service.NewStreamService(rooms, streams, nil, ""),
+		service.NewStreamService(rooms, participants, streams, nil, ""),
 		time.Hour,
 		16,
 	)
@@ -480,7 +480,7 @@ func closeRoomFixture(t *testing.T) (*http.ServeMux, *memRoomRepo, *memParticipa
 		streams,
 		service.NewInviteService(testInviteKey),
 		lk,
-		service.NewStreamService(rooms, streams, nil, ""),
+		service.NewStreamService(rooms, participants, streams, nil, ""),
 		time.Hour,
 		16,
 	)
@@ -676,7 +676,7 @@ func kickFixture(t *testing.T) (*http.ServeMux, *memRoomRepo, *memParticipantRep
 		streams,
 		service.NewInviteService(testInviteKey),
 		lk,
-		service.NewStreamService(rooms, streams, nil, ""),
+		service.NewStreamService(rooms, participants, streams, nil, ""),
 		time.Hour,
 		16,
 	)

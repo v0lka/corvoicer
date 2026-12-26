@@ -227,7 +227,12 @@ func (s *RoomService) LeaveRoom(ctx context.Context, participantSessionID string
 		return err
 	}
 
-	// If the leaving participant is the active broadcaster, end the stream
+	// If the leaving participant is the active broadcaster, end the stream.
+	// The stream is resolved from the room's slot: a start that has claimed
+	// the slot but not yet inserted its row yields ErrStreamNotActive here —
+	// swallowed on purpose, because StartStream re-checks the broadcaster
+	// after the insert and tears the stream down itself (the leave cannot
+	// end a stream it cannot see).
 	if room.ActiveStreamSessionID != nil {
 		stream, err := s.streams.GetByID(ctx, *room.ActiveStreamSessionID)
 		if err == nil && stream.ParticipantSessionID == participantSessionID {
@@ -258,11 +263,16 @@ type CloseRoomResult struct {
 // CloseRoom shuts a room down on the owner's request. It is idempotent: an
 // already-closed room answers success without repeating the close effects.
 // The sequence is: owner check -> status = closed (the authoritative commit)
-// -> end the active stream via StreamEnder -> disconnect every active
-// participant from LiveKit and mark them left. After the status commit the
-// downstream steps are best-effort: their failures are logged and the close
-// still reports success, because the closed status already rejects every
-// future join and rejoin.
+// -> resolve the active stream from the repository and end it via StreamEnder
+// -> disconnect every active participant from LiveKit and mark them left.
+// The stream is resolved after the status commit — not from the pre-close
+// snapshot — so a start that claims the slot while the close is in flight is
+// still terminated. After the status commit the downstream steps are
+// best-effort: their failures are logged and the close still reports success,
+// because the closed status already rejects every future join and rejoin. A
+// participant whose LiveKit removal fails is deliberately NOT marked left:
+// the session stays active, so ReconcileClosedRooms retries the disconnect +
+// left_at pair until it succeeds (bounded by the room's expiry).
 func (s *RoomService) CloseRoom(ctx context.Context, roomID, requesterSessionID string) (*CloseRoomResult, error) {
 	room, err := s.rooms.GetByID(ctx, roomID)
 	if err != nil {
@@ -282,30 +292,42 @@ func (s *RoomService) CloseRoom(ctx context.Context, roomID, requesterSessionID 
 		return nil, fmt.Errorf("set room status closed: %w", err)
 	}
 
-	// End the active stream through the single termination sequence.
-	if room.ActiveStreamSessionID != nil {
-		stream, err := s.streams.GetByID(ctx, *room.ActiveStreamSessionID)
-		if err == nil {
-			if err := s.streamEnder.EndActiveStream(ctx, stream); err != nil {
-				slog.Error("failed to end stream during close", "stream_session_id", stream.StreamSessionID, "error", err)
-			}
-		} else if !errors.Is(err, domain.ErrStreamNotActive) {
-			slog.Error("unexpected error fetching stream on close", "error", err)
+	// End the active stream through the single termination sequence. The
+	// authoritative lookup is the repository, re-checked after the status
+	// commit: the pre-close snapshot field can miss a start that claims the
+	// slot in the window between GetByID and SetStatus.
+	stream, err := s.streams.GetActiveByRoom(ctx, roomID)
+	if err == nil {
+		if err := s.streamEnder.EndActiveStream(ctx, stream); err != nil {
+			slog.Error("failed to end stream during close", "stream_session_id", stream.StreamSessionID, "error", err)
 		}
+	} else if !errors.Is(err, domain.ErrStreamNotActive) {
+		slog.Error("unexpected error fetching stream on close", "error", err)
 	}
 
 	// Disconnect every still-active participant (the owner included) from
-	// LiveKit and mark the sessions left.
+	// LiveKit and mark the sessions left. Best-effort per the close
+	// contract: the status commit already succeeded, so this failure is
+	// logged and the close still reports success — the reconciliation pass
+	// retries the disconnect + left_at pair for sessions still marked active.
 	active, err := s.participants.ListActiveByRoom(ctx, roomID)
 	if err != nil {
-		return nil, fmt.Errorf("list active participants: %w", err)
+		slog.Error("failed to list active participants during close; reconciliation will retry", "room_id", roomID, "error", err)
+		return &CloseRoomResult{Closed: true}, nil
 	}
 	for _, p := range active {
 		if err := s.lkRoomService.RemoveParticipant(ctx, roomID, p.ParticipantSessionID); err != nil {
-			slog.Error("failed to remove participant during close", "participant_session_id", p.ParticipantSessionID, "error", err)
+			// Leave the session active (no left_at write): the reconciliation
+			// pass re-attempts the disconnect + left_at pair for sessions
+			// still marked active, so the orphan connection stays bounded
+			// instead of being written away behind a failed removal.
+			// participant_session_id is deliberately not logged: session ids
+			// are bearer-equivalent credentials (see SECURITY.md).
+			slog.Error("failed to remove participant during close; session left active for reconciliation", "room_id", roomID, "error", err)
+			continue
 		}
 		if err := s.participants.SetLeftAt(ctx, p.ParticipantSessionID); err != nil {
-			slog.Error("failed to set left_at during close", "participant_session_id", p.ParticipantSessionID, "error", err)
+			slog.Error("failed to set left_at during close", "room_id", roomID, "error", err)
 		}
 	}
 
@@ -320,8 +342,12 @@ func (s *RoomService) CloseRoom(ctx context.Context, roomID, requesterSessionID 
 // rejoin. The reconciliation pass — run on the cleanup schedule in
 // cmd/server/main.go — finds such rooms by their sessions that are still
 // marked active and re-attempts the disconnect and the left_at write until
-// the room expires and is reaped. It is idempotent: a fully processed closed
-// room has no active sessions left.
+// the room expires and is reaped. It also ends any active stream still
+// attached to a closed room: such a stream is an orphan by definition,
+// because CloseRoom's post-commit re-read ends the stream it can see and a
+// start slipping past that re-read inserts its row afterwards. The pass is
+// idempotent: a fully processed closed room has no active sessions and no
+// active stream left.
 func (s *RoomService) ReconcileClosedRooms(ctx context.Context) error {
 	roomIDs, err := s.rooms.ListClosedNotExpired(ctx)
 	if err != nil {
@@ -336,11 +362,34 @@ func (s *RoomService) ReconcileClosedRooms(ctx context.Context) error {
 		}
 		for _, p := range active {
 			if err := s.lkRoomService.RemoveParticipant(ctx, roomID, p.ParticipantSessionID); err != nil {
-				slog.Error("failed to remove participant during close reconciliation", "room_id", roomID, "participant_session_id", p.ParticipantSessionID, "error", err)
+				// Leave the session active (no left_at write): the next tick
+				// retries the disconnect + left_at pair, so the orphan stays
+				// bounded by the room's expiry instead of being written away
+				// behind a failed removal.
+				// participant_session_id is deliberately not logged: session
+				// ids are bearer-equivalent credentials (see SECURITY.md).
+				slog.Error("failed to remove participant during close reconciliation; session left active for the next tick", "room_id", roomID, "error", err)
+				continue
 			}
 			if err := s.participants.SetLeftAt(ctx, p.ParticipantSessionID); err != nil {
-				slog.Error("failed to set left_at during close reconciliation", "participant_session_id", p.ParticipantSessionID, "error", err)
+				slog.Error("failed to set left_at during close reconciliation", "room_id", roomID, "error", err)
 			}
+		}
+
+		// Stream backstop: a start slipping between CloseRoom's status commit
+		// and its post-commit re-read — or after the re-read, while the
+		// participant loop runs — can leave a live WHIP ingress and a
+		// 409-locked slot in a closed room. Any active stream attached to a
+		// closed room is an orphan by definition, so this pass runs the full
+		// termination sequence on it (delete ingress -> end session -> release
+		// slot), retrying on each tick while the room is closed and unexpired.
+		stream, err := s.streams.GetActiveByRoom(ctx, roomID)
+		if err == nil {
+			if err := s.streamEnder.EndActiveStream(ctx, stream); err != nil {
+				slog.Error("failed to end orphan stream during close reconciliation", "room_id", roomID, "stream_session_id", stream.StreamSessionID, "error", err)
+			}
+		} else if !errors.Is(err, domain.ErrStreamNotActive) {
+			slog.Error("unexpected error fetching stream during close reconciliation", "room_id", roomID, "error", err)
 		}
 	}
 
@@ -460,8 +509,10 @@ func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSess
 	if err := s.lkRoomService.MuteParticipantTrack(ctx, roomID, targetSessionID, mute); err != nil {
 		// Rollback DB to the authoritative prior value to maintain consistency
 		if rbErr := s.participants.SetMutedByOwner(ctx, targetSessionID, target.MutedByOwner); rbErr != nil {
+			// participant_session_id is deliberately not logged: session ids
+			// are bearer-equivalent credentials (see SECURITY.md).
 			slog.Error("failed to rollback muted_by_owner after LiveKit mute failure",
-				"participant", targetSessionID, "intended_mute", mute, "rollback_error", rbErr)
+				"room_id", roomID, "intended_mute", mute, "rollback_error", rbErr)
 		}
 		return fmt.Errorf("mute participant track: %w", err)
 	}

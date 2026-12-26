@@ -40,7 +40,7 @@ internal/domain             entities and sentinel errors, stdlib only
 | Domain | `server/internal/domain` | `Room`, `ParticipantSession`, `StreamSession`, `ChatMessage`, sentinel errors | stdlib only |
 | Config | `server/internal/config` | Environment variable parsing and validation | stdlib |
 
-`RoomService` depends on narrow interfaces it defines itself (`LiveKitRoomService`, `StreamEnder`) and `StreamService` depends on `IngressManager` (`CreateWHIPIngress`, `DeleteIngress`), so the service layer stays mockable; `*StreamService` satisfies `StreamEnder` and `*livekit.IngressService` satisfies `IngressManager`.
+`RoomService` depends on narrow interfaces it defines itself (`LiveKitRoomService`, `StreamEnder`) and `StreamService` depends on `IngressManager` (`CreateWHIPIngress`, `DeleteIngress`) plus the repository interfaces it composes (`RoomRepository`, `ParticipantRepository` for the post-insert broadcaster re-check, `StreamRepository`), so the service layer stays mockable; `*StreamService` satisfies `StreamEnder` and `*livekit.IngressService` satisfies `IngressManager`.
 
 The LiveKit webhook (`livekitWebhook` in `server/cmd/server/main.go`) sits in the entry layer and depends on one narrow interface, `streamTerminator` (`EndActiveStreamByIngress`), satisfied by `*service.StreamService`; it receives no repository instances, so the `ingress_ended` path reaches persistence only through the service layer and issues no outbound LiveKit call (the ingress already ended).
 

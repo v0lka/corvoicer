@@ -10,6 +10,7 @@ var (
 	ErrInvalidInviteToken  = errors.New("invalid invite token")
 	ErrStreamSlotOccupied  = errors.New("stream slot is already occupied")
 	ErrStreamNotActive     = errors.New("no active stream in room")
+	ErrBroadcasterGone     = errors.New("broadcaster session is no longer active in the room")
 	ErrNotBroadcaster      = errors.New("participant is not the broadcaster")
 	ErrNotOwner            = errors.New("participant is not the room owner")
 	ErrParticipantNotFound = errors.New("participant not found")

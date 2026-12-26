@@ -26,10 +26,11 @@ func detachedCleanupContext(ctx context.Context) (context.Context, context.Cance
 }
 
 type StreamService struct {
-	rooms       repository.RoomRepository
-	streams     repository.StreamRepository
-	ingress     IngressManager
-	whipBaseURL string
+	rooms        repository.RoomRepository
+	participants repository.ParticipantRepository
+	streams      repository.StreamRepository
+	ingress      IngressManager
+	whipBaseURL  string
 }
 
 // IngressManager abstracts the LiveKit ingress lifecycle used by StreamService.
@@ -40,11 +41,12 @@ type IngressManager interface {
 
 func NewStreamService(
 	rooms repository.RoomRepository,
+	participants repository.ParticipantRepository,
 	streams repository.StreamRepository,
 	ingress IngressManager,
 	whipBaseURL string,
 ) *StreamService {
-	return &StreamService{rooms: rooms, streams: streams, ingress: ingress, whipBaseURL: whipBaseURL}
+	return &StreamService{rooms: rooms, participants: participants, streams: streams, ingress: ingress, whipBaseURL: whipBaseURL}
 }
 
 type StartStreamResult struct {
@@ -64,6 +66,28 @@ func (s *StreamService) StartStream(ctx context.Context, roomID, participantSess
 	// Only the room owner can start a stream
 	if room.OwnerSessionID != participantSessionID {
 		return nil, domain.ErrNotOwner
+	}
+
+	// Room-status and expiry gates, aligned with Join/Rejoin: only an open,
+	// unexpired room accepts new streams. Together with the post-commit
+	// stream re-check in CloseRoom this narrows the start-vs-close race
+	// window but does not close it: ClaimActiveStream carries no room-status
+	// condition, so a start that slips between CloseRoom's commit and its
+	// repository re-read — or between this gate and the slot claim — can
+	// still leave a live ingress pushing into a closed room. That residual is
+	// bounded by the close-reconciliation pass: every tick ends any active
+	// stream still attached to a closed room (delete ingress -> end session
+	// -> release slot), retrying on each pass while the room is closed and
+	// unexpired.
+	if room.Status != "open" {
+		return nil, domain.ErrRoomClosed
+	}
+
+	// An expired-but-open room (the cleanup reap has not caught up yet, or
+	// DeleteExpired failed) accepts no new streams: join and rejoin already
+	// answer ErrRoomExpired, so a fresh WHIP ingress must not start either.
+	if time.Now().UTC().After(room.ExpiresAt) {
+		return nil, domain.ErrRoomExpired
 	}
 
 	// Fast pre-check: reject an obviously occupied slot before any side effect.
@@ -117,6 +141,38 @@ func (s *StreamService) StartStream(ctx context.Context, roomID, participantSess
 				"room_id", roomID, "stream_id", streamID, "error", clearErr)
 		}
 		return nil, fmt.Errorf("create stream session: %w", err)
+	}
+
+	// The broadcaster may have left the room while the ingress was being
+	// created: LeaveRoom resolves the stream from the room's slot and cannot
+	// see a claimed-but-not-yet-inserted row, so it cannot end this stream
+	// (its ErrStreamNotActive is swallowed on purpose). Re-check the
+	// broadcaster's session after the insert — a session that has left (or is
+	// gone entirely) triggers the full termination sequence here, so the
+	// common leave-during-start case does not leak the slot or the ingress.
+	// The lookup runs on a detached bounded context so a dead request context
+	// cannot disable the re-check. On a transient lookup failure the stream
+	// keeps running — LeaveRoom still covers a leave that lands after this
+	// re-check, and a stream left attached to the room is ended by the close
+	// path's post-commit re-read and the close-reconciliation pass once the
+	// room closes.
+	recheckCtx, recheckCancel := detachedCleanupContext(ctx)
+	defer recheckCancel()
+	participant, err := s.participants.GetByID(recheckCtx, participantSessionID)
+	switch {
+	case err != nil && !errors.Is(err, domain.ErrParticipantNotFound):
+		// Transient lookup failure: keep the stream running; LeaveRoom still
+		// covers a leave that lands after this re-check.
+		slog.Error("failed to re-check the broadcaster after stream start",
+			"room_id", roomID, "stream_id", streamID, "error", err)
+	case err != nil || participant.LeftAt != nil:
+		cleanupCtx, cancel := detachedCleanupContext(ctx)
+		defer cancel()
+		if endErr := s.EndActiveStream(cleanupCtx, stream); endErr != nil {
+			slog.Error("failed to end stream after the broadcaster left during start",
+				"room_id", roomID, "stream_id", streamID, "error", endErr)
+		}
+		return nil, fmt.Errorf("broadcaster left during stream start: %w", domain.ErrBroadcasterGone)
 	}
 
 	// Use configured WHIP base URL if set, otherwise use the one from LiveKit
