@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
+	lk "github.com/vkochetkov/corvoicer/server/internal/livekit"
 )
 
 func strPtrForStreamTest(s string) *string { return &s }
@@ -17,7 +18,7 @@ func newStreamForTest(id, roomID string) *domain.StreamSession {
 		ParticipantSessionID:       "p-1",
 		State:                      "starting",
 		IngressID:                  strPtrForStreamTest("ing-" + id),
-		IngressParticipantIdentity: strPtrForStreamTest("stream:" + roomID),
+		IngressParticipantIdentity: strPtrForStreamTest(lk.StreamIdentityPrefix + roomID),
 		StartedAt:                  time.Now().UTC(),
 	}
 }
