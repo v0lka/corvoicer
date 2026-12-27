@@ -8,7 +8,7 @@ Guide for autonomous coding agents working in this repository.
 - `web/` — React 18 + TypeScript + Vite 6 + Tailwind 3 SPA (`zustand` stores, `livekit-client`).
 - `deploy/config/` — local dev configs: `livekit.yaml`, `ingress.yaml`.
 - `specs/` — specification tree (architecture, domain, contract, ADR documents). Start at `specs/INDEX.md`.
-- [UI/UX roadmap](docs/development/ui-ux-roadmap.md), [stabilization results](docs/development/ui-ux-stabilization.md) and [browser probes](docs/development/stage0/README.md) — implementation history, checks and open device testing.
+- UI/UX history — stages 0–6 of the UI/UX roadmap are implemented and the 26 Dec 2026 stabilization pass fixed all 10 review findings; open acceptance items are Windows TTS, a physical Bluetooth headset, a screen reader, 200% zoom and joint sessions with people. The browser-probe setup and results are described inline in [README](README.md#server).
 - `SECURITY.md` — security policy (must be read before changes).
 - `DEPLOY.md` — production server deployment guide.
 - `README.md` — product overview, quick start, API reference.
