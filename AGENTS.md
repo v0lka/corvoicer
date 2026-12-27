@@ -4,7 +4,7 @@ Guide for autonomous coding agents working in this repository.
 
 ## Repo Overview
 
-- `server/` — Go control API (`net/http` ServeMux, SQLite via `modernc.org/sqlite`, LiveKit SDKs, embedded SPA). Requires **Go 1.26.8 or newer** (`server/go.mod` declares `go 1.26.8`).
+- `server/` — Go control API (`net/http` ServeMux, SQLite via `modernc.org/sqlite`, LiveKit SDKs, embedded SPA). Requires **Go 1.26.12 or newer** (`server/go.mod` declares `go 1.26.12`).
 - `web/` — React 18 + TypeScript + Vite 6 + Tailwind 3 SPA (`zustand` stores, `livekit-client`).
 - `deploy/config/` — local dev configs: `livekit.yaml`, `ingress.yaml`.
 - `specs/` — specification tree (architecture, domain, contract, ADR documents). Start at `specs/INDEX.md`.

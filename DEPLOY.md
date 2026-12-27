@@ -252,18 +252,18 @@ Ingress does not have pre-built binaries. Must be built from source.
 
 ### 5.1. Install Go
 
-Go is used to build both LiveKit Ingress (this section) and the Corvoicer server (section 6.5). Use **Go 1.26.8 or newer** as required by `server/go.mod`.
+Go is used to build both LiveKit Ingress (this section) and the Corvoicer server (section 6.5). Use **Go 1.26.12 or newer** as required by `server/go.mod`.
 
 ```bash
 # Download Go (replace version with current; use linux-arm64 on aarch64)
 cd /tmp
-wget https://go.dev/dl/go1.26.8.linux-amd64.tar.gz
+wget https://go.dev/dl/go1.26.12.linux-amd64.tar.gz
 
 # Remove previous version (if exists)
 rm -rf /usr/local/go
 
 # Install
-tar -C /usr/local -xzf go1.26.8.linux-amd64.tar.gz
+tar -C /usr/local -xzf go1.26.12.linux-amd64.tar.gz
 
 # Add to PATH
 echo 'export PATH=$PATH:/usr/local/go/bin' >> /etc/profile.d/go.sh
@@ -276,7 +276,7 @@ go version
 Expected output:
 
 ```
-go version go1.26.8 linux/amd64
+go version go1.26.12 linux/amd64
 ```
 
 ### 5.2. Set GOPATH
@@ -410,7 +410,7 @@ cp -r /opt/corvoicer/web/dist/* /opt/corvoicer/server/cmd/server/dist/
 ```bash
 cd /opt/corvoicer/server
 
-# Build (requires Go 1.26.8 or newer, see section 5.1)
+# Build (requires Go 1.26.12 or newer, see section 5.1)
 go build -o /opt/corvoicer/server-bin ./cmd/server/
 
 # Set permissions
