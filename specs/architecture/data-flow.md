@@ -237,7 +237,7 @@ Incoming chat messages are stored keyed by sender and `client_message_id` and st
 ```
 Video:  OBS (WHIP) ──► LiveKit Ingress (port 7985) ──► LiveKit Room (participant "stream:<room_id>") ──► viewers
 Voice:  participant mic track ──► LiveKit Room ──► other participants
-Chat:   participant ──► LiveKit text stream (local speech only on consent) ──► other participants
+Chat:   participant ──► LiveKit text stream ──► other participants (local speech per listener settings)
 History: participant ──► Control API ──► SQLite
 ```
 

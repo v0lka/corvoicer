@@ -1998,7 +1998,7 @@ invalid ROOM_DEFAULT_TTL "..."
 
 ## Upgrading chat and audio controls
 
-Follow the [database upgrade procedure](#19-application-update) and refresh all clients. The SPA sends live text on `corvoicer.chat.v2` and saves messages over REST. It accepts legacy LiveKit chat events as plain text only. Old clients cannot read history through the retired GET route. Check that listeners must opt in to speech again after a reload and that old messages are never spoken automatically.
+Follow the [database upgrade procedure](#19-application-update) and refresh all clients. The SPA sends live text on `corvoicer.chat.v2` and saves messages over REST. It accepts legacy LiveKit chat events as plain text only. Old clients cannot read history through the retired GET route. Check that new marked messages from other participants play by default. Select **Off** in **Speech** and verify that playback stops. Reload and verify that **All marked messages** is selected again and history stays silent.
 
 Test the microphone and speaker controls over HTTPS. The browser may restrict output devices. Speech uses an installed local voice and the system output. Confirm a matching voice and background playback on the actual device. No external speech service or credentials are required.
 

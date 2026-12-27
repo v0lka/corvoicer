@@ -20,7 +20,7 @@ interface SpeechSettings {
 }
 function defaults(): SpeechSettings {
   return {
-    consent: 'off',
+    consent: 'all',
     people: new Set(),
     language: usePreferences.getState().language,
     voice: '',

@@ -78,8 +78,8 @@ export function SpeechSettings() {
     <section className="space-y-3">
       <p className="hint">
         {t(
-          'Local voices only · System output. This choice lasts until you leave or reload.',
-          'Только локальные голоса · Системный выход. Согласие действует до выхода или перезагрузки.'
+          'Local voices only · System output. Leaving the room or reloading resets this setting to “All marked messages”.',
+          'Только локальные голоса · Системный выход. После выхода из комнаты или перезагрузки страницы снова включится режим «Все помеченные реплики».'
         )}
       </p>
       <label className="block">
