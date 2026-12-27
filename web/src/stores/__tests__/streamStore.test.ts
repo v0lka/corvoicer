@@ -99,6 +99,7 @@ describe('streamStore persistence', () => {
       participantId: 'participant-1',
       inviteToken: 'invite-1',
       role: 'owner',
+      playing: false,
       whipInfo: { whip_url: 'https://whip.example/1', whip_bearer_token: 'token-1' },
       streamSessionId: 'stream-session-1',
     })
@@ -139,6 +140,7 @@ describe('streamStore persistence', () => {
       participantId: 'participant-1',
       inviteToken: 'invite-1',
       role: 'owner',
+      playing: false,
       whipInfo: null,
       streamSessionId: null,
     })

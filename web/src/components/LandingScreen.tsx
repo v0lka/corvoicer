@@ -64,6 +64,35 @@ function usePreview(code: string) {
   }
 }
 
+function ViewHint({ owner, cinema, playing }: { owner: boolean; cinema: boolean; playing: boolean }) {
+  const t = useText()
+  if (cinema) {
+    return owner
+      ? t(
+          'Watch the movie and talk with everyone. If you’re streaming the movie, you can turn on the sound in the player.',
+          'Смотрите фильм и общайтесь со всеми. Если вы транслируете фильм, звук эфира можно включить в плеере.'
+        )
+      : t('Movie and voices. Alerts off by default.', 'Фильм и голоса. Уведомления по умолчанию без звука.')
+  }
+  if (playing) {
+    return owner
+      ? t(
+          'You can broadcast and talk with everyone. Stream playback is off on your device.',
+          'Вы можете вести трансляцию и общаться с участниками. Просмотр эфира на вашем устройстве отключён.'
+        )
+      : t(
+          'You can talk with everyone. Stream playback is off on your device.',
+          'Вы можете общаться с участниками. Просмотр эфира на вашем устройстве отключён.'
+        )
+  }
+  return owner
+    ? t(
+        'You’ll see the stream and hear everyone. You can turn on the sound for your own stream in the player.',
+        'Вы будете видеть эфир и слышать собеседников. Звук собственного эфира можно включить в плеере.'
+      )
+    : t('Stream and voices.', 'Эфир и разговор.')
+}
+
 export function LandingScreen(p: Props) {
   const t = useText()
   const [name, setName] = useState('')
@@ -289,17 +318,11 @@ export function LandingScreen(p: Props) {
                       />
                     )}
                     <p className="hint">
-                      {mode === 'stream' && playing
-                        ? t('Voice only, no stream.', 'Только разговор, без эфира.')
-                        : owner
-                          ? t('Your own broadcast starts muted.', 'Свой эфир вы увидите без звука.')
-                          : mode === 'cinema'
-                            ? t(
-                                'Movie and voices. Alerts off by default.',
-                                'Фильм и голоса. Уведомления по умолчанию без звука.'
-                              )
-                            : t('Stream and voices.', 'Эфир и разговор.')}{' '}
-                      {t('Your microphone is off.', 'Ваш микрофон выключен.')}
+                      <ViewHint owner={owner} cinema={mode === 'cinema'} playing={playing} />{' '}
+                      {t(
+                        'Your microphone is off when you join. You can turn it on in the room.',
+                        'При входе микрофон выключен. Вы сможете включить его в комнате.'
+                      )}
                     </p>
                     <button
                       type="submit"

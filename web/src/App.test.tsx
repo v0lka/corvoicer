@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
-import { useRoomStore } from './stores/roomStore'
+import { loadSessionFromStorage, useRoomStore } from './stores/roomStore'
 import { useStreamStore } from './stores/streamStore'
 
 const {
@@ -164,6 +164,21 @@ it('groups header actions and keeps room closure separate from leaving', () => {
   fireEvent.click(exit.getByRole('button', { name: 'Close for everyone' }))
   expect(screen.getByRole('dialog', { name: 'Close for everyone' })).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Confirm closure' })).toBeTruthy()
+})
+
+it('saves only confirmed view changes in the current Stream session', () => {
+  useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'owner')
+  render(<App />)
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+  expect(loadSessionFromStorage()?.playing).toBe(false)
+  click('Playing')
+  expect(loadSessionFromStorage()?.playing).toBe(true)
+  click('Watching')
+  click('Cancel')
+  expect(loadSessionFromStorage()?.playing).toBe(true)
+  click('Watching')
+  click('Video only')
+  expect(loadSessionFromStorage()?.playing).toBe(false)
 })
 
 it('keeps the viewer header free of owner actions', () => {

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../services/api'
+import { usePreferences } from '../../stores/preferences'
 import { LandingScreen } from '../LandingScreen'
 
 const baseProps = {
@@ -29,6 +30,7 @@ const renderLanding = (overrides: Partial<typeof baseProps> = {}) =>
 
 beforeEach(() => {
   vi.resetAllMocks()
+  usePreferences.setState({ language: 'en' })
   vi.spyOn(api, 'previewRoom').mockResolvedValue({
     name: 'Movie',
     mode: 'stream',
@@ -39,6 +41,18 @@ beforeEach(() => {
 })
 
 describe('LandingScreen', () => {
+  it.each(['en', 'ru'] as const)('explains playback, broadcasting and microphone controls in %s', (language) => {
+    usePreferences.setState({ language })
+    const ru = language === 'ru'
+    renderLanding({ adminUnlocked: true })
+    expect(screen.getByText(ru ? /Звук собственного эфира/ : /sound for your own stream/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: ru ? 'Играю' : 'Playing' }))
+    expect(screen.getByText(ru ? /можете вести трансляцию/ : /You can broadcast/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: ru ? 'Кино' : 'Cinema' }))
+    expect(screen.getByText(ru ? /транслируете фильм/ : /streaming the movie/)).toBeTruthy()
+    expect(screen.getByText(ru ? /При входе микрофон выключен/ : /microphone is off when you join/)).toBeTruthy()
+  })
+
   it('renders the session error in a role="alert" element', () => {
     renderLanding({ sessionError: 'Join room failed: Room is full' })
 
@@ -119,6 +133,9 @@ describe('LandingScreen', () => {
     expect(screen.queryByText('Join Room')).toBeNull()
     const join = (await screen.findByRole('button', { name: 'Join Room' })) as HTMLButtonElement
     expect(join.disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Playing' }))
+    expect(screen.getByText(/Stream playback is off/).textContent).not.toContain('You can broadcast')
+    fireEvent.click(screen.getByRole('button', { name: 'Watching' }))
     rerender(<LandingScreen {...baseProps} showJoin joinRoom={joinRoom} inviteToken="invite-1" displayName="Bob" />)
     expect(join.disabled).toBe(false)
     fireEvent.click(join)

@@ -1,5 +1,7 @@
 import { create } from 'zustand'
+
 import type { RoomState, WhipInfo } from '../types'
+import { useListening } from './listening'
 
 // Only the leave intent persists. Attempt counters belong to this page.
 export interface Recovery {
@@ -38,6 +40,7 @@ const STORAGE_KEY = 'corvoicer_session'
 
 interface StoredSession {
   leaving?: boolean
+  playing?: boolean
   roomId: string
   participantId: string
   inviteToken: string | null
@@ -64,6 +67,14 @@ export const loadSessionFromStorage = (): StoredSession | null => {
     // Ignore storage errors
   }
   return null
+}
+
+export function updateStoredSession(changes: { playing: boolean } | Pick<StoredSession, 'whipInfo' | 'streamSessionId'>) {
+  const session = loadSessionFromStorage()
+  const current = useRoomStore.getState()
+  if (session && !session.leaving && session.participantId === current.participantId && session.roomId === current.roomId) {
+    saveSessionToStorage({ ...session, ...changes })
+  }
 }
 
 // Do not clear another tab's session after a delayed response.
@@ -94,11 +105,12 @@ export const useRoomStore = create<RoomStore>((set, get) => ({
   liveConnected: false,
   setState: (state) => set({ state }),
   setRoomInfo: (roomId, participantId, role, inviteToken) => {
-    // Persist to localStorage for reconnection on refresh
+    const { mode, playing } = useListening.getState()
     saveSessionToStorage({
       roomId,
       participantId,
       role,
+      playing: mode === 'stream' ? playing : undefined,
       inviteToken: inviteToken ?? null,
       whipInfo: null,
       streamSessionId: null,

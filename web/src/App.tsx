@@ -22,7 +22,7 @@ import { AudioSettings } from './components/AudioSettings'
 import { Mixer } from './components/Mixer'
 import type { LiveKitParams } from './types'
 import { useRoomStore } from './stores/roomStore'
-import { useStreamStore } from './stores/streamStore'
+import { setStreamView, useStreamStore } from './stores/streamStore'
 import { LandingScreen } from './components/LandingScreen'
 import { VideoPanel } from './components/VideoPanel'
 import { StatusBar } from './components/StatusBar'
@@ -43,7 +43,7 @@ function App() {
   const [watch, setWatch] = useState(false)
   const startWatching = (streamMuted: boolean) => {
     useStreamStore.setState({ previewOff: false, paused: false })
-    useListening.setState({ playing: false, streamMuted })
+    setStreamView({ playing: false, streamMuted })
     setWatch(false)
   }
   const roomState = useRoomStore((s) => s.state)
@@ -172,7 +172,7 @@ function App() {
                 options={[t('Playing', 'Играю'), t('Watching', 'Смотрю')]}
                 value={playing}
                 change={(next) => {
-                  if (next) useListening.setState({ playing: true })
+                  if (next) setStreamView({ playing: true })
                   else if (playing) setWatch(true)
                 }}
               />

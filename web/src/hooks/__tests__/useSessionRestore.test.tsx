@@ -224,8 +224,29 @@ describe('useSessionRestore', () => {
   })
 })
 
+it.each([
+  { role: 'owner', playing: true },
+  { role: 'member', playing: false },
+] as const)('restores the saved Stream view for a $role across reloads', async ({ role, playing }) => {
+  seedStoredSession({ role, playing })
+  vi.mocked(api.rejoinRoom).mockResolvedValue(makeRejoinResult({ role, mode: 'stream' }))
+  mountRestore()
+  await waitFor(() => expect(useRoomStore.getState().state).toBe('CONNECTED'))
+  expect(useListening.getState()).toMatchObject({ playing, streamMuted: role === 'owner' })
+  expect(loadSessionFromStorage()?.playing).toBe(playing)
+})
+
+it('ignores a saved Playing view in Cinema', async () => {
+  seedStoredSession({ playing: true })
+  vi.mocked(api.rejoinRoom).mockResolvedValue(makeRejoinResult({ mode: 'cinema' }))
+  mountRestore()
+  await waitFor(() => expect(useRoomStore.getState().state).toBe('CONNECTED'))
+  expect(useListening.getState()).toMatchObject({ playing: false, streamMuted: true })
+  expect(loadSessionFromStorage()?.playing).toBeUndefined()
+})
+
 it.each(['cinema', 'stream'] as const)(
-  'restores a guest in %s without enabling stream audio for a player',
+  'keeps the previous guest default in %s for sessions without a saved view',
   async (mode) => {
     seedStoredSession({ role: 'member' })
     vi.mocked(api.rejoinRoom).mockResolvedValue(makeRejoinResult({ role: 'member', mode }))

@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { useListening } from './listening'
 import type { JoinResult, StreamState, WhipInfo } from '../types'
-import { useRoomStore, saveSessionToStorage, loadSessionFromStorage } from './roomStore'
+import { updateStoredSession } from './roomStore'
 
 const playbackDefaults = {
   sourceSince: null as number | null,
@@ -25,13 +25,9 @@ interface StreamStore extends Readonly<typeof playbackDefaults> {
   reset: () => void
 }
 
-// Persist stream info to storage for reconnection
-const persistStreamInfo = (whipInfo: WhipInfo | null, streamSessionId: string | null) => {
-  const session = loadSessionFromStorage()
-  const current = useRoomStore.getState()
-  if (session && !session.leaving && session.participantId === current.participantId && session.roomId === current.roomId) {
-    saveSessionToStorage({ ...session, whipInfo, streamSessionId })
-  }
+export function setStreamView(view: { playing: true } | { playing: false; streamMuted: boolean }) {
+  useListening.setState(view)
+  updateStoredSession({ playing: view.playing })
 }
 
 export const useStreamStore = create<StreamStore>((set) => ({
@@ -50,22 +46,22 @@ export const useStreamStore = create<StreamStore>((set) => ({
   setError: (error) => set({ error }),
   setWhipInfo: (whipInfo) => {
     const { streamSessionId } = useStreamStore.getState()
-    persistStreamInfo(whipInfo, streamSessionId)
+    updateStoredSession({ whipInfo, streamSessionId })
     set({ whipInfo })
   },
   setStreamSessionId: (streamSessionId) => {
     const { whipInfo } = useStreamStore.getState()
-    persistStreamInfo(whipInfo, streamSessionId)
+    updateStoredSession({ whipInfo, streamSessionId })
     set({ streamSessionId })
   },
   // Atomic setter that persists both whipInfo and streamSessionId together,
   // avoiding the race condition between sequential setWhipInfo + setStreamSessionId calls.
   setStreamStartInfo: (streamSessionId, whipInfo) => {
-    persistStreamInfo(whipInfo, streamSessionId)
+    updateStoredSession({ whipInfo, streamSessionId })
     set({ streamSessionId, whipInfo, waitingSince: Date.now() })
   },
   reset: () => {
-    persistStreamInfo(null, null)
+    updateStoredSession({ whipInfo: null, streamSessionId: null })
     set({ ...playbackDefaults, state: 'IDLE', error: null, whipInfo: null, streamSessionId: null })
   },
 }))

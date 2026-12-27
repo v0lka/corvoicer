@@ -81,7 +81,8 @@ export function useSessionRestore(
           throw new Error('Session mismatch')
         }
         const broadcaster = result.role === 'owner' || !!result.active_stream
-        initListening(result, broadcaster, !broadcaster && result.mode !== 'cinema')
+        const playing = typeof saved?.playing === 'boolean' ? saved.playing : !broadcaster
+        initListening(result, broadcaster, playing)
         room.setRoomInfo(task.roomId, task.participantId, result.role, saved?.inviteToken || undefined)
         setDisplayName(result.display_name)
         restoreSlot(result.active_stream)

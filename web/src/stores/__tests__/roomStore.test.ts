@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
+import { initListening } from '../listening'
 import {
   clearSessionStorage,
   loadSessionFromStorage,
@@ -59,6 +60,7 @@ describe('session storage', () => {
 
 describe('roomStore session persistence', () => {
   it('setRoomInfo persists the session with empty stream fields', () => {
+    initListening({ mode: 'stream' }, false, true)
     useRoomStore.getState().setRoomInfo('room-9', 'participant-9', 'member', 'invite-9')
 
     expect(loadSessionFromStorage()).toEqual({
@@ -66,6 +68,7 @@ describe('roomStore session persistence', () => {
       participantId: 'participant-9',
       inviteToken: 'invite-9',
       role: 'member',
+      playing: true,
       whipInfo: null,
       streamSessionId: null,
     })
