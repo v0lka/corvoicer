@@ -1,7 +1,20 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { Room, RoomEvent, Track, RemoteTrack, RemoteTrackPublication, RemoteParticipant, Participant, LocalTrackPublication, DisconnectReason } from 'livekit-client'
+import {
+  Room,
+  RoomEvent,
+  Track,
+  RemoteTrack,
+  RemoteTrackPublication,
+  RemoteParticipant,
+  Participant,
+  LocalTrackPublication,
+  DisconnectReason,
+} from 'livekit-client'
+
+import { followOutput } from '../services/output'
+import { useListening, voiceGain, useProfile } from '../stores/listening'
 import { useRoomStore } from '../stores/roomStore'
-import { useStreamStore } from '../stores/streamStore'
+import { useStreamStore, sourceArrived, sourceLost, receiving } from '../stores/streamStore'
 import { useParticipantStore, type Participant as StoredParticipant } from '../stores/participantStore'
 import { logger } from '../utils/logger'
 import { playJoinSound, playLeaveSound } from '../utils/sounds'
@@ -31,17 +44,35 @@ export type RoomRemovalReason = DisconnectReason.PARTICIPANT_REMOVED | Disconnec
 // part of this type and triggers the same recovery path.
 export type UnrecoverableDisconnectReason = DisconnectReason | undefined
 
+function subscribe(pub: RemoteTrackPublication, participant: RemoteParticipant) {
+  const receive = participant.identity.startsWith(STREAM_IDENTITY_PREFIX)
+    ? receiving() && (!useStreamStore.getState().preview || pub.kind === Track.Kind.Video)
+    : pub.source === Track.Source.Microphone
+  pub.setSubscribed(receive)
+}
+
+function syncSubscriptions(room: Room) {
+  room.remoteParticipants.forEach((p) => p.trackPublications.forEach((pub) => subscribe(pub, p)))
+}
+
 export function useLiveKitRoom(
   params: { url: string; token: string; room_id: string } | null,
   audioProcessing: AudioProcessingOptions = { noiseSuppression: true, echoCancellation: true },
   onRemoved?: (reason: RoomRemovalReason) => void,
-  onUnrecoverableDisconnect?: (reason: UnrecoverableDisconnectReason) => void,
+  onUnrecoverableDisconnect?: (reason: UnrecoverableDisconnectReason) => void
 ) {
   const roomState = useRoomStore((s) => s.state)
   const setReconnecting = useRoomStore((s) => s.setReconnecting)
   const setLiveConnected = useRoomStore((s) => s.setLiveConnected)
-  const { setParticipants, addParticipant, removeParticipant, updateSpeaking, reset: resetParticipants } = useParticipantStore()
+  const {
+    setParticipants,
+    addParticipant,
+    removeParticipant,
+    updateSpeaking,
+    reset: resetParticipants,
+  } = useParticipantStore.getState()
   const roomRef = useRef<Room | null>(null)
+  const currentParams = useRef<typeof params>(null)
   const [streamTrack, setStreamTrack] = useState<RemoteTrack | null>(null)
   const [streamAudioTrack, setStreamAudioTrack] = useState<RemoteTrack | null>(null)
   // Latest stream tracks kept in refs so the LiveKit event handlers registered
@@ -58,7 +89,31 @@ export function useLiveKitRoom(
   }, [])
   const [connected, setConnected] = useState(false)
   // Store remote participant voice audio elements
-  const voiceAudioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map())
+  const voiceAudioElementsRef = useRef<
+    Map<string, { el: HTMLAudioElement; track: RemoteTrack; release: () => void }>
+  >(new Map())
+  const { playing, deaf, people } = useListening()
+  const preview = useStreamStore((s) => s.preview)
+  const previewOff = useStreamStore((s) => s.previewOff)
+  const { voices } = useProfile()
+  useEffect(() => {
+    voiceAudioElementsRef.current.forEach(({ el }, id) => {
+      el.volume = voiceGain(id)
+    })
+  }, [voices, deaf, people])
+  useEffect(() => {
+    if (connected && roomRef.current) syncSubscriptions(roomRef.current)
+    if (!receiving()) updateStreamTrack(null)
+    if (!receiving() || preview) updateStreamAudioTrack(null)
+  }, [playing, preview, previewOff, connected, updateStreamTrack, updateStreamAudioTrack])
+  const clearVoices = useCallback(() => {
+    voiceAudioElementsRef.current.forEach(({ el, track, release }) => {
+      release()
+      track.detach(el)
+      el.remove()
+    })
+    voiceAudioElementsRef.current.clear()
+  }, [])
   // Latest onRemoved callback kept in a ref so the handlers registered once
   // inside connect() can call it without stale closures.
   const onRemovedRef = useRef(onRemoved)
@@ -70,7 +125,7 @@ export function useLiveKitRoom(
 
   const participantToStored = useCallback((p: Participant, isLocal: boolean): StoredParticipant => {
     // Parse metadata to get initial muted_by_owner state
-    let isMutedByOwner = false
+    let isMutedByOwner = isLocal && useListening.getState().ownerMuted
     if (p.metadata) {
       try {
         const meta = JSON.parse(p.metadata) as ParticipantMetadata
@@ -81,8 +136,9 @@ export function useLiveKitRoom(
     }
     return {
       identity: p.identity,
-      displayName: p.name || p.identity.slice(0, 8),
+      displayName: p.name || '—',
       isSpeaking: false,
+      microphone: p.isMicrophoneEnabled,
       isLocal,
       isMutedByOwner,
     }
@@ -103,66 +159,120 @@ export function useLiveKitRoom(
       dynacast: true,
     })
     roomRef.current = room
+    currentParams.current = params
 
-    room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) => {
-      logger.debug('[LiveKit] TrackSubscribed:', {
-        participantIdentity: participant.identity,
-        trackKind: track.kind,
-        trackSource: pub.source,
-        isStream: participant.identity.startsWith(STREAM_IDENTITY_PREFIX)
-      })
-      if (participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
-        // Handle OBS stream tracks (ingress)
-        if (track.kind === Track.Kind.Video) {
-          logger.debug('[LiveKit] Setting stream video track')
-          updateStreamTrack(track)
-        } else if (track.kind === Track.Kind.Audio) {
-          logger.debug('[LiveKit] Setting stream audio track')
-          updateStreamAudioTrack(track)
-        }
-      } else if (track.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone) {
-        // Handle voice chat audio from other participants
-        const audioEl = track.attach() as HTMLAudioElement
-        audioEl.autoplay = true
-        voiceAudioElementsRef.current.set(participant.identity, audioEl)
-      }
+    const updateMic = (pub: { source: Track.Source }, person: Participant) => {
+      if (pub.source === Track.Source.Microphone && roomRef.current === room)
+        useParticipantStore.getState().setMicrophone(person.identity, person.isMicrophoneEnabled)
+    }
+    room.on(RoomEvent.TrackPublished, (pub, person) => {
+      subscribe(pub, person)
+      updateMic(pub, person)
     })
-
-    room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) => {
-      if (track === streamTrackRef.current) {
-        updateStreamTrack(null)
-      } else if (track === streamAudioTrackRef.current) {
-        updateStreamAudioTrack(null)
-      } else if (track.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone && !participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
-        // Clean up voice audio element
-        const audioEl = voiceAudioElementsRef.current.get(participant.identity)
-        if (audioEl) {
-          track.detach(audioEl)
-          voiceAudioElementsRef.current.delete(participant.identity)
+    room.on(RoomEvent.TrackUnpublished, updateMic)
+    room.on(RoomEvent.LocalTrackPublished, updateMic)
+    room.on(RoomEvent.LocalTrackUnpublished, updateMic)
+    const updateMute = (pub: { source: Track.Source; track?: Track; isMuted: boolean }, person: Participant) => {
+      if (roomRef.current !== room) return
+      if (!person.identity.startsWith(STREAM_IDENTITY_PREFIX)) return updateMic(pub, person)
+      const track = pub.track as RemoteTrack | undefined
+      if (!track || !receiving()) return
+      if (track.kind === Track.Kind.Video) updateStreamTrack(pub.isMuted ? null : track)
+      if (track.kind === Track.Kind.Audio && !useStreamStore.getState().preview)
+        updateStreamAudioTrack(pub.isMuted ? null : track)
+    }
+    room.on(RoomEvent.TrackMuted, updateMute)
+    room.on(RoomEvent.TrackUnmuted, updateMute)
+    room.on(
+      RoomEvent.TrackSubscribed,
+      (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) => {
+        if (roomRef.current !== room) return
+        if (participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
+          if (!receiving() || (useStreamStore.getState().preview && track.kind !== Track.Kind.Video)) {
+            pub.setSubscribed(false)
+            return
+          }
+          sourceArrived(participant.joinedAt)
+          if (pub.isMuted) return
+          if (track.kind === Track.Kind.Video) {
+            logger.debug('[LiveKit] Setting stream video track')
+            updateStreamTrack(track)
+          } else if (track.kind === Track.Kind.Audio) {
+            logger.debug('[LiveKit] Setting stream audio track')
+            updateStreamAudioTrack(track)
+          }
+        } else if (track.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone) {
+          // Handle voice chat audio from other participants
+          const previous = voiceAudioElementsRef.current.get(participant.identity)
+          if (previous) {
+            previous.release()
+            previous.track.detach(previous.el)
+            previous.el.remove()
+          }
+          const audioEl = track.attach() as HTMLAudioElement
+          audioEl.volume = voiceGain(participant.identity)
+          audioEl.autoplay = true
+          voiceAudioElementsRef.current.set(participant.identity, {
+            el: audioEl,
+            track,
+            release: followOutput(audioEl),
+          })
         }
       }
-    })
+    )
 
+    room.on(
+      RoomEvent.TrackUnsubscribed,
+      (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) => {
+        if (track === streamTrackRef.current) {
+          updateStreamTrack(null)
+        } else if (track === streamAudioTrackRef.current) {
+          updateStreamAudioTrack(null)
+        } else if (
+          track.kind === Track.Kind.Audio &&
+          pub.source === Track.Source.Microphone &&
+          !participant.identity.startsWith(STREAM_IDENTITY_PREFIX)
+        ) {
+          // Clean up voice audio element
+          const audioEl = voiceAudioElementsRef.current.get(participant.identity)
+          if (audioEl?.track === track) {
+            audioEl.release()
+            track.detach(audioEl.el)
+            voiceAudioElementsRef.current.delete(participant.identity)
+          }
+        }
+      }
+    )
+
+    room.on(RoomEvent.SignalReconnecting, () => setReconnecting(true))
     room.on(RoomEvent.Reconnecting, () => {
       setReconnecting(true)
     })
 
     room.on(RoomEvent.Reconnected, () => {
+      syncSubscriptions(room)
+      const ingress = Array.from(room.remoteParticipants.values()).find((p) =>
+        p.identity.startsWith(STREAM_IDENTITY_PREFIX)
+      )
+      if (ingress) sourceArrived(ingress.joinedAt)
+      else if (useStreamStore.getState().sourceSince) {
+        updateStreamTrack(null)
+        updateStreamAudioTrack(null)
+        sourceLost()
+      }
       setReconnecting(false)
     })
 
     room.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
+      if (roomRef.current !== room) return
       setConnected(false)
+      useStreamStore.setState({ sourceSince: null, hasFrame: false, audioBlocked: false })
       updateStreamTrack(null)
       updateStreamAudioTrack(null)
       setReconnecting(false)
       setLiveConnected(false)
       resetParticipants()
-      // Clean up all voice audio elements
-      voiceAudioElementsRef.current.forEach((audioEl) => {
-        audioEl.remove()
-      })
-      voiceAudioElementsRef.current.clear()
+      clearVoices()
       roomRef.current = null
       // Routing of the disconnect reason:
       // - server-side removal (room closed by the owner, kick) resets the
@@ -177,7 +287,11 @@ export function useLiveKitRoom(
       //   connection through /rooms/rejoin.
       if (reason === DisconnectReason.PARTICIPANT_REMOVED || reason === DisconnectReason.ROOM_CLOSED) {
         onRemovedRef.current?.(reason)
-      } else if (reason !== DisconnectReason.CLIENT_INITIATED && reason !== DisconnectReason.DUPLICATE_IDENTITY) {
+      } else if (
+        !useListening.getState().attempt &&
+        reason !== DisconnectReason.CLIENT_INITIATED &&
+        reason !== DisconnectReason.DUPLICATE_IDENTITY
+      ) {
         onUnrecoverableDisconnectRef.current?.(reason)
       }
     })
@@ -193,12 +307,13 @@ export function useLiveKitRoom(
 
     const handleParticipantMetadata = (participant: Participant) => {
       const meta = parseParticipantMetadata(participant.metadata)
-      const mutedByOwner = meta.muted_by_owner ?? false
+      const local = participant === room.localParticipant
+      const mutedByOwner = meta.muted_by_owner ?? (local && useListening.getState().ownerMuted)
+      if (local) useListening.setState({ ownerMuted: mutedByOwner })
       useParticipantStore.getState().setMutedByOwner(participant.identity, mutedByOwner)
     }
 
     room.on(RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
-      logger.debug('[LiveKit] ParticipantConnected:', participant.identity)
       const isStreamParticipant = participant.identity.startsWith(STREAM_IDENTITY_PREFIX)
 
       if (!isStreamParticipant) {
@@ -211,28 +326,13 @@ export function useLiveKitRoom(
         playJoinSound()
       }
 
-      // Detect ingress participant joining -> stream is LIVE
-      if (participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
-        logger.debug('[LiveKit] Stream participant detected, checking tracks:',
-          Array.from(participant.trackPublications.values()).map(pub => ({
-            kind: pub.kind,
-            source: pub.source,
-            subscribed: pub.isSubscribed
-          }))
-        )
-        const { state } = useStreamStore.getState()
-        // Set state to LIVE if we're awaiting stream (broadcaster) or if we're a viewer (IDLE state)
-        if (state === 'AWAITING_STREAM' || state === 'IDLE') {
-          useStreamStore.getState().setState('LIVE')
-        }
-      }
+      if (isStreamParticipant) sourceArrived(participant.joinedAt)
     })
 
-    room.on(RoomEvent.ParticipantMetadataChanged, (metadata: string | undefined, participant: Participant) => {
-      logger.debug('[LiveKit] ParticipantMetadataChanged:', participant.identity, metadata)
-      const meta = parseParticipantMetadata(metadata)
-      const mutedByOwner = meta.muted_by_owner ?? false
-      useParticipantStore.getState().setMutedByOwner(participant.identity, mutedByOwner)
+    room.on(RoomEvent.ParticipantMetadataChanged, (_, participant) => {
+      if (participant === room.localParticipant && !participant.metadata)
+        useListening.setState({ ownerMuted: false })
+      handleParticipantMetadata(participant)
     })
 
     room.on(RoomEvent.ParticipantDisconnected, (participant: RemoteParticipant) => {
@@ -240,10 +340,9 @@ export function useLiveKitRoom(
 
       // Detect ingress participant disconnecting — stream has failed
       if (participant.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
-        const { state } = useStreamStore.getState()
-        if (state !== 'STOPPING' && (state === 'LIVE' || state === 'AWAITING_STREAM')) {
-          useStreamStore.getState().setState('FAILED')
-        }
+        updateStreamTrack(null)
+        updateStreamAudioTrack(null)
+        sourceLost()
       }
 
       // Play leave sound for non-stream participants
@@ -265,10 +364,8 @@ export function useLiveKitRoom(
     }
 
     try {
-      await room.connect(getLiveKitUrl(params.url), params.token)
-      logger.debug('[LiveKit] Connected to room, remote participants:',
-        Array.from(room.remoteParticipants.values()).map(p => p.identity)
-      )
+      await room.connect(getLiveKitUrl(params.url), params.token, { autoSubscribe: false })
+      if (roomRef.current !== room) return
       setConnected(true)
       setReconnecting(false)
       setLiveConnected(true)
@@ -289,70 +386,66 @@ export function useLiveKitRoom(
       // Check if ingress participant is already in the room with tracks
       for (const p of room.remoteParticipants.values()) {
         if (p.identity.startsWith(STREAM_IDENTITY_PREFIX)) {
-          logger.debug('[LiveKit] Found existing stream participant:', p.identity)
-          logger.debug('[LiveKit] Track publications:',
-            Array.from(p.trackPublications.values()).map(pub => ({
-              trackSid: pub.trackSid,
-              kind: pub.kind,
-              source: pub.source,
-              isSubscribed: pub.isSubscribed,
-              hasTrack: !!pub.track
-            }))
-          )
-          const { state } = useStreamStore.getState()
-          // Set state to LIVE if we're awaiting stream (broadcaster) or if we're a viewer (IDLE state)
-          if (state === 'AWAITING_STREAM' || state === 'IDLE') {
-            useStreamStore.getState().setState('LIVE')
-          }
-
-          // Check for existing tracks that might have been missed during reconnection
-          p.trackPublications.forEach((pub) => {
-            if (pub.track) {
-              const track = pub.track as RemoteTrack
-              if (track.kind === Track.Kind.Video) {
-                updateStreamTrack(track)
-              } else if (track.kind === Track.Kind.Audio) {
+          sourceArrived(p.joinedAt)
+          if (receiving()) {
+            p.trackPublications.forEach(({ track, isMuted }) => {
+              if (isMuted) return
+              if (track?.kind === Track.Kind.Video) updateStreamTrack(track)
+              if (track?.kind === Track.Kind.Audio && !useStreamStore.getState().preview)
                 updateStreamAudioTrack(track)
-              }
-            }
-          })
-
-          // Also set up listener for tracks that might subscribe later
-          p.on('trackSubscribed', (track: RemoteTrack) => {
-            if (track.kind === Track.Kind.Video) {
-              updateStreamTrack(track)
-            } else if (track.kind === Track.Kind.Audio) {
-              updateStreamAudioTrack(track)
-            }
-          })
-
+            })
+          }
           break
         }
       }
     } catch (err) {
+      if (roomRef.current !== room) return
       logger.error('LiveKit connect failed:', err)
+      room.removeAllListeners?.()
       roomRef.current = null
       // A failed connect never emits RoomEvent.Disconnected (the connection
       // was never established), so the auto-rejoin loop — which waits on the
       // liveConnected flag instead of assuming success — would hang without
       // this signal. Report the failure and let the loop retry.
       setLiveConnected(false)
+      if (!useListening.getState().attempt) onUnrecoverableDisconnectRef.current?.(undefined)
     }
-  }, [params, setReconnecting, setLiveConnected, participantToStored, setParticipants, addParticipant, removeParticipant, updateSpeaking, resetParticipants, audioProcessing.noiseSuppression, audioProcessing.echoCancellation, updateStreamTrack, updateStreamAudioTrack])
+  }, [
+    clearVoices,
+    params,
+    setReconnecting,
+    setLiveConnected,
+    participantToStored,
+    setParticipants,
+    addParticipant,
+    removeParticipant,
+    updateSpeaking,
+    resetParticipants,
+    audioProcessing.noiseSuppression,
+    audioProcessing.echoCancellation,
+    updateStreamTrack,
+    updateStreamAudioTrack,
+  ])
 
   const disconnect = useCallback(() => {
     if (roomRef.current) {
+      roomRef.current.removeAllListeners?.()
       roomRef.current.disconnect()
+      clearVoices()
+      updateStreamAudioTrack(null)
       roomRef.current = null
       setConnected(false)
+      useStreamStore.setState({ sourceSince: null, hasFrame: false, audioBlocked: false })
       updateStreamTrack(null)
       setReconnecting(false)
       setLiveConnected(false)
       resetParticipants()
     }
-  }, [setReconnecting, setLiveConnected, resetParticipants, updateStreamTrack])
+  }, [clearVoices, setReconnecting, setLiveConnected, resetParticipants, updateStreamTrack, updateStreamAudioTrack])
 
   useEffect(() => {
+    // A timed-out connect may still be pending when the retry receives a fresh JWT.
+    if (roomRef.current && currentParams.current !== params) disconnect()
     if (roomState === 'CONNECTED' && params && !roomRef.current) {
       connect()
     } else if (roomState !== 'CONNECTED' && roomRef.current) {
@@ -382,7 +475,8 @@ export function useLiveKitRoom(
 
       // Find the local microphone track
       const audioPub = Array.from(room.localParticipant.trackPublications.values()).find(
-        (pub): pub is LocalTrackPublication => pub.track?.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone
+        (pub): pub is LocalTrackPublication =>
+          pub.track?.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone
       )
       const track = audioPub?.track
 

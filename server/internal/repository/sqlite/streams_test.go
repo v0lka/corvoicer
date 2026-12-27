@@ -26,7 +26,7 @@ func newStreamForTest(id, roomID string) *domain.StreamSession {
 // TestStreamCountActive pins the active-streams definition used by the
 // corvoicer_active_streams gauge: sessions that have not ended
 // (ended_at IS NULL), the same condition GetActiveByRoom and GetByIngressID
-// use. Server-side states are only "starting" and "stopped", so ended_at —
+// use. Server-side states include "starting", "stopping" and "stopped", so ended_at —
 // not the state column — is the source of "active".
 func TestStreamCountActive(t *testing.T) {
 	db := openMigratedDB(t)

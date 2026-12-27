@@ -1,3 +1,13 @@
+import { useListening } from '../stores/listening'
+import { usePreferences, type Cue } from '../stores/preferences'
+
+function gain(cue: Cue, preview: boolean) {
+  const { mode, playing } = useListening.getState()
+  const profile = usePreferences.getState()[mode]
+  if (!preview && (!profile[cue] || (cue === 'chat' && playing))) return 0
+  return profile.alerts / 100
+}
+
 // Sound notification utilities using Web Audio API
 // Generates pleasant notification tones programmatically
 
@@ -6,8 +16,7 @@ let audioContext: AudioContext | null = null
 function getAudioContext(): AudioContext {
   if (!audioContext) {
     const AudioContextCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
     if (!AudioContextCtor) {
       throw new Error('Web Audio API is not supported')
     }
@@ -75,7 +84,7 @@ function playTwoTone(first: ToneConfig, second: ToneConfig): void {
     osc2.frequency.value = second.frequency
     osc2.type = 'sine'
 
-    const secondStart = now + first.duration / 1000 * 0.7
+    const secondStart = now + (first.duration / 1000) * 0.7
     gain2.gain.setValueAtTime(0, secondStart)
     gain2.gain.linearRampToValueAtTime(second.gain, secondStart + 0.01)
     gain2.gain.exponentialRampToValueAtTime(0.001, secondStart + second.duration / 1000)
@@ -91,10 +100,12 @@ function playTwoTone(first: ToneConfig, second: ToneConfig): void {
  * Play ascending two-tone chime for participant join
  * C5 (523.25Hz) → E5 (659.25Hz), ~150ms each
  */
-export function playJoinSound(): void {
+export function playJoinSound(preview = false): void {
+  const volume = gain('join', preview)
+  if (!volume) return
   playTwoTone(
-    { frequency: 523.25, duration: 150, gain: 0.15 },
-    { frequency: 659.25, duration: 150, gain: 0.15 }
+    { frequency: 523.25, duration: 150, gain: volume * 0.15 },
+    { frequency: 659.25, duration: 150, gain: volume * 0.15 }
   )
 }
 
@@ -102,10 +113,12 @@ export function playJoinSound(): void {
  * Play descending two-tone chime for participant leave
  * E5 (659.25Hz) → C5 (523.25Hz), ~150ms each
  */
-export function playLeaveSound(): void {
+export function playLeaveSound(preview = false): void {
+  const volume = gain('leave', preview)
+  if (!volume) return
   playTwoTone(
-    { frequency: 659.25, duration: 150, gain: 0.15 },
-    { frequency: 523.25, duration: 150, gain: 0.15 }
+    { frequency: 659.25, duration: 150, gain: volume * 0.15 },
+    { frequency: 523.25, duration: 150, gain: volume * 0.15 }
   )
 }
 
@@ -113,6 +126,17 @@ export function playLeaveSound(): void {
  * Play single short ping for new chat message
  * A5 (880Hz), ~100ms with quick fade
  */
-export function playChatSound(): void {
-  playTone({ frequency: 880, duration: 100, gain: 0.2 })
+export function playChatSound(preview = false): void {
+  const volume = gain('chat', preview)
+  if (!volume) return
+  playTone({ frequency: 880, duration: 100, gain: volume * 0.2 })
+}
+
+export function playMentionSound(preview = false) {
+  const volume = gain('mention', preview)
+  if (volume)
+    playTwoTone(
+      { frequency: 740, duration: 80, gain: volume * 0.16 },
+      { frequency: 988, duration: 100, gain: volume * 0.16 }
+    )
 }

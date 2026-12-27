@@ -237,11 +237,8 @@ func TestMuteParticipantTrackMissingMicrophoneTrack(t *testing.T) {
 	client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
 
 	err := client.MuteParticipantTrack(context.Background(), "room-42", "p1", true)
-	if err == nil {
-		t.Fatal("MuteParticipantTrack returned nil error, want microphone-not-found")
-	}
-	if !strings.Contains(err.Error(), "no microphone track found for participant p1") {
-		t.Errorf("error %q lacks the microphone-not-found context", err.Error())
+	if err != nil {
+		t.Fatalf("missing microphone must not block metadata moderation: %v", err)
 	}
 	if fake.muteCalls != 0 {
 		t.Errorf("MutePublishedTrack called %d times, want 0", fake.muteCalls)
@@ -642,4 +639,17 @@ func TestRemoveParticipantAppliesDefaultCallTimeout(t *testing.T) {
 
 	assertDefaultDeadline(t, before, fake.listHasDeadline, fake.listDeadline, "ListParticipants")
 	assertDefaultDeadline(t, before, fake.removeHasDeadline, fake.removeDeadline, "RemoveParticipant")
+}
+
+func TestLiftRestrictionDoesNotOpenMicrophone(t *testing.T) {
+	fake := &fakeRoomServiceClient{participantsResp: &livekit.ListParticipantsResponse{
+		Participants: []*livekit.ParticipantInfo{participantWithAudio("p1")},
+	}}
+	client := newRoomServiceClientWithClientAndTimeout(fake, DefaultCallTimeout)
+	if err := client.MuteParticipantTrack(t.Context(), "room", "p1", false); err != nil {
+		t.Fatal(err)
+	}
+	if fake.muteCalls != 0 {
+		t.Fatal("lifting a restriction must leave the local mic alone")
+	}
 }

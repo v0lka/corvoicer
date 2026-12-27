@@ -88,17 +88,48 @@ func tableColumns(t *testing.T, db *sql.DB, table string) map[string]string {
 	return cols
 }
 
+func TestRoomDetailsMigration(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	all := loadTestMigrations(t)
+	var old []NamedMigration
+	for _, m := range all {
+		if m.Version < 5 {
+			old = append(old, m)
+		}
+	}
+	if err = RunMigrations(db, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO rooms(room_id, invite_token_hash,status,owner_session_id,created_at,expires_at)
+ VALUES ('old','hash','open','owner','2026-01-01T00:00:00Z','2027-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if err = RunMigrations(db, all); err != nil {
+		t.Fatal(err)
+	}
+	room, err := NewRoomRepo(db).GetByID(t.Context(), "old")
+	if err != nil || room.Mode != "stream" || room.Name != "" || room.OwnerSessionID != "owner" {
+		t.Fatal("old room was not preserved", err)
+	}
+}
+
 func TestSchemaMatchesContract(t *testing.T) {
 	db := openMigratedDB(t)
 
 	expected := map[string][]string{
+		"chat_pins": {"room_id", "message_id"}, "chat_reactions": {"message_id", "public_id", "emoji"},
+		"cinema_sessions": {"room_id", "snapshot", "host_left"},
 		"rooms": {
 			"room_id", "invite_token_hash", "status", "owner_session_id",
-			"active_stream_session_id", "created_at", "expires_at",
+			"active_stream_session_id", "created_at", "expires_at", "name", "mode", "chat_revision", "delegate_session_id", "broadcast_state", "broadcast_version",
 		},
 		"participant_sessions": {
 			"participant_session_id", "room_id", "display_name", "role",
-			"joined_at", "left_at", "muted_by_owner", "kicked",
+			"joined_at", "left_at", "muted_by_owner", "kicked", "public_id",
 		},
 		"stream_sessions": {
 			"stream_session_id", "room_id", "participant_session_id", "state",
@@ -106,7 +137,7 @@ func TestSchemaMatchesContract(t *testing.T) {
 		},
 		"chat_messages": {
 			"message_id", "room_id", "participant_session_id", "client_message_id",
-			"text", "created_at",
+			"text", "created_at", "revision", "edited", "deleted", "reply_to", "mention_id", "sequence",
 		},
 	}
 
@@ -243,7 +274,7 @@ func TestSchemaIndexes(t *testing.T) {
 
 	want := []string{
 		"idx_rooms_expires", "idx_rooms_status", "idx_participants_room",
-		"idx_streams_room", "idx_messages_room_time", "idx_messages_retention",
+		"idx_streams_room", "idx_chat_sequence", "idx_messages_room_time", "idx_messages_retention",
 	}
 	for _, name := range want {
 		var count int
@@ -308,7 +339,7 @@ func TestChatMessageUniquePerRoom(t *testing.T) {
 	now := time.Now().UTC()
 
 	if _, err := db.Exec(`INSERT INTO rooms (room_id, invite_token_hash, status, owner_session_id, created_at, expires_at)
-		VALUES ('room-1', 'hash-1', 'open', 'owner-1', ?, ?)`, now.Format(time.RFC3339), now.Format(time.RFC3339)); err != nil {
+		VALUES ('room-1', 'hash-1', 'open', 'owner-1', ?, ?)`, now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339)); err != nil {
 		t.Fatalf("insert room: %v", err)
 	}
 	if _, err := db.Exec(`INSERT INTO participant_sessions (participant_session_id, room_id, display_name, role, joined_at)
@@ -331,6 +362,20 @@ func TestChatMessageUniquePerRoom(t *testing.T) {
 
 	dup := *msg
 	dup.MessageID = "m2"
+	if id, at, err := repo.MatchRetry(t.Context(), &dup); err != nil || id != msg.MessageID || !at.Equal(now.Truncate(time.Second)) {
+		t.Fatal("original receipt not found")
+	}
+	for _, change := range []func(*domain.ChatMessage){
+		func(m *domain.ChatMessage) { m.ParticipantSessionID = "other" },
+		func(m *domain.ChatMessage) { m.Text += "!" },
+		func(m *domain.ChatMessage) { m.RoomID = "other" },
+	} {
+		conflict := dup
+		change(&conflict)
+		if id, _, err := repo.MatchRetry(t.Context(), &conflict); !errors.Is(err, domain.ErrMessageDuplicate) || id != "" {
+			t.Fatal("unrelated submission disclosed receipt")
+		}
+	}
 	if err := repo.Create(context.Background(), &dup); !errors.Is(err, domain.ErrMessageDuplicate) {
 		t.Fatalf("duplicate client_message_id: expected ErrMessageDuplicate, got %v", err)
 	}

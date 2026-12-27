@@ -1,6 +1,8 @@
 import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as livekit from 'livekit-client'
+
+import { initListening, useListening, setPerson } from '../../stores/listening'
 import { useParticipantStore } from '../../stores/participantStore'
 import { useRoomStore } from '../../stores/roomStore'
 import { useStreamStore } from '../../stores/streamStore'
@@ -68,6 +70,9 @@ vi.mock('livekit-client', () => {
   return {
     Room: FakeRoom,
     RoomEvent: {
+      TrackPublished: 'trackPublished',
+      TrackMuted: 'trackMuted',
+      TrackUnmuted: 'trackUnmuted',
       TrackSubscribed: 'trackSubscribed',
       TrackUnsubscribed: 'trackUnsubscribed',
       Reconnecting: 'reconnecting',
@@ -128,6 +133,7 @@ interface FakeParticipantLike {
 }
 
 interface FakePublication {
+  setSubscribed?: (enabled: boolean) => void
   track?: { kind: string }
   kind?: string
   source?: string
@@ -207,6 +213,7 @@ const mountConnected = async () => {
 }
 
 beforeEach(() => {
+  initListening()
   localStorage.clear()
   livekitMock.roomInstances.length = 0
   livekitMock.seedRemoteParticipants.length = 0
@@ -404,7 +411,7 @@ describe('useLiveKitRoom stream track refs', () => {
   it('picks up tracks already published by a stream participant present on connect', async () => {
     const existingVideo = makeTrack('video')
     const existingParticipant = makeParticipant(`${STREAM_IDENTITY_PREFIX}room-1`, 'OBS Ingress', [
-      { track: existingVideo },
+      { track: existingVideo, setSubscribed: vi.fn() },
     ])
     livekitMock.seedRemoteParticipants.push(existingParticipant)
     useStreamStore.setState({ state: 'IDLE' })
@@ -417,7 +424,7 @@ describe('useLiveKitRoom stream track refs', () => {
     // Tracks subscribed after connect on the existing participant are picked up too.
     const lateAudio = makeTrack('audio')
     act(() => {
-      existingParticipant.emit('trackSubscribed', lateAudio)
+      livekitMock.roomInstances.at(-1)!.emit('trackSubscribed', lateAudio, makePublication('microphone'), existingParticipant)
     })
     expect(result.current.streamAudioTrack).toBe(lateAudio)
   })
@@ -681,4 +688,50 @@ describe('useLiveKitRoom liveConnected publication', () => {
       roomPrototype.connect = originalConnect
     }
   })
+})
+
+it('selects current and future tracks again after reconnect and changes voice volume in place', async () => {
+  initListening({}, false, true)
+  const video = { setSubscribed: vi.fn() }
+  const voice = { source: 'microphone', setSubscribed: vi.fn() }
+  const ingress = makeParticipant(STREAM_IDENTITY_PREFIX + 'r', 'OBS', [video])
+  const person = makeParticipant('person', 'Person', [voice])
+  livekitMock.seedRemoteParticipants.push(ingress, person)
+  const { room } = await mountConnected()
+  expect(video.setSubscribed).toHaveBeenLastCalledWith(false)
+  expect(voice.setSubscribed).toHaveBeenLastCalledWith(true)
+  const track = makeTrack('audio')
+  act(() => room.emit('trackSubscribed', track, voice, person))
+  act(() => setPerson('person', { volume: 42 }))
+  expect(track.attach.mock.results[0].value.volume).toBe(0.42)
+  act(() => useListening.setState({ playing: false }))
+  expect(video.setSubscribed).toHaveBeenLastCalledWith(true)
+  act(() => useListening.setState({ playing: true, deaf: true }))
+  expect(track.attach.mock.results[0].value.volume).toBe(0)
+  expect(track.attach).toHaveBeenCalledTimes(1)
+  act(() => room.emit('reconnected'))
+  expect(video.setSubscribed).toHaveBeenLastCalledWith(false)
+  const audio = { setSubscribed: vi.fn() }
+  act(() => room.emit('trackPublished', audio, ingress))
+  expect(audio.setSubscribed).toHaveBeenCalledWith(false)
+  expect(livekitMock.roomInstances).toHaveLength(1)
+})
+
+it('restores reception after a muted video track or a disconnected source returns', async () => {
+  const { room, result } = await mountConnected()
+  const track = makeTrack('video')
+  const participant = streamParticipant()
+  const pub = { ...makePublication('camera'), track }
+  act(() => room.emit('trackSubscribed', track, pub, participant))
+  act(() => room.emit('trackMuted', { ...pub, isMuted: true }, participant))
+  expect(result.current.streamTrack).toBeNull()
+  act(() => room.emit('trackUnmuted', { ...pub, isMuted: false }, participant))
+  expect(result.current.streamTrack).toBe(track)
+  act(() => room.emit('participantDisconnected', participant))
+  expect(useStreamStore.getState().state).toBe('FAILED')
+  act(() => room.emit('participantConnected', participant))
+  expect(useStreamStore.getState().state).toBe('LIVE')
+  expect(result.current.streamTrack).toBeNull()
+  act(() => room.emit('trackSubscribed', track, pub, participant))
+  expect(result.current.streamTrack).toBe(track)
 })

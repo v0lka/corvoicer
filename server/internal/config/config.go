@@ -21,7 +21,7 @@ type Config struct {
 	LiveKitAPISecret    string
 	WHIPBaseURL         string
 	InviteTokenSecret   string
-	AdminToken          string
+	AdminKeys           AdminKeys
 	RoomDefaultTTL      time.Duration
 	RoomMaxParticipants int
 	ChatRetentionDays   int
@@ -70,7 +70,6 @@ func Load() (*Config, error) {
 		LiveKitAPISecret:            getEnv("LIVEKIT_API_SECRET", "devsecret"),
 		WHIPBaseURL:                 getEnv("WHIP_BASE_URL", ""),
 		InviteTokenSecret:           getEnv("INVITE_TOKEN_SECRET", ""),
-		AdminToken:                  getEnv("ADMIN_TOKEN", ""),
 		RoomMaxParticipants:         16,
 		ChatRetentionDays:           30,
 		ChatMaxPerRoom:              5000,
@@ -108,12 +107,11 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("INVITE_TOKEN_SECRET must be at least 32 bytes")
 	}
 
-	if cfg.AdminToken == "" {
-		return nil, fmt.Errorf("ADMIN_TOKEN is required")
+	keys, err := loadAdminKeys()
+	if err != nil {
+		return nil, err
 	}
-	if len(cfg.AdminToken) < 8 {
-		return nil, fmt.Errorf("ADMIN_TOKEN must be at least 8 characters")
-	}
+	cfg.AdminKeys = keys
 
 	return cfg, nil
 }

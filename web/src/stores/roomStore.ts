@@ -1,7 +1,19 @@
 import { create } from 'zustand'
 import type { RoomState, WhipInfo } from '../types'
 
+// Only the leave intent persists. Attempt counters belong to this page.
+export interface Recovery {
+  roomId: string
+  participantId: string
+  leaving: boolean
+  attempt: number
+  step: 'sending' | 'start' | 'backoff' | 'manual'
+  full?: boolean
+  fromStorage?: boolean
+}
+
 interface RoomStore {
+  recovery: Recovery | null
   state: RoomState
   roomId: string | null
   participantId: string | null
@@ -19,12 +31,13 @@ interface RoomStore {
   setReconnecting: (status: boolean) => void
   setLiveConnected: (connected: boolean) => void
   setRole: (role: string) => void
-  reset: () => void
+  reset: (recovery?: Recovery) => void
 }
 
 const STORAGE_KEY = 'corvoicer_session'
 
 interface StoredSession {
+  leaving?: boolean
   roomId: string
   participantId: string
   inviteToken: string | null
@@ -53,7 +66,16 @@ export const loadSessionFromStorage = (): StoredSession | null => {
   return null
 }
 
-export const clearSessionStorage = () => {
+// Do not clear another tab's session after a delayed response.
+export function sameSession(
+  a: Pick<StoredSession, 'roomId' | 'participantId'>,
+  b: Pick<StoredSession, 'roomId' | 'participantId'>
+) {
+  return a.roomId === b.roomId && a.participantId === b.participantId
+}
+
+export const clearSessionStorage = (expected?: string | null) => {
+  if (expected && loadSessionFromStorage()?.participantId !== expected) return
   try {
     localStorage.removeItem(STORAGE_KEY)
   } catch {
@@ -61,7 +83,8 @@ export const clearSessionStorage = () => {
   }
 }
 
-export const useRoomStore = create<RoomStore>((set) => ({
+export const useRoomStore = create<RoomStore>((set, get) => ({
+  recovery: null,
   state: 'NOT_CONNECTED',
   roomId: null,
   participantId: null,
@@ -72,14 +95,30 @@ export const useRoomStore = create<RoomStore>((set) => ({
   setState: (state) => set({ state }),
   setRoomInfo: (roomId, participantId, role, inviteToken) => {
     // Persist to localStorage for reconnection on refresh
-    saveSessionToStorage({ roomId, participantId, role, inviteToken: inviteToken ?? null, whipInfo: null, streamSessionId: null })
-    set({ roomId, participantId, role, inviteToken: inviteToken ?? null })
+    saveSessionToStorage({
+      roomId,
+      participantId,
+      role,
+      inviteToken: inviteToken ?? null,
+      whipInfo: null,
+      streamSessionId: null,
+    })
+    set({ recovery: null, roomId, participantId, role, inviteToken: inviteToken ?? null })
   },
   setReconnecting: (status) => set({ reconnecting: status }),
   setLiveConnected: (connected) => set({ liveConnected: connected }),
   setRole: (role) => set({ role: role as 'owner' | 'member' | null }),
-  reset: () => {
-    clearSessionStorage()
-    set({ state: 'NOT_CONNECTED', roomId: null, participantId: null, inviteToken: null, role: null, reconnecting: false, liveConnected: false })
+  reset: (recovery) => {
+    if (!recovery) clearSessionStorage(get().participantId ?? get().recovery?.participantId)
+    set({
+      recovery: recovery ?? null,
+      state: 'NOT_CONNECTED',
+      roomId: null,
+      participantId: null,
+      inviteToken: null,
+      role: null,
+      reconnecting: false,
+      liveConnected: false,
+    })
   },
 }))

@@ -1,21 +1,34 @@
-import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
-import { useChatStore } from '../stores/chatStore'
-import Picker from '@emoji-mart/react'
-import data from '@emoji-mart/data'
+import { Fragment, useRef, useLayoutEffect, useCallback } from 'react'
+
+import { usePeople } from './Team'
+import { Composer } from './Composer'
+import { ChatTools, useChatTools } from './ChatTools'
+import type { ChatControls } from '../hooks/useChatSync'
+import { ChatRow } from './ChatRow'
+import { useSpeech } from '../services/speech'
+import { useListening } from '../stores/listening'
+import { usePreferences, useText } from '../stores/preferences'
+import { useChatStore, messageKey, type ChatEntry } from '../stores/chatStore'
 
 interface Props {
-  onSend: (text: string) => void
+  controls?: ChatControls
+  onSend: (text: string, requested?: boolean) => void
+  onRetry?: (msg: ChatEntry, which: 'storage' | 'delivery') => void
+  retryHistory?: () => void
   disabled: boolean
   loadingHistory?: boolean
   onLoadOlder?: () => void
   loadingOlder?: boolean
+  announcement?: string
+  visible?: boolean
+  phraseTarget?: HTMLElement | null
 }
 
 // NEAR_TOP_PX — how close to the top edge the viewport must be to request the
 // next older history page.
 const NEAR_TOP_PX = 40
 // NEAR_BOTTOM_PX — how close to the bottom edge counts as "following the chat".
-const NEAR_BOTTOM_PX = 80
+const NEAR_BOTTOM_PX = 2
 
 interface ScrollMetrics {
   scrollHeight: number
@@ -32,35 +45,74 @@ function readMetrics(el: HTMLDivElement): ScrollMetrics {
   return { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop, clientHeight: el.clientHeight }
 }
 
-export function ChatPanel({ onSend, disabled, loadingHistory, onLoadOlder, loadingOlder }: Props) {
+export function ChatPanel({
+  controls,
+  onSend,
+  onRetry,
+  retryHistory,
+  disabled,
+  loadingHistory,
+  onLoadOlder,
+  loadingOlder,
+  announcement,
+  visible = true,
+  phraseTarget,
+}: Props) {
+  const t = useText()
+  const people = usePeople()
+  const tools = useChatTools(controls)
+  const typing = useChatStore((s) => s.typing).filter((id) => people.has(id))
+  const unread = useChatStore((s) => s.unread)
+  const { font, language } = usePreferences()
   const messages = useChatStore((s) => s.messages)
   const hasMoreHistory = useChatStore((s) => s.hasMoreHistory)
-  const [input, setInput] = useState('')
-  const [showEmoji, setShowEmoji] = useState(false)
-  const bottomRef = useRef<HTMLDivElement>(null)
-  const emojiRef = useRef<HTMLDivElement>(null)
-  const inputRef = useRef<HTMLInputElement>(null)
+  const prompt = useSpeech((s) => s.consent === 'off')
+  const stream = useListening((s) => s.mode === 'stream')
+  const first = prompt && stream ? messages.find((m) => !m.deleted && !m.edited && m.incoming && m.requested) : null
+  const persisted = useRef(false)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<ScrollMetrics>({ scrollHeight: 0, scrollTop: 0, clientHeight: 0 })
   const listRef = useRef<ListState>({ count: 0, firstId: null })
 
+  const acknowledge = useCallback(
+    (el: HTMLDivElement) => {
+      if (
+        visible &&
+        !document.hidden &&
+        el.clientHeight > 0 &&
+        el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX
+      )
+        useChatStore.getState().markRead()
+    },
+    [visible]
+  )
+  useLayoutEffect(() => {
+    const check = () => {
+      if (messagesContainerRef.current) acknowledge(messagesContainerRef.current)
+    }
+    document.addEventListener('visibilitychange', check)
+    return () => document.removeEventListener('visibilitychange', check)
+  }, [acknowledge])
   // Keeps the viewport anchored when an older page is prepended, jumps to the
   // latest message on the first history page, and autoscrolls for new messages
   // only when the reader is already at (or near) the bottom edge.
   useLayoutEffect(() => {
     const el = messagesContainerRef.current
-    if (!el) return
+    if (!el || !visible) return
 
     const prevScroll = scrollRef.current
     const prevList = listRef.current
-    const firstId = messages.length > 0 ? messages[0].message_id : null
+    const firstId = messages.length > 0 ? messageKey(messages[0]) : null
     const distanceFromBottom = prevScroll.scrollHeight - prevScroll.scrollTop - prevScroll.clientHeight
     // A prepend keeps every rendered message and only adds older ones in front;
     // if the previously first message vanished, the list was replaced instead.
     const prevFirstStillPresent =
-      prevList.firstId !== null && messages.some((m) => m.message_id === prevList.firstId)
+      prevList.firstId !== null && messages.some((m) => messageKey(m) === prevList.firstId)
 
-    if (prevList.count === 0 && messages.length > 0) {
+    if (
+      (prevList.count === 0 && messages.length > 0) ||
+      (firstId !== prevList.firstId && !persisted.current && messages.some((m) => !m.not_persisted))
+    ) {
       el.scrollTop = el.scrollHeight
     } else if (prevList.count > 0 && messages.length > 0 && !prevFirstStillPresent) {
       // The list was replaced (e.g. the first history page) — show the latest.
@@ -73,149 +125,132 @@ export function ChatPanel({ onSend, disabled, loadingHistory, onLoadOlder, loadi
       el.scrollTop = el.scrollHeight
     }
 
+    persisted.current = messages.some((m) => !m.not_persisted)
     scrollRef.current = readMetrics(el)
     listRef.current = { count: messages.length, firstId }
-  }, [messages])
+    acknowledge(el)
+  }, [messages, acknowledge, visible])
+
+  // Keep the latest line visible as the composer grows, without pulling
+  // someone reading older messages away from their scroll position.
+  useLayoutEffect(() => {
+    const el = messagesContainerRef.current
+    if (!visible || !el || typeof ResizeObserver === 'undefined') return
+    const resize = new ResizeObserver(() => {
+      const previous = scrollRef.current
+      if (previous.scrollHeight - previous.scrollTop - previous.clientHeight <= NEAR_BOTTOM_PX)
+        el.scrollTop = el.scrollHeight
+      scrollRef.current = readMetrics(el)
+      acknowledge(el)
+    })
+    resize.observe(el)
+    return () => resize.disconnect()
+  }, [visible, acknowledge])
 
   const handleScroll = useCallback(() => {
     const el = messagesContainerRef.current
-    if (!el) return
+    if (!el || !visible) return
+    acknowledge(el)
     const metrics = readMetrics(el)
     scrollRef.current = metrics
     if (metrics.scrollTop <= NEAR_TOP_PX && hasMoreHistory && !loadingOlder) {
       onLoadOlder?.()
     }
-  }, [hasMoreHistory, loadingOlder, onLoadOlder])
-
-  useEffect(() => {
-    if (!showEmoji) return
-    const handleClickOutside = (e: MouseEvent) => {
-      if (emojiRef.current && !emojiRef.current.contains(e.target as Node)) {
-        setShowEmoji(false)
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
-  }, [showEmoji])
-
-  const handleSend = () => {
-    const text = input.trim()
-    if (!text) return
-    onSend(text)
-    setInput('')
-  }
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
-      handleSend()
-    }
-  }
-
-  const handleEmojiSelect = useCallback((emoji: { native: string }) => {
-    const el = inputRef.current
-    if (el) {
-      const start = el.selectionStart ?? input.length
-      const end = el.selectionEnd ?? input.length
-      const newValue = input.slice(0, start) + emoji.native + input.slice(end)
-      setInput(newValue)
-      // Restore cursor after emoji
-      requestAnimationFrame(() => {
-        const pos = start + emoji.native.length
-        el.setSelectionRange(pos, pos)
-        el.focus()
-      })
-    } else {
-      setInput((prev) => prev + emoji.native)
-    }
-    setShowEmoji(false)
-  }, [input])
+  }, [hasMoreHistory, loadingOlder, onLoadOlder, visible, acknowledge])
 
   return (
-    <div className="flex flex-col flex-1 min-h-0">
-      <div className="px-3 py-2 border-b border-slate-700/50 shrink-0">
-        <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">Chat</span>
-      </div>
-      <div className="relative flex flex-1 min-h-0">
+    <div className="flex flex-col flex-1 min-w-0">
+      {controls && <ChatTools tools={tools} disabled={disabled} />}
+      <div className="relative flex flex-1 min-h-16">
+        <div className="sr-only" aria-live="polite" aria-atomic="true">
+          {announcement}
+        </div>
         {loadingOlder && (
           <p
             role="status"
-            className="absolute top-0 left-0 right-0 z-10 py-1 bg-slate-900/70 text-slate-500 text-xs text-center animate-pulse pointer-events-none"
+            className="absolute top-0 left-0 right-0 z-10 py-1 bg-mocha-base/70 text-mocha-subtext0 text-xs text-center animate-pulse pointer-events-none"
           >
-            Loading older messages...
+            {t('Loading older messages...', 'Загружаем историю…')}
           </p>
         )}
         <div
           ref={messagesContainerRef}
           onScroll={handleScroll}
           role="log"
-          aria-label="Chat messages"
-          className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-2 space-y-1.5 min-h-0"
+          tabIndex={0}
+          aria-label={t('Chat messages', 'Сообщения чата')}
+          aria-live="off"
+          className="absolute inset-0 overflow-y-auto overflow-x-hidden px-3 py-2 space-y-1.5 min-h-0"
         >
           {loadingHistory && (
-            <p className="text-slate-500 text-xs text-center mt-4 animate-pulse">Loading messages...</p>
+            <p className="text-mocha-subtext0 text-xs text-center mt-4 animate-pulse">
+              {t('Loading messages...', 'Загружаем сообщения…')}
+            </p>
           )}
           {!loadingHistory && messages.length === 0 && (
-            <p className="text-slate-600 text-xs text-center mt-4">No messages yet</p>
+            <p className="text-mocha-subtext0 text-xs text-center mt-4">
+              {t('No messages yet', 'Здесь пока нет сообщений')}
+            </p>
           )}
-          {messages.map((msg) => (
-            <div key={msg.client_message_id} className="text-sm break-words overflow-wrap-break-word">
-              <span className="text-slate-400 text-xs font-mono">
-                {msg.display_name || msg.participant_session_id.slice(0, 6)}
-              </span>
-              <span className="text-slate-300 ml-1.5 break-words">{msg.text}</span>
-              {msg.not_persisted && (
-                <span className="text-yellow-500 text-xs ml-1 animate-pulse" title="Saving...">*</span>
-              )}
-            </div>
-          ))}
-          <div ref={bottomRef} />
-        </div>
-      </div>
-      <div className="px-3 py-2 border-t border-slate-700/50 shrink-0">
-        <div className="relative">
-          {showEmoji && (
-            <div ref={emojiRef} className="absolute bottom-full mb-2 right-0 z-50">
-              <Picker data={data} onEmojiSelect={handleEmojiSelect} theme="dark" previewPosition="none" skinTonePosition="none" />
-            </div>
-          )}
-          <div className="flex gap-2">
-            <div className="flex-1 flex items-center bg-slate-800 border border-slate-600 rounded focus-within:border-slate-400">
-              <input
-                ref={inputRef}
-                type="text"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={handleKeyDown}
-                disabled={disabled}
-                placeholder={disabled ? 'Join a room to chat' : 'Type a message...'}
-                className="flex-1 bg-transparent px-2 py-1.5 text-sm text-slate-200 placeholder-slate-500 focus:outline-none disabled:opacity-50"
-              />
-              <button
-                type="button"
-                onClick={() => setShowEmoji((v) => !v)}
-                disabled={disabled}
-                className="px-1.5 text-slate-400 hover:text-slate-200 disabled:opacity-50"
-                title="Emoji"
-              >
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-4 h-4">
-                  <circle cx="12" cy="12" r="10" />
-                  <path d="M8 14s1.5 2 4 2 4-2 4-2" />
-                  <line x1="9" y1="9" x2="9.01" y2="9" />
-                  <line x1="15" y1="9" x2="15.01" y2="9" />
-                </svg>
-              </button>
-            </div>
-            <button
-              onClick={handleSend}
-              disabled={disabled || !input.trim()}
-              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm rounded disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              Send
-            </button>
+          <div style={{ fontSize: font }} className="space-y-2">
+            {messages.map((msg, i) => (
+              <Fragment key={messageKey(msg)}>
+                {(!i ||
+                  new Date(msg.created_at).toDateString() !==
+                    new Date(messages[i - 1].created_at).toDateString()) && (
+                  <div className="text-xs text-center py-1 text-mocha-subtext0">
+                    {new Date(msg.created_at).toLocaleDateString(language, { dateStyle: 'long' })}
+                  </div>
+                )}
+                <ChatRow
+                  msg={msg}
+                  tools={controls ? tools : undefined}
+                  recipient={msg.mention_id ? people.get(msg.mention_id)?.displayName : undefined}
+                  author={people.get(msg.author_id)?.displayName}
+                  invite={first === msg}
+                  onRetry={onRetry}
+                  disabled={disabled}
+                />
+              </Fragment>
+            ))}
           </div>
         </div>
+        {unread > 0 && (
+          <button
+            className="primary absolute bottom-1 right-3 shadow-xl"
+            onClick={() => {
+              const el = messagesContainerRef.current
+              if (el) {
+                el.scrollTop = el.scrollHeight
+                acknowledge(el)
+              }
+            }}
+          >
+            ↓ {unread} {t('new', 'новых')}
+          </button>
+        )}
       </div>
+      {retryHistory && (
+        <button className="btn" onClick={retryHistory}>
+          {t('Retry loading history', 'Повторить загрузку истории')}
+        </button>
+      )}
+      {typing.length > 0 && (
+        <div className="text-mocha-teal text-xs truncate px-3" role="status">
+          {typing
+            .map((id) => people.get(id)?.displayName)
+            .filter(Boolean)
+            .join(', ')}{' '}
+          {typing.length > 1 ? t('are typing…', 'печатают…') : t('is typing…', 'печатает…')}
+        </div>
+      )}
+      <Composer
+        onTyping={controls?.input}
+        onSearch={controls && tools.openSearch}
+        phraseTarget={phraseTarget}
+        onSend={onSend}
+        disabled={disabled}
+      />
     </div>
   )
 }

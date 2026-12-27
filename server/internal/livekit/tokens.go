@@ -17,7 +17,7 @@ func NewTokenService(apiKey, apiSecret, url string) *TokenService {
 	return &TokenService{apiKey: apiKey, apiSecret: apiSecret, url: url}
 }
 
-func (s *TokenService) GenerateToken(roomID string, participantID string, displayName string) (string, error) {
+func (s *TokenService) GenerateToken(roomID string, participantID string, displayName string, muted bool) (string, error) {
 	at := auth.NewAccessToken(s.apiKey, s.apiSecret)
 	grant := &auth.VideoGrant{
 		RoomJoin: true,
@@ -29,6 +29,9 @@ func (s *TokenService) GenerateToken(roomID string, participantID string, displa
 		SetName(displayName).
 		SetValidFor(time.Hour)
 
+	if muted {
+		at.SetMetadata(`{"muted_by_owner":true}`)
+	}
 	return at.ToJWT()
 }
 

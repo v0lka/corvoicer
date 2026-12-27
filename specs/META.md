@@ -30,16 +30,17 @@ specs/
 │
 ├── domains/                        by business domain (NOT file structure)
 │   ├── rooms/
-│   │   ├── README.md               room lifecycle (create/join/rejoin/leave)
+│   │   ├── README.md               room lifecycle and session recovery
 │   │   └── invite-tokens.md        signed invite token format
 │   ├── participants/
 │   │   ├── README.md               participant sessions and roles
-│   │   └── moderation.md           owner mute controls
+│   │   └── moderation.md           owner mute and kick controls
 │   ├── streaming/
 │   │   ├── README.md               stream slot and ingress lifecycle
 │   │   └── stream-states.md        stream state machines
-│   ├── voice.md                    voice chat and audio processing
-│   └── chat.md                     text chat and history
+│   ├── voice.md                    voice, devices, mixer and shortcuts
+│   ├── cinema.md                   film coordination, reactions and polls
+│   └── chat.md                     live text, local speech and authenticated history
 │
 ├── contracts/                      interfaces between layers/systems
 │   ├── http-api.md                 REST contract: Control API <-> clients
@@ -53,7 +54,8 @@ specs/
     ├── 002-livekit-whip-ingress.md
     ├── 003-sqlite-single-node.md
     ├── 004-hmac-invite-tokens.md
-    └── 005-external-obs-whip-capture.md
+    ├── 005-external-obs-whip-capture.md
+    └── 006-public-participant-identities.md
 ```
 
 ## Naming Conventions

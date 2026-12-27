@@ -7,7 +7,7 @@ Issues and verifies the stateless HMAC-signed invite tokens that grant access to
 ## Key Files
 
 - `server/internal/service/invite.go` — `InviteService`: `GenerateToken`, `ValidateToken`, `HashToken`
-- `server/internal/service/room.go` — `CreateRoom` mints and hashes the token; `JoinRoom` validates it
+- `server/internal/service/room.go` — creation mints and hashes the token, `invitedRoom` checks it for preview and join
 - `server/internal/domain/errors.go` — `ErrInvalidInviteToken`
 - `server/internal/config/config.go` — `INVITE_TOKEN_SECRET` minimum length check
 - `specs/decisions/004-hmac-invite-tokens.md` — decision record
@@ -21,19 +21,19 @@ to the room ID (`TestInviteTokenRoundTrip`,
 `TestInviteTokenEmbedsRoomIDAndExpiry`), and validation needs no database
 lookup because the token carries both fields.
 
-The token is minted with the same `expiresAt` as the room, so token expiry and room expiry coincide.
+The token carries the room deadline in Unix seconds. After signature and expiry validation, preview and join load the room and require an open, unexpired record. A valid preview consumes no seat. Only join reserves capacity.
 
 ## Error Handling
 
 - Every malformed/expired/wrong-signature case returns `domain.ErrInvalidInviteToken` (expiry wraps it with `fmt.Errorf("%w: token expired", ...)`) — `TestInviteTokenRejectsMalformed`, `TestInviteTokenRejectsExpired`, `TestInviteTokenRejectsTamperedSignature` (service suite).
-- The join handler maps `ErrInvalidInviteToken` to `401 INVALID_TOKEN`; all other token failures surface together.
+- A malformed or expired token maps to `401 INVALID_TOKEN`. Empty join input returns `400 MISSING_TOKEN`. Preview rejects empty input or more than 512 bytes with `400 INVALID_TOKEN`. A closed or expired room found after validation yields `410 ROOM_UNAVAILABLE`. A missing record maps to `401 INVALID_TOKEN` on preview and `500 JOIN_FAILED` on join.
 - `INVITE_TOKEN_SECRET` shorter than 32 bytes prevents server startup (`config.Load`) — `TestLoadRejectsShortInviteSecret` (config suite).
 
 ## Invariants
 
 - The token embeds the room ID and its expiry; validation requires no database lookup by token — `TestInviteTokenEmbedsRoomIDAndExpiry` (service suite).
 - Signature comparison uses `hmac.Equal` (constant time) — `TestInviteTokenRejectsTamperedSignature` (service suite).
-- Only the SHA-256 hash of the token is persisted; the raw token is never stored — `TestHashTokenIsSHA256OfToken` (service suite).
+- SQLite stores only the SHA-256 hash of the invitation. The owner’s browser session can contain the raw invitation for sharing. See [browser storage](../../contracts/web-server.md).
 - A token whose `expiresUnix` is in the past is always rejected — `TestInviteTokenRejectsExpired` (service suite).
 - The signing secret is at least 32 bytes — `TestLoadRejectsShortInviteSecret` (config suite).
 

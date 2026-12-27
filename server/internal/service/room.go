@@ -59,14 +59,26 @@ func NewRoomService(
 	}
 }
 
+type RoomDetails struct {
+	Name      string
+	Mode      string
+	ExpiresAt time.Time
+}
+
+func details(room *domain.Room) RoomDetails {
+	return RoomDetails{Name: room.Name, Mode: room.Mode, ExpiresAt: room.ExpiresAt}
+}
+
 type CreateRoomResult struct {
+	RoomDetails
+	PublicID       string `json:"-"`
 	RoomID         string `json:"room_id"`
 	InviteToken    string `json:"invite_token"`
 	InviteURL      string `json:"invite_url"`
 	OwnerSessionID string `json:"owner_session_id"`
 }
 
-func (s *RoomService) CreateRoom(ctx context.Context, ownerDisplayName string) (*CreateRoomResult, error) {
+func (s *RoomService) CreateRoom(ctx context.Context, ownerDisplayName, name, mode string) (*CreateRoomResult, error) {
 	roomID := uuid.New().String()
 	ownerSessionID := uuid.New().String()
 	now := time.Now().UTC()
@@ -76,6 +88,8 @@ func (s *RoomService) CreateRoom(ctx context.Context, ownerDisplayName string) (
 	tokenHash := s.invites.HashToken(inviteToken)
 
 	room := &domain.Room{
+		Name:            name,
+		Mode:            mode,
 		RoomID:          roomID,
 		InviteTokenHash: tokenHash,
 		Status:          "open",
@@ -89,6 +103,7 @@ func (s *RoomService) CreateRoom(ctx context.Context, ownerDisplayName string) (
 	}
 
 	owner := &domain.ParticipantSession{
+		PublicID:             "p_" + uuid.NewString(),
 		ParticipantSessionID: ownerSessionID,
 		RoomID:               roomID,
 		DisplayName:          ownerDisplayName,
@@ -101,6 +116,8 @@ func (s *RoomService) CreateRoom(ctx context.Context, ownerDisplayName string) (
 	}
 
 	return &CreateRoomResult{
+		PublicID:       owner.PublicID,
+		RoomDetails:    details(room),
 		RoomID:         roomID,
 		InviteToken:    inviteToken,
 		InviteURL:      "corvoicer://join?token=" + inviteToken,
@@ -109,13 +126,15 @@ func (s *RoomService) CreateRoom(ctx context.Context, ownerDisplayName string) (
 }
 
 type JoinRoomResult struct {
+	RoomDetails
+	PublicID             string      `json:"-"`
 	RoomID               string      `json:"room_id"`
 	ParticipantSessionID string      `json:"participant_session_id"`
 	Role                 string      `json:"role"`
 	ActiveStream         *StreamInfo `json:"active_stream,omitempty"`
 }
 
-func (s *RoomService) JoinRoom(ctx context.Context, inviteToken string, displayName string) (*JoinRoomResult, error) {
+func (s *RoomService) invitedRoom(ctx context.Context, inviteToken string) (*domain.Room, error) {
 	roomID, err := s.invites.ValidateToken(inviteToken)
 	if err != nil {
 		return nil, err
@@ -130,12 +149,48 @@ func (s *RoomService) JoinRoom(ctx context.Context, inviteToken string, displayN
 		return nil, domain.ErrRoomClosed
 	}
 
-	if time.Now().UTC().After(room.ExpiresAt) {
+	if !time.Now().UTC().Before(room.ExpiresAt) {
 		return nil, domain.ErrRoomExpired
 	}
 
+	return room, nil
+}
+
+type RoomPreview struct {
+	Name             string `json:"name"`
+	Mode             string `json:"mode"`
+	ParticipantCount int    `json:"participant_count"`
+	Capacity         int    `json:"capacity"`
+	ActiveStream     bool   `json:"active_stream"`
+}
+
+func (s *RoomService) PreviewRoom(ctx context.Context, inviteToken string) (*RoomPreview, error) {
+	room, err := s.invitedRoom(ctx, inviteToken)
+	if err != nil {
+		return nil, err
+	}
+	count, err := s.rooms.CountActiveParticipants(ctx, room.RoomID)
+	if err != nil {
+		return nil, fmt.Errorf("count participants: %w", err)
+	}
+	return &RoomPreview{
+		Name:             room.Name,
+		Mode:             room.Mode,
+		ParticipantCount: count,
+		Capacity:         s.maxParticipants,
+		ActiveStream:     room.ActiveStreamSessionID != nil,
+	}, nil
+}
+
+func (s *RoomService) JoinRoom(ctx context.Context, inviteToken string, displayName string) (*JoinRoomResult, error) {
+	room, err := s.invitedRoom(ctx, inviteToken)
+	if err != nil {
+		return nil, err
+	}
+	roomID := room.RoomID
 	sessionID := uuid.New().String()
 	participant := &domain.ParticipantSession{
+		PublicID:             "p_" + uuid.NewString(),
 		ParticipantSessionID: sessionID,
 		RoomID:               roomID,
 		DisplayName:          displayName,
@@ -153,6 +208,8 @@ func (s *RoomService) JoinRoom(ctx context.Context, inviteToken string, displayN
 	}
 
 	result := &JoinRoomResult{
+		PublicID:             participant.PublicID,
+		RoomDetails:          details(room),
 		RoomID:               roomID,
 		ParticipantSessionID: sessionID,
 		Role:                 "member",
@@ -175,11 +232,10 @@ func (s *RoomService) JoinRoom(ctx context.Context, inviteToken string, displayN
 }
 
 type RoomInfo struct {
-	RoomID                     string  `json:"room_id"`
-	Status                     string  `json:"status"`
-	ActiveStream               bool    `json:"active_stream"`
-	ActiveBroadcasterSessionID *string `json:"active_broadcaster_session_id"`
-	ParticipantCount           int     `json:"participant_count"`
+	RoomID           string `json:"room_id"`
+	Status           string `json:"status"`
+	ActiveStream     bool   `json:"active_stream"`
+	ParticipantCount int    `json:"participant_count"`
 }
 
 func (s *RoomService) GetRoomInfo(ctx context.Context, roomID string) (*RoomInfo, error) {
@@ -193,22 +249,11 @@ func (s *RoomService) GetRoomInfo(ctx context.Context, roomID string) (*RoomInfo
 		return nil, fmt.Errorf("count participants: %w", err)
 	}
 
-	var broadcasterID *string
-	if room.ActiveStreamSessionID != nil {
-		stream, err := s.streams.GetByID(ctx, *room.ActiveStreamSessionID)
-		if err == nil {
-			broadcasterID = &stream.ParticipantSessionID
-		} else if !errors.Is(err, domain.ErrStreamNotActive) {
-			slog.Error("unexpected error fetching active stream", "error", err)
-		}
-	}
-
 	return &RoomInfo{
-		RoomID:                     room.RoomID,
-		Status:                     room.Status,
-		ActiveStream:               room.ActiveStreamSessionID != nil,
-		ActiveBroadcasterSessionID: broadcasterID,
-		ParticipantCount:           count,
+		RoomID:           room.RoomID,
+		Status:           room.Status,
+		ActiveStream:     room.ActiveStreamSessionID != nil,
+		ParticipantCount: count,
 	}, nil
 }
 
@@ -228,14 +273,11 @@ func (s *RoomService) LeaveRoom(ctx context.Context, participantSessionID string
 	}
 
 	// If the leaving participant is the active broadcaster, end the stream.
-	// The stream is resolved from the room's slot: a start that has claimed
-	// the slot but not yet inserted its row yields ErrStreamNotActive here —
-	// swallowed on purpose, because StartStream re-checks the broadcaster
-	// after the insert and tears the stream down itself (the leave cannot
-	// end a stream it cannot see).
+	// An in-flight preparation retains its slot until StartWithVersion
+	// rechecks membership and retires the newly created endpoint.
 	if room.ActiveStreamSessionID != nil {
 		stream, err := s.streams.GetByID(ctx, *room.ActiveStreamSessionID)
-		if err == nil && stream.ParticipantSessionID == participantSessionID {
+		if err == nil && (stream.ParticipantSessionID == participantSessionID || room.OwnerSessionID == participantSessionID) {
 			if err := s.streamEnder.EndActiveStream(ctx, stream); err != nil {
 				slog.Error("failed to end stream during leave", "stream_session_id", stream.StreamSessionID, "error", err)
 			}
@@ -248,6 +290,8 @@ func (s *RoomService) LeaveRoom(ctx context.Context, participantSessionID string
 }
 
 type RejoinRoomResult struct {
+	RoomDetails
+	PublicID             string      `json:"-"`
 	RoomID               string      `json:"room_id"`
 	ParticipantSessionID string      `json:"participant_session_id"`
 	Role                 string      `json:"role"`
@@ -316,7 +360,7 @@ func (s *RoomService) CloseRoom(ctx context.Context, roomID, requesterSessionID 
 		return &CloseRoomResult{Closed: true}, nil
 	}
 	for _, p := range active {
-		if err := s.lkRoomService.RemoveParticipant(ctx, roomID, p.ParticipantSessionID); err != nil {
+		if err := s.lkRoomService.RemoveParticipant(ctx, roomID, p.PublicID); err != nil {
 			// Leave the session active (no left_at write): the reconciliation
 			// pass re-attempts the disconnect + left_at pair for sessions
 			// still marked active, so the orphan connection stays bounded
@@ -361,7 +405,7 @@ func (s *RoomService) ReconcileClosedRooms(ctx context.Context) error {
 			continue
 		}
 		for _, p := range active {
-			if err := s.lkRoomService.RemoveParticipant(ctx, roomID, p.ParticipantSessionID); err != nil {
+			if err := s.lkRoomService.RemoveParticipant(ctx, roomID, p.PublicID); err != nil {
 				// Leave the session active (no left_at write): the next tick
 				// retries the disconnect + left_at pair, so the orphan stays
 				// bounded by the room's expiry instead of being written away
@@ -437,6 +481,8 @@ func (s *RoomService) RejoinRoom(ctx context.Context, participantSessionID strin
 	}
 
 	result := &RejoinRoomResult{
+		PublicID:             participant.PublicID,
+		RoomDetails:          details(room),
 		RoomID:               participant.RoomID,
 		ParticipantSessionID: participant.ParticipantSessionID,
 		Role:                 participant.Role,
@@ -447,7 +493,7 @@ func (s *RoomService) RejoinRoom(ctx context.Context, participantSessionID strin
 	// Check if there's an active stream and if this participant is the broadcaster
 	if room.ActiveStreamSessionID != nil {
 		stream, err := s.streams.GetByID(ctx, *room.ActiveStreamSessionID)
-		if err == nil && stream.ParticipantSessionID == participantSessionID {
+		if err == nil && controlsOBS(room, participantSessionID) && stream.ParticipantSessionID == participantSessionID {
 			// This participant is the broadcaster of the active stream
 			result.ActiveStream = &StreamInfo{
 				StreamSessionID: stream.StreamSessionID,
@@ -461,7 +507,7 @@ func (s *RoomService) RejoinRoom(ctx context.Context, participantSessionID strin
 	return result, nil
 }
 
-func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSessionID, targetSessionID string, mute bool) error {
+func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSessionID, targetPublicID string, mute bool) error {
 	// Load room by ID
 	room, err := s.rooms.GetByID(ctx, roomID)
 	if err != nil {
@@ -473,17 +519,13 @@ func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSess
 		return domain.ErrNotOwner
 	}
 
-	// Prevent owner from muting themselves
-	if targetSessionID == requesterSessionID {
-		return fmt.Errorf("owner cannot mute themselves")
-	}
-
-	// Load target participant
-	target, err := s.participants.GetByID(ctx, targetSessionID)
+	target, err := s.participants.GetByPublicID(ctx, targetPublicID)
 	if err != nil {
 		return fmt.Errorf("get target participant: %w", err)
 	}
-
+	if target.ParticipantSessionID == requesterSessionID {
+		return fmt.Errorf("cannot moderate yourself")
+	}
 	// Verify target is in the same room
 	if target.RoomID != roomID {
 		return fmt.Errorf("target participant is not in the specified room")
@@ -494,21 +536,21 @@ func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSess
 		return fmt.Errorf("target participant has left the room")
 	}
 
-	// Short-circuit idempotent requests: already in the requested state.
-	// Avoids an unnecessary LiveKit call and rollback ambiguity.
 	if target.MutedByOwner == mute {
-		return nil
+		// A previous metadata RPC may have failed after SQLite committed.
+		// Reconcile it without toggling a microphone again.
+		return s.mirrorMute(ctx, roomID, targetPublicID, mute)
 	}
 
 	// Update muted_by_owner in database first (authoritative source)
-	if err := s.participants.SetMutedByOwner(ctx, targetSessionID, mute); err != nil {
+	if err := s.participants.SetMutedByOwner(ctx, target.ParticipantSessionID, mute); err != nil {
 		return fmt.Errorf("set muted_by_owner: %w", err)
 	}
 
-	// Call LiveKit to mute/unmute participant's audio track
-	if err := s.lkRoomService.MuteParticipantTrack(ctx, roomID, targetSessionID, mute); err != nil {
+	// Check the participant and mute any published microphone on restriction.
+	if err := s.lkRoomService.MuteParticipantTrack(ctx, roomID, targetPublicID, mute); err != nil {
 		// Rollback DB to the authoritative prior value to maintain consistency
-		if rbErr := s.participants.SetMutedByOwner(ctx, targetSessionID, target.MutedByOwner); rbErr != nil {
+		if rbErr := s.participants.SetMutedByOwner(ctx, target.ParticipantSessionID, target.MutedByOwner); rbErr != nil {
 			// participant_session_id is deliberately not logged: session ids
 			// are bearer-equivalent credentials (see SECURITY.md).
 			slog.Error("failed to rollback muted_by_owner after LiveKit mute failure",
@@ -517,7 +559,10 @@ func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSess
 		return fmt.Errorf("mute participant track: %w", err)
 	}
 
-	// Build metadata JSON
+	return s.mirrorMute(ctx, roomID, targetPublicID, mute)
+}
+
+func (s *RoomService) mirrorMute(ctx context.Context, roomID, targetPublicID string, mute bool) error {
 	metadata := map[string]bool{"muted_by_owner": mute}
 	metadataJSON, err := json.Marshal(metadata)
 	if err != nil {
@@ -525,7 +570,7 @@ func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSess
 	}
 
 	// Update participant metadata in LiveKit
-	if err := s.lkRoomService.UpdateParticipantMetadata(ctx, roomID, targetSessionID, string(metadataJSON)); err != nil {
+	if err := s.lkRoomService.UpdateParticipantMetadata(ctx, roomID, targetPublicID, string(metadataJSON)); err != nil {
 		return fmt.Errorf("update participant metadata: %w", err)
 	}
 
@@ -541,7 +586,7 @@ func (s *RoomService) MuteParticipant(ctx context.Context, roomID, requesterSess
 // session is rejected on rejoin (domain.ErrParticipantKicked); re-entry is only
 // possible through a fresh join with the invite token, which creates a new
 // participant session.
-func (s *RoomService) KickParticipant(ctx context.Context, roomID, requesterSessionID, targetSessionID string) error {
+func (s *RoomService) KickParticipant(ctx context.Context, roomID, requesterSessionID, targetPublicID string) error {
 	// Load room by ID
 	room, err := s.rooms.GetByID(ctx, roomID)
 	if err != nil {
@@ -553,17 +598,13 @@ func (s *RoomService) KickParticipant(ctx context.Context, roomID, requesterSess
 		return domain.ErrNotOwner
 	}
 
-	// Prevent owner from kicking themselves
-	if targetSessionID == requesterSessionID {
-		return fmt.Errorf("owner cannot kick themselves")
-	}
-
-	// Load target participant
-	target, err := s.participants.GetByID(ctx, targetSessionID)
+	target, err := s.participants.GetByPublicID(ctx, targetPublicID)
 	if err != nil {
 		return fmt.Errorf("get target participant: %w", err)
 	}
-
+	if target.ParticipantSessionID == requesterSessionID {
+		return fmt.Errorf("cannot moderate yourself")
+	}
 	// Verify target is in the same room
 	if target.RoomID != roomID {
 		return fmt.Errorf("target participant is not in the specified room")
@@ -577,13 +618,18 @@ func (s *RoomService) KickParticipant(ctx context.Context, roomID, requesterSess
 	// Disconnect the participant from LiveKit first. A participant that is
 	// already absent from the LiveKit room is a success (the adapter treats a
 	// missing participant as idempotent), so a stale target does not block.
-	if err := s.lkRoomService.RemoveParticipant(ctx, roomID, targetSessionID); err != nil {
+	if err := s.lkRoomService.RemoveParticipant(ctx, roomID, targetPublicID); err != nil {
 		return fmt.Errorf("remove participant: %w", err)
 	}
 
 	// Mark kicked and left in one statement (authoritative source).
-	if err := s.participants.Kick(ctx, targetSessionID); err != nil {
+	if err := s.participants.Kick(ctx, target.ParticipantSessionID); err != nil {
 		return fmt.Errorf("kick participant: %w", err)
+	}
+	if stream, err := s.streams.GetActiveByRoom(ctx, roomID); err == nil && stream.ParticipantSessionID == target.ParticipantSessionID {
+		if s.streamEnder.EndActiveStream(ctx, stream) != nil {
+			slog.Warn("kicked broadcaster cleanup pending")
+		}
 	}
 
 	return nil

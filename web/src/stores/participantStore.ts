@@ -4,6 +4,7 @@ export interface Participant {
   identity: string
   displayName: string
   isSpeaking: boolean
+  microphone?: boolean
   isLocal: boolean
   isMutedByOwner: boolean
 }
@@ -13,6 +14,7 @@ interface ParticipantStore {
   setParticipants: (list: Participant[]) => void
   addParticipant: (p: Participant) => void
   removeParticipant: (identity: string) => void
+  setMicrophone: (identity: string, enabled: boolean) => void
   updateSpeaking: (speakerIdentities: string[]) => void
   setMutedByOwner: (identity: string, muted: boolean) => void
   reset: () => void
@@ -35,6 +37,12 @@ export const useParticipantStore = create<ParticipantStore>((set) => ({
       const map = new Map(state.participants)
       map.delete(identity)
       return { participants: map }
+    }),
+  setMicrophone: (identity, microphone) =>
+    set((s) => {
+      const p = s.participants.get(identity)
+      if (!p || p.microphone === microphone) return s
+      return { participants: new Map(s.participants).set(identity, { ...p, microphone }) }
     }),
   updateSpeaking: (speakerIdentities) =>
     set((state) => {

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { StreamState } from '../../types'
 import { useStreamStore } from '../streamStore'
-import { loadSessionFromStorage, saveSessionToStorage } from '../roomStore'
+import { loadSessionFromStorage, useRoomStore } from '../roomStore'
 
 // The documented client stream state machine (specs/domains/streaming/stream-states.md):
 // IDLE -> PROVISIONING -> AWAITING_STREAM -> LIVE -> STOPPING -> IDLE, with FAILED reachable
@@ -16,14 +16,7 @@ const TRANSITION_SEQUENCE: StreamState[] = [
 ]
 
 const seedStoredSession = () =>
-  saveSessionToStorage({
-    roomId: 'room-1',
-    participantId: 'participant-1',
-    inviteToken: 'invite-1',
-    role: 'owner',
-    whipInfo: null,
-    streamSessionId: null,
-  })
+  useRoomStore.getState().setRoomInfo('room-1','participant-1','owner','invite-1')
 
 beforeEach(() => {
   localStorage.clear()

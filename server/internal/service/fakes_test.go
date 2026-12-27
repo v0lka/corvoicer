@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"github.com/vkochetkov/corvoicer/server/internal/repository"
 	"sync"
 	"time"
 
@@ -44,7 +45,7 @@ func (s *stubRoomRepo) GetByID(ctx context.Context, roomID string) (*domain.Room
 	return &cp, nil
 }
 
-func (s *stubRoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID string) error {
+func (s *stubRoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID, actor string, version int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rooms[roomID]
@@ -402,3 +403,13 @@ func (s *stubStreamEnder) EndActiveStream(ctx context.Context, stream *domain.St
 	s.calls = append(s.calls, stream)
 	return s.err
 }
+
+func (r *stubParticipantRepo) GetByPublicID(ctx context.Context, id string) (*domain.ParticipantSession, error) {
+	return r.GetByID(ctx, id)
+}
+
+func (*stubRoomRepo) UpdateBroadcast(context.Context, string, repository.BroadcastUpdate) error {
+	panic("unexpected broadcast update")
+}
+
+func (*stubIngress) RetireRoomIngress(ctx context.Context, room string) error { return ctx.Err() }

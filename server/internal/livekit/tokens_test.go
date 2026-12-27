@@ -67,7 +67,7 @@ func verifyToken(t *testing.T, raw, secret string) *auth.ClaimGrants {
 func TestTokenServiceGenerateTokenClaims(t *testing.T) {
 	svc := NewTokenService(testAPIKey, testAPISecret, testLiveKitURL)
 
-	raw, err := svc.GenerateToken("room-1", "participant-1", "Alice")
+	raw, err := svc.GenerateToken("room-1", "participant-1", "Alice", false)
 	if err != nil {
 		t.Fatalf("GenerateToken: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestTokenServiceGenerateTokenClaims(t *testing.T) {
 func TestTokenServiceGenerateTokenRawClaims(t *testing.T) {
 	svc := NewTokenService(testAPIKey, testAPISecret, testLiveKitURL)
 
-	raw, err := svc.GenerateToken("room-9", "participant-9", "Bob")
+	raw, err := svc.GenerateToken("room-9", "participant-9", "Bob", false)
 	if err != nil {
 		t.Fatalf("GenerateToken: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestTokenServiceGenerateTokenTTL(t *testing.T) {
 	svc := NewTokenService(testAPIKey, testAPISecret, testLiveKitURL)
 
 	before := time.Now()
-	raw, err := svc.GenerateToken("room-ttl", "participant-ttl", "Carol")
+	raw, err := svc.GenerateToken("room-ttl", "participant-ttl", "Carol", false)
 	if err != nil {
 		t.Fatalf("GenerateToken: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestTokenServiceGenerateTokenTTL(t *testing.T) {
 func TestTokenServiceGenerateTokenRejectsWrongSecret(t *testing.T) {
 	svc := NewTokenService(testAPIKey, testAPISecret, testLiveKitURL)
 
-	raw, err := svc.GenerateToken("room-1", "participant-1", "Alice")
+	raw, err := svc.GenerateToken("room-1", "participant-1", "Alice", false)
 	if err != nil {
 		t.Fatalf("GenerateToken: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestTokenServiceGenerateTokenRejectsWrongSecret(t *testing.T) {
 func TestTokenServiceGenerateTokenRequiresKeys(t *testing.T) {
 	svc := NewTokenService("", "", testLiveKitURL)
 
-	raw, err := svc.GenerateToken("room-1", "participant-1", "Alice")
+	raw, err := svc.GenerateToken("room-1", "participant-1", "Alice", false)
 	if !errors.Is(err, auth.ErrKeysMissing) {
 		t.Fatalf("GenerateToken error = %v, want %v", err, auth.ErrKeysMissing)
 	}
@@ -187,5 +187,16 @@ func TestTokenServiceGetURL(t *testing.T) {
 
 	if got := svc.GetURL(); got != testLiveKitURL {
 		t.Errorf("GetURL() = %q, want %q", got, testLiveKitURL)
+	}
+}
+
+func TestMutedRejoinAdvertisesOwnerRestriction(t *testing.T) {
+	svc := NewTokenService(testAPIKey, testAPISecret, testLiveKitURL)
+	raw, err := svc.GenerateToken("room", "member", "Guest", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verifyToken(t, raw, testAPISecret).Metadata != `{"muted_by_owner":true}` {
+		t.Fatal("missing owner restriction")
 	}
 }

@@ -19,15 +19,18 @@ func NewStreamHandler(streamService *service.StreamService) *StreamHandler {
 }
 
 func (h *StreamHandler) Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/v1/rooms/{room_id}/stream/delegation", h.Delegation)
 	mux.HandleFunc("POST /api/v1/rooms/{room_id}/stream/start", h.StartStream)
 	mux.HandleFunc("POST /api/v1/rooms/{room_id}/stream/stop", h.StopStream)
 }
 
 type startStreamRequest struct {
+	Version              *int64 `json:"version,omitempty"`
 	ParticipantSessionID string `json:"participant_session_id"`
 }
 
 func (h *StreamHandler) StartStream(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	roomID := r.PathValue("room_id")
 
 	var req startStreamRequest
@@ -41,10 +44,14 @@ func (h *StreamHandler) StartStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.streamService.StartStream(r.Context(), roomID, req.ParticipantSessionID)
+	result, err := h.streamService.StartWithVersion(r.Context(), roomID, req.ParticipantSessionID, req.Version)
+	if errors.Is(err, domain.ErrBroadcastVersion) {
+		api.WriteError(w, 409, "BROADCAST_CHANGED", "refresh broadcast rights")
+		return
+	}
 	if err != nil {
 		if errors.Is(err, domain.ErrNotOwner) {
-			api.WriteError(w, http.StatusForbidden, "NOT_OWNER", "only the room owner can start a stream")
+			api.WriteError(w, http.StatusForbidden, "NOT_OWNER", "broadcast permission required")
 			return
 		}
 		if errors.Is(err, domain.ErrRoomClosed) {
@@ -67,8 +74,7 @@ func (h *StreamHandler) StartStream(w http.ResponseWriter, r *http.Request) {
 			api.WriteError(w, http.StatusNotFound, "ROOM_NOT_FOUND", "room not found")
 			return
 		}
-		// Log the actual error for debugging
-		slog.Error("failed to start stream", "error", err, "room_id", roomID)
+		slog.Error("failed to start stream", "room_id", roomID)
 		api.WriteError(w, http.StatusInternalServerError, "START_STREAM_FAILED", "failed to start stream")
 		return
 	}
@@ -113,4 +119,36 @@ func (h *StreamHandler) StopStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	api.WriteJSON(w, http.StatusOK, stopStreamResponse{Stopped: true})
+}
+
+func (h *StreamHandler) Delegation(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var c service.DelegationCommand
+	if err := api.DecodeJSON(w, r, &c); err != nil {
+		api.WriteDecodeError(w, err)
+		return
+	}
+	roomID := r.PathValue("room_id")
+	if len(roomID) > 64 || c.Session == "" || len(c.Session) > 64 || len(c.Target) > 64 || (c.Action == "offer") != (c.Target != "") ||
+		(c.Action != "sync" && c.Version == nil) || (c.Version != nil && *c.Version < 0) {
+		api.WriteError(w, 400, "BROADCAST_ACTION", "invalid broadcast command")
+		return
+	}
+	view, err := h.streamService.Delegation(r.Context(), roomID, c)
+	switch {
+	case errors.Is(err, domain.ErrRoomClosed):
+		api.WriteError(w, 410, "ROOM_UNAVAILABLE", "room unavailable")
+	case errors.Is(err, domain.ErrRoomNotFound), errors.Is(err, domain.ErrBroadcastAccess):
+		api.WriteError(w, 403, "BROADCAST_ACCESS", "broadcast access denied")
+	case errors.Is(err, domain.ErrBroadcastAction):
+		api.WriteError(w, 400, "BROADCAST_ACTION", "invalid broadcast command")
+	case errors.Is(err, domain.ErrBroadcastVersion):
+		api.WriteError(w, 409, "BROADCAST_CHANGED", "refresh broadcast rights")
+	case errors.Is(err, domain.ErrStreamSlotOccupied):
+		api.WriteError(w, 409, "STREAM_SLOT_OCCUPIED", "stop the existing broadcast first")
+	case err != nil:
+		api.WriteError(w, 500, "BROADCAST_FAILED", "broadcast request failed")
+	default:
+		api.WriteJSON(w, 200, view)
+	}
 }

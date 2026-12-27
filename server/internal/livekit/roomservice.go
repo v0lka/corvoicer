@@ -67,8 +67,11 @@ func (c *RoomServiceClient) MuteParticipantTrack(ctx context.Context, roomName, 
 		}
 	}
 
-	if audioTrackID == "" {
-		return fmt.Errorf("no microphone track found for participant %s", identity)
+	// Removing an owner restriction never opens the participant's mic.
+	if !muted || audioTrackID == "" {
+		// A text-only participant can still request speech. Keep applying
+		// the owner restriction through participant metadata.
+		return nil
 	}
 
 	_, err = c.client.MutePublishedTrack(ctx, &livekit.MuteRoomTrackRequest{

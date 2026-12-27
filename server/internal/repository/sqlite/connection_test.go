@@ -63,7 +63,7 @@ func TestForeignKeysEnforced(t *testing.T) {
 		Status:          "open",
 		OwnerSessionID:  "owner-1",
 		CreatedAt:       now,
-		ExpiresAt:       now.Add(-time.Hour), // expired: picked up by DeleteExpired
+		ExpiresAt:       now.Add(time.Hour),
 	}); err != nil {
 		t.Fatalf("create room: %v", err)
 	}
@@ -94,6 +94,9 @@ func TestForeignKeysEnforced(t *testing.T) {
 		CreatedAt:            now,
 	}); err != nil {
 		t.Fatalf("create message: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE rooms SET expires_at=? WHERE room_id=?`, now.Add(-time.Hour).Format(time.RFC3339), "room-1"); err != nil {
+		t.Fatal(err)
 	}
 
 	if _, err := rooms.DeleteExpired(ctx); err != nil {

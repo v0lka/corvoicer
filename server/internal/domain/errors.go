@@ -3,6 +3,15 @@ package domain
 import "errors"
 
 var (
+	ErrBroadcastAccess     = errors.New("broadcast access denied")
+	ErrBroadcastVersion    = errors.New("broadcast assignment changed")
+	ErrBroadcastAction     = errors.New("invalid broadcast command")
+	ErrCinemaAccess        = errors.New("inactive cinema participant")
+	ErrCinemaMode          = errors.New("cinema room required")
+	ErrCinemaVersion       = errors.New("cinema state changed")
+	ErrCinemaAction        = errors.New("invalid cinema action")
+	ErrCinemaPhase         = errors.New("action unavailable in current phase")
+	ErrCinemaPending       = errors.New("participants still waiting")
 	ErrRoomNotFound        = errors.New("room not found")
 	ErrRoomClosed          = errors.New("room is closed")
 	ErrRoomFull            = errors.New("room is full")

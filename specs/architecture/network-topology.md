@@ -36,10 +36,10 @@ values. The invariants that matter:
 
 - LiveKit Server uses the `rtc:` key; Ingress uses `rtc_config:`.
 - LiveKit Server has STUN disabled (`stun_servers: []`); Ingress has STUN enabled for LAN discovery.
-- The `node_ip` values are placeholders to replace with the host's address (`run.sh` sets `DEV_HOST_IP`, default `127.0.0.1`); `enable_loopback_candidate: true` allows localhost ICE.
+- Replace the checked-in LAN addresses in both `node_ip` fields, `ws_url` and the advertised Ingress URLs for the target host. `run.sh` leaves YAML unchanged. `enable_loopback_candidate: true` allows localhost ICE.
 - `room.max_participants: 16` mirrors `config.RoomMaxParticipants`; `enable_transcoding: false` mirrors `BypassTranscoding: true` on ingress creation.
-- `run.sh` sets `DEV_HOST_IP`, `LIVEKIT_HOST=ws://$DEV_HOST_IP:7880`, `VITE_API_HOST=$DEV_HOST_IP`, `VITE_API_PORT=$SERVER_PORT`, `VITE_LIVEKIT_HOST=ws://$DEV_HOST_IP:7880`, and `USE_HTTPS=true` (default).
-- With `USE_HTTPS=true`, `run.sh` passes `TLS_CERT_PATH=.cert/livekit-cert.pem` / `TLS_KEY_PATH=.cert/livekit-key.pem` to the Control API (HTTPS enabled) and sets `VITE_API_SECURE=true` so the Vite proxy targets `https://`.
+- `run.sh` defaults to `DEV_HOST_IP=127.0.0.1`, `LIVEKIT_HOST` and `VITE_LIVEKIT_HOST` set to `ws://$DEV_HOST_IP:7880`, and `USE_HTTPS=true`. It passes `VITE_API_HOST=$DEV_HOST_IP` and `VITE_API_PORT=$SERVER_PORT`. A different `DEV_HOST_IP` makes the script bind the API to `0.0.0.0`. Vite listens on all interfaces in either case.
+- With `USE_HTTPS=true`, `run.sh` passes `TLS_CERT_PATH` and `TLS_KEY_PATH` to the Control API and sets `VITE_API_SECURE=true` for the proxy. The paths default to `.cert/livekit-cert.pem` and `.cert/livekit-key.pem` under the repository root.
 - Vite's own HTTPS reads `web/.cert/cert.pem` and `web/.cert/key.pem` (`web/vite.config.ts`); when those files are absent, the Vite dev server falls back to HTTP with a warning.
 - LiveKit Server and Ingress run without TLS in development (`ws://`).
 
@@ -66,7 +66,7 @@ values. The invariants that matter:
 | `LIVEKIT_API_SECRET` | `devsecret` | LiveKit API secret |
 | `WHIP_BASE_URL` | empty | Overrides the WHIP URL returned to the streamer |
 | `INVITE_TOKEN_SECRET` | required | HMAC signing secret (>= 32 bytes) |
-| `ADMIN_TOKEN` | required | Admin token for room creation (>= 8 chars) |
+| `ADMIN_TOKEN` or `ADMIN_TOKENS` | exactly one | Single creation key or nonempty JSON array. Each object contains only `id` and `token` strings, once each. Trimmed IDs and raw keys must each be unique and nonblank. Keys require at least 8 bytes. |
 | `ROOM_DEFAULT_TTL` | `24h` | Room TTL (Go duration) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `ALLOWED_ORIGINS` | empty | CSV list of origins allowed by the CORS middleware (whitespace trimmed, empty entries dropped; each entry validated at startup as an absolute `http`/`https` origin — scheme + host, no path/query/userinfo); empty = no CORS headers (same-origin only) |
@@ -74,7 +74,7 @@ values. The invariants that matter:
 
 Defaults, the required-secret rules and the `ALLOWED_ORIGINS`/`TRUSTED_PROXY_CIDRS` format validation are enforced by `TestLoadDefaults`, `TestLoadRejectsShortInviteSecret`, `TestLoadRejectsShortAdminToken`, `TestLoadRejectsInvalidAllowedOrigins`, `TestLoadParsesTrustedProxyCIDRs`, `TestLoadRejectsInvalidTrustedProxyCIDRs` and `TestTLSEnabledRequiresBothPaths` (config suite). Constants in `config.Load` (not env-configurable) — `RoomMaxParticipants = 16`, `ChatRetentionDays = 30`, `ChatMaxPerRoom = 5000`, and the rate-limit constants `RateLimitGeneralPerSecond = 10` / `RateLimitGeneralBurst = 20` (per-client bucket for `/api/v1/`), `RateLimitMessagesPerSecond = 1` / `RateLimitMessagesBurst = 5` (strict bucket for `POST .../messages`) and `RateLimitReadinessPerSecond = 5` / `RateLimitReadinessBurst = 10` (generous bucket for `/health/ready`, every method) — are enforced by `TestConfigConstants` (config suite).
 
-`run.sh` dev defaults: `DEV_HOST_IP`, `LIVEKIT_HOST=ws://$DEV_HOST_IP:7880`, `LIVEKIT_API_KEY=devkey`, `LIVEKIT_API_SECRET=secret-dev-key-min-32-characters!!`, `INVITE_TOKEN_SECRET=invite-secret-dev-key-min-32-chars!!`, `ADMIN_TOKEN=admin-dev-token-12345`, `ROOM_DEFAULT_TTL=24h`, `SERVER_PORT=8080`, `LOG_LEVEL=debug`, `DATABASE_PATH=./server/corvoicer.db`, `USE_HTTPS=true`.
+`run.sh` sets local development credentials, `ROOM_DEFAULT_TTL=24h`, `SERVER_PORT=8080`, `LOG_LEVEL=debug` and a database at `$SCRIPT_DIR/server/corvoicer.db` by default. It supplies a default `ADMIN_TOKEN` only if `ADMIN_TOKENS` is unset. The server rejects both variables together even if one is empty.
 
 ## Logging and Diagnostics
 
@@ -103,7 +103,7 @@ Defaults, the required-secret rules and the `ALLOWED_ORIGINS`/`TRUSTED_PROXY_CID
 - The LiveKit room name equals the Corvoicer `room_id`.
 - The ingress participant identity is `stream:<room_id>`.
 - Production TLS certificates are trusted (no self-signed).
-- A room permits at most 16 participants in both `config.RoomMaxParticipants` and `deploy/config/livekit.yaml` `room.max_participants`.
+- The API caps active sessions at 16. The development LiveKit room also has a limit of 16. Its participant list includes the Ingress identity, which has no API session.
 
 ## Anti-Patterns
 

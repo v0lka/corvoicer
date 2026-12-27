@@ -7,56 +7,54 @@ Corvoicer is invite-only and has no user accounts. Every authorization decision 
 ## Trust Boundaries
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│ Internet / LAN (untrusted) — browsers, OBS, scanners         │
-└──────────┬───────────────────────────────────┬───────────────┘
-           │ HTTPS (TLS terminated at nginx)    │ WebSocket / WHIP (LiveKit native)
-┌──────────▼───────────────────────────────────▼───────────────┐
-│ Edge (nginx in production, Vite proxy in dev)                │
-└──────────┬───────────────────────────────────┬───────────────┘
-           │ same-origin HTTP                  │
-┌──────────▼───────────────────────────────────▼───────────────┐
-│ Control API (Go): authz, validation, SPA, LiveKit SDK        │
-└──────────┬───────────────────────────────────┬───────────────┘
-           │ SQLite file                       │ LiveKit API (internal)
-┌──────────▼──────────────┐     ┌──────────────▼───────────────┐
-│ SQLite (rooms, messages)│     │ LiveKit Server + Redis       │
-└─────────────────────────┘     └──────────────────────────────┘
+Browser ── HTTPS ─────► nginx ── HTTP ──► Go API ──► SQLite
+   │                      │                │
+   ├────── WSS ───────────┤                └── SDK ───► LiveKit Server
+   │                      └── /livekit ───────────────►      │
+   └────── WebRTC ────────────────────────────────────►      │
+                                                            │
+OBS ── HTTPS /whip ───► nginx ──► Ingress ── publication ────┘
+  └─── WebRTC ───────────────────►   │
+                                     └── Redis coordination with LiveKit Server
+
+LiveKit Server ── signed webhook ──► Go API
 ```
 
 ## Authentication and Authorization
 
 | Capability | Credential | Check |
 | --- | --- | --- |
-| Create a room | `admin_token` in request body | `crypto/subtle.ConstantTimeCompare` against `ADMIN_TOKEN` (>= 8 chars) |
+| Create a room | `admin_token` in request body | `crypto/subtle.ConstantTimeCompare` over every configured digest (minimum 8 bytes per key) |
 | Validate admin token (UI unlock) | `admin_token` in request body | same constant-time compare; returns `{valid}` |
-| Join a room | `invite_token` | HMAC-SHA256 + embedded expiry + room open/not expired + capacity |
-| Rejoin / leave / chat post | `participant_session_id` (UUID, bearer-equivalent) | existence; chat post also requires an active participant of that room; rejoin also checks room open/not expired and active-participant capacity |
-| Start a stream | `participant_session_id` | requester equals `rooms.owner_session_id` |
-| Stop a stream | `participant_session_id` + `stream_session_id` | requester equals `stream_sessions.participant_session_id` |
-| Mute a participant | `participant_session_id` (requester) | requester equals `rooms.owner_session_id`; target in same room and active |
+| Preview / join | `invite_token` | Verify HMAC, expiry and room availability. Only join reserves capacity. |
+| Rejoin | Private `participant_session_id` | Reject kicked sessions. Require open, unexpired room and capacity when reactivating a departed participant. |
+| Leave | Private `participant_session_id` | Resolve the room from the session. The URL room ID does not select the participant. |
+| Read or modify chat | Private session ID | Active member, open and unexpired room. Only author edits/deletes. Only owner pins. Public IDs identify LiveKit participants and moderation targets without granting access. |
+| Assign OBS control | Active session, version, public target on offer | Owner offers or revokes, selected member accepts or declines |
+| Start a stream | Active session and current version (optional for owner) | Owner in default state or selected member after acceptance |
+| Stop a stream | Active session and stream ID | Current authorized broadcaster of this slot and room |
+| Mute or kick | Owner session and public target ID | Match `rooms.owner_session_id` and require a different target in the room. Mute requires an active target. Kicking a departed target succeeds without changing it. |
+| Close | Owner session | Match `rooms.owner_session_id`. |
+| Control cinema | Active session in this Cinema room | Validate version for changes. Only the owner directs phases and polls. Members provide their own answers. |
 | Connect to LiveKit | LiveKit JWT | minted by server with `VideoGrant{RoomJoin, Room}`; valid 1 hour |
 
 Every check in that table is enforced server-side: `TestJoinRoomRejects*`, `TestSendMessageRejectsParticipantFromOtherRoom`, `TestSendMessageRejectsInactiveParticipant`, `TestRejoinRoomRejectsClosedAndExpired`, `TestRejoinRoomRejectsFullRoom`, `TestStartStreamRequiresOwner`, `TestStopStreamRequiresBroadcaster`, `TestMuteRequiresOwner`, `TestMuteRejectsTargetInOtherRoom`, `TestMuteRejectsInactiveTarget` (service suite).
 
-Roles are `owner` and `member` (`participant_sessions.role`). The creator is `owner`; everyone joining by invite is `member`. "Broadcaster" is not a stored role — it is derived from the active stream's `participant_session_id`.
+Room roles remain `owner` and `member`. The OBS assignment is separate, scoped to one room and invalidated by exit, removal or revocation. `TestDelegation` exercises authorization, races and cleanup through SQLite. See the [rights matrix](../domains/streaming/README.md).
 
 ## Tokens and Secrets
 
-- **Invite token** — `base64url(roomID:expiresUnix:base64url(hmacSHA256(secret, "roomID:expiresUnix")))`. Only `SHA-256(token)` is stored in `rooms.invite_token_hash`; the raw token exists only in the create response and the client. `INVITE_TOKEN_SECRET` must be >= 32 bytes. When shared as an invite link, the raw token travels in the URL (`?token=` query parameter, with `#token=` fragment as fallback); the SPA reads it and strips the parameter with `history.replaceState` (`web/src/utils/inviteLink.ts`).
-- **Admin token** — `ADMIN_TOKEN` env var, >= 8 chars, required at startup; never persisted.
+- **Invite token** — See [invite signing and expiry](../domains/rooms/invite-tokens.md). SQLite stores `SHA-256(token)` in `rooms.invite_token_hash`. The SPA can retain the raw token for sharing. Preview and join submit it in JSON. `INVITE_TOKEN_SECRET` must be at least 32 bytes.
+- **Admin token** — Exactly one of `ADMIN_TOKEN` or `ADMIN_TOKENS` is required. The latter is a nonempty JSON list of unique nonblank id/token pairs. Validation and creation share one full digest scan. Keys and labels are never written to SQLite. Owner authorization always uses the room session.
 - **LiveKit API key/secret** — env vars, used to sign participant JWTs, ingress API calls and webhook verification.
-- **Participant session ID** — UUID v4 used as identity in LiveKit and as the key for rejoin/leave/stream/chat calls; treated as a bearer credential.
-- **WHIP credentials** — `whip_url` and bearer `stream_key` returned from `StartStream`; handed to the streamer for OBS configuration.
+- **Participant session ID** — Private UUID v4 presented in JSON as a bearer credential. A separate public ID identifies LiveKit participants, chat authors, mentions, moderation and delegation targets. Migration `007` closes all existing rooms and rejects their sessions. See [persistence](../contracts/persistence.md).
+- **WHIP credentials** — Only a successful start returns `whip_url` and `whip_bearer_token`. A saved key can be reused after verifying the same reservation. A new assignment cannot use the slot until retirement of the previous source is confirmed.
 
 ## Client Publish Constraints
 
-The SPA:
-
-- never requests camera access;
-- requests microphone access only when the user first unmutes;
-- publishes only the microphone audio track and LiveKit chat messages;
-- never publishes video or screen-share tracks via browser APIs.
+- The SPA requests microphone access only for explicit transmission or a local microphone test. It never requests camera access or publishes browser video or screen-share tracks.
+- Clients publish microphone audio, chat text streams, typing and sync signals, and allowlisted Cinema reaction bytes.
+- Listeners control local speech synthesis. Treat speech attributes as untrusted. Never publish or persist synthesized audio. Keep drafts, quick phrases and consent in memory only.
 
 The only video source in a room is the ingress participant `stream:<room_id>`.
 
@@ -66,6 +64,8 @@ The only video source in a room is the ingress participant `stream:<room_id>`.
 - The Go server can terminate TLS itself when `TLS_CERT_PATH` and `TLS_KEY_PATH` are both set (`TLSEnabled`) — `TestTLSEnabledRequiresBothPaths` (config suite); otherwise it serves plain HTTP behind the reverse proxy.
 - CORS is origin-allowlisted via `ALLOWED_ORIGINS` (CSV, trimmed, empty entries dropped; empty by default). Entries are validated at startup: each must be an absolute `http`/`https` origin — scheme and host only, no path, query, fragment or userinfo — because the middleware matches origins exactly and a malformed entry would silently match no browser `Origin` (fail fast instead). With an empty list no CORS headers are emitted (same-origin only — the SPA is served by the Control API itself). With a list, a request whose `Origin` matches an entry exactly gets `Access-Control-Allow-Origin: <origin>` (echo, never `*`), `GET, POST, OPTIONS` methods, `Content-Type, Authorization` headers and `Vary: Origin`; preflight `OPTIONS` with an allowed origin short-circuits with `204`; non-matching origins get no CORS headers — `TestCORSHeaders`, `TestCORSPreflightShortCircuits`, `TestCORSEmptyAllowedListEmitsNoHeaders`, `TestCORSUnknownOriginGetsNoHeaders` (middleware suite), `TestLoadParsesAllowedOrigins`, `TestLoadRejectsInvalidAllowedOrigins` (config suite).
 - `api.DecodeJSON` rejects unknown JSON fields (`DisallowUnknownFields`) and caps request bodies at 64 KiB (`api.MaxJSONBodyBytes`, enforced via `http.MaxBytesReader`); larger bodies are answered `413 PAYLOAD_TOO_LARGE` — `TestDecodeJSONRejectsUnknownFields`, `TestDecodeJSONRejectsBodyOver64KiB`, `TestDecodeJSONAcceptsBodyJustUnderLimit`, `TestWriteDecodeError` (api suite). The LiveKit webhook body is capped at 256 KiB before signature verification (`webhookMaxBodyBytes`): the LiveKit verifier buffers the whole payload in memory before checking the signature, so the cap bounds the pre-verification cost of anonymous requests; oversized bodies follow the same path as signature failures (counted in `corvoicer_webhook_errors_total`, answered `200`).
+
+The cinema endpoint requires active membership in the path room for every snapshot and change. Owner-only commands check both role and room ownership. Personal changes use the caller identity. Raw snapshot keys and individual ballots stay server-side.
 
 ## Rate Limiting
 
@@ -82,8 +82,8 @@ Application-level per-client token buckets protect the Control API without depen
 | Risk | Status |
 | --- | --- |
 | Participant session IDs are bearer-equivalent UUIDs | Accepted; leaking a UUID allows impersonation |
-| Room info and chat history readable by anyone with a room ID | Accepted |
-| `localStorage` persists participant session data (key `corvoicer_session`) | Accepted; XSS in the SPA context can read it |
+| Room summary readable by anyone with a room ID | Accepted |
+| `corvoicer_session` in localStorage can include a private session, invitation and OBS credentials | An XSS in the SPA can read them. Pending exit keeps only the session identifiers, role and exit marker. |
 | Invite token carried in a shared link (`?token=` / `#token=`) | Accepted; the link recipient already needs the token to join. `parseInviteTokenFromLocation` strips the parameter with `history.replaceState` after reading it, but the raw token can still be observed in browser history, proxy/access logs on the initial request and outgoing referrer headers. Tokens are room-scoped and expire with the room TTL; the raw-token copy flow remains available |
 | Default dev secrets in `run.sh` | Dev only; must not be used in production |
 | Logs include client IP (`remote`) | Accepted for operations |
@@ -93,9 +93,9 @@ Application-level per-client token buckets protect the Control API without depen
 
 - Every privileged action verifies ownership or broadcaster identity server-side; the UI never grants access on its own (service suite, table above).
 - Admin token comparison is constant-time; invite token signature comparison uses `hmac.Equal` — `TestInviteTokenRejectsTamperedSignature` (service suite).
-- Raw invite tokens are never persisted; only their SHA-256 hash is stored — `TestHashTokenIsSHA256OfToken` (service suite).
+- SQLite stores only the invite digest. Browser storage may contain the raw invitation for sharing — `TestHashTokenIsSHA256OfToken` (service suite).
 - An invite token received via URL (`?token=` first, then `#token=`) is stripped from the address bar with `history.replaceState` after reading it (`parseInviteTokenFromLocation`); invite links encode the raw token with `URLSearchParams` (`buildInviteLink`) — pinned by `web/src/utils/inviteLink.test.ts` (web suite).
-- `INVITE_TOKEN_SECRET` (< 32 bytes) or a missing `ADMIN_TOKEN` prevents server start — `TestLoadRejectsShortInviteSecret`, `TestLoadRejectsMissingInviteSecret`, `TestLoadRejectsMissingAdminToken` (config suite).
+- `INVITE_TOKEN_SECRET` (< 32 bytes) or missing/invalid admin key configuration prevents server start — `TestLoadRejectsShortInviteSecret`, `TestLoadRejectsMissingInviteSecret`, `TestLoadRejectsMissingAdminToken` (config suite).
 - LiveKit access tokens expire after one hour.
 - Clients never publish video or request the camera.
 - Every `/api/v1/` request except the LiveKit webhook, plus every request to `/health/ready` (any method), passes a per-client token bucket keyed by the `RemoteAddr` host — or by `X-Real-IP` when the peer is a `TRUSTED_PROXY_CIDRS` network (proxy headers from anyone else are never trusted); exhausted buckets answer `429 RATE_LIMITED` — `TestRateLimitGeneralBurstThen429`, `TestRateLimitExemptPathsAreNotLimited`, `TestRateLimitIgnoresForwardedHeaders`, `TestRateLimitReadinessBucketAppliesToEveryMethod`, `TestRateLimitTrustedProxyKeysBucketsByRealIP`, `TestRateLimitUntrustedPeerCannotRotateBucketsWithRealIPHeader` (middleware suite), `TestConfigConstants` (config suite).
@@ -105,7 +105,7 @@ Application-level per-client token buckets protect the Control API without depen
 ## Anti-Patterns
 
 - **Trusting a client-supplied role or owner flag** — roles come from the database, never from request bodies.
-- **Persisting raw invite tokens or admin tokens** — store only hashes/side secrets as described above.
+- **Writing raw invite tokens or creation keys to the database** — keep the invite digest in SQLite and the configured key digests in process memory.
 - **Logging tokens or secrets** — never log invite tokens, admin tokens, API secrets or WHIP stream keys.
 - **Returning SQL/SDK error text** to clients — map to `{error:{code,message}}`.
 - **Adding camera/screen-share capture** — violates the product's publish constraints and the exclusion list in [product-scope.md](product-scope.md).

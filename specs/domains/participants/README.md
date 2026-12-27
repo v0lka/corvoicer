@@ -26,14 +26,14 @@ Create room -> INSERT participant_sessions(role='owner', left_at=NULL)
 Join        -> CreateIfCapacity: one BEGIN IMMEDIATE transaction checks active
                count < maxParticipants, then INSERT participant_sessions(
                role='member', left_at=NULL, muted_by_owner=0), else ErrRoomFull
-              -> LiveKit token identity = participant_session_id, name = display_name
+              -> LiveKit token identity = public_id, name = display_name
 Rejoin      -> ClearLeftAtIfCapacity: one BEGIN IMMEDIATE transaction; kicked
                participant (kicked = 1) -> ErrParticipantKicked (never
                reactivated); already active -> idempotent success; else active
                count < maxParticipants -> clear left_at, else ErrRoomFull
 Leave       -> set left_at = now
 Close (owner) -> for every active participant: LiveKit RemoveParticipant
-                 (identity = participant_session_id, idempotent — a
+                 (identity = public_id, idempotent — a
                  participant LiveKit no longer knows about is skipped) then
                  set left_at = now; the owner is included
 Kick (owner)  -> target in the same room and active; already left -> idempotent
@@ -49,21 +49,21 @@ In the LiveKit room, the client tracks participants from LiveKit events:
 - `ParticipantConnected` / `ParticipantDisconnected` -> add/remove non-`stream:` participants in `participantStore`; join/leave sounds for non-`stream:` identities.
 - `ActiveSpeakersChanged` -> `updateSpeaking`.
 - `ParticipantMetadataChanged` -> parse `{"muted_by_owner": bool}` into the store.
-- `Disconnected(reason=PARTICIPANT_REMOVED|ROOM_CLOSED)` -> the server removed this client (owner closed the room or kicked the participant): `useSessionActions.handleRemoved` resets the stores without server calls and the landing screen shows a notice.
+- `PARTICIPANT_REMOVED` or `ROOM_CLOSED` resets the session and shows a neutral notice. A single diagnostic rejoin can refine the reason. It never reconnects the transport.
 - The ingress participant identity starts with `stream:` and is excluded from voice/join/leave handling and from `participantStore` (it is not shown in the participants list).
 
-Participant list is sorted local-first, then alphabetically by display name.
+The participant list sorts the local participant first, then others by display name. Namesakes get numeric suffixes in public-ID order. Team, chat, speech selection and the mixer use these labels. The People count includes the local human participant. Cinema uses the server’s active roster, which can differ from LiveKit presence during an outage.
 
 ## Invariants
 
-- `participant_session_id` is the participant's identity in LiveKit and the credential for rejoin, leave, stream and chat calls.
+- `public_id` is the participant's LiveKit identity. `participant_session_id` is the private credential for rejoin, leave, stream and chat calls.
 - A participant has exactly one role, `owner` or `member`; only the creator is `owner` — `TestCreateRoomInitialState` (service suite).
 - A participant is active while `left_at IS NULL`; room capacity counts only active participants and is enforced atomically with the join insert by `ParticipantRepository.CreateIfCapacity` and with rejoin reactivation by `ParticipantRepository.ClearLeftAtIfCapacity` — `TestJoinRoomRejectsFullRoom`, `TestRejoinRoomRejectsFullRoom` (service suite), `TestCreateIfCapacityConcurrentLimit`, `TestClearLeftAtIfCapacityEnforcesCap`, `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite).
 - Display names are 1–50 UTF-8 runes, validated at create/join before any service call — `TestCreateRoomDisplayNameLengthCountsRunes`, `TestJoinRoomDisplayNameLengthCountsRunes` (handlers suite).
 - `muted_by_owner` is persisted (`participant_sessions.muted_by_owner`, default 0 — `TestMutedByOwnerDefaultsToZero`, sqlite suite) and mirrored into LiveKit participant metadata — `TestMuteMirrorsMetadata` (service suite).
 - `kicked` is persisted (`participant_sessions.kicked`, default 0 — `TestKickedDefaultsToZero`, sqlite suite); a kick sets `kicked = 1` and `left_at` in one statement — `TestKickSetsKickedAndLeftAt`, `TestSetLeftAtDoesNotKick` (sqlite suite).
 - A kicked participant cannot rejoin: `RejoinRoom` rejects it with `ErrParticipantKicked` (`403 PARTICIPANT_KICKED`) and `ClearLeftAtIfCapacity` never reactivates `kicked = 1`; re-entry requires a fresh join with the invite token, which creates a new participant session — `TestRejoinRoomRejectsKickedSession`, `TestJoinRoomAfterKickCreatesNewSession` (service suite), `TestRejoinKickedReturns403` (handlers suite), `TestClearLeftAtIfCapacityRejectsKicked` (sqlite suite).
-- Closing a room marks every active participant `left_at` and removes them from LiveKit in the same pass; already-left participants are untouched — `TestCloseRoomMarksClosedAndDisconnectsActiveParticipants` (service suite) and `TestCloseRoomByOwnerClosesRoomAndDisconnectsParticipants` (handlers suite).
+- Closing marks the room closed first. For each active participant, remove their public identity from LiveKit, then mark the private session left. A failed removal leaves the row active for a later reconciliation pass. See `TestCloseRoomMarksClosedAndDisconnectsActiveParticipants`.
 - The `stream:<room_id>` participant is an ingress identity, not a user participant.
 
 ## Configuration

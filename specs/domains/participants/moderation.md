@@ -2,7 +2,7 @@
 
 ## Role
 
-Lets the room owner mute or unmute a participant's microphone and kick a participant out of the room, persisted in the database and enforced through LiveKit room-service calls and participant metadata.
+Lets the room owner restrict a participant's microphone and speech requests and kick a participant out of the room, persisted in the database and enforced through LiveKit room-service calls and participant metadata.
 
 ## Key Files
 
@@ -21,34 +21,35 @@ Lets the room owner mute or unmute a participant's microphone and kick a partici
 
 ## Behavior
 
+An OBS assignment grants no moderation permissions. Removing the selected participant invalidates a pending offer or active assignment and initiates retirement of their Ingress. Muting voice does not change the assignment.
+
 Mute:
 
-`RoomService.MuteParticipant(roomID, requesterSessionID, targetSessionID, mute)`:
-owner check, no self-mute, target in the same room and active, idempotent
-short-circuit when the state already matches, then DB write, LiveKit track
-mute (rollback on failure), and metadata mirror. Each step is enforced by the
+`RoomService.MuteParticipant(roomID, requesterSessionID, targetPublicID, mute)`:
+check owner, reject self-mute and require an active target in the same room.
+If the state matches, retry only the metadata mirror. Otherwise write the DB,
+apply the track restriction (rollback on failure), then mirror metadata. Each step is enforced by the
 moderation tests in `server/internal/service/room_test.go` (service suite) —
 see the Invariants section.
 
 Client enforcement:
 
-- `useVoiceChat` reads `muted_by_owner` from the participant store and from `RoomEvent.ParticipantMetadataChanged`; when true it calls `setMicrophoneEnabled(false)` and blocks `toggleMic` while muted.
-- `VoiceControls` disables the mic button and shows "Muted by host" plus a 🔇 indicator.
-- `Participants` shows a yellow dot with an X for owner-muted participants; the owner sees a mute/unmute button for non-local participants only and updates the store optimistically after the API call.
+- `useLiveKitRoom` mirrors metadata into the participant store. `useVoiceChat` reads the restriction, disables an active microphone and blocks activation. `VoiceControls` shows the localized restriction. Owner mute suppresses speech requests while text remains available.
+- The owner can toggle restrictions for other participants. The microphone and removal buttons share a group labeled with the participant’s display name. Hover and focus hints identify the target. `Participants` sends the target public ID and updates the store after a successful response.
 
 Kick:
 
-`RoomService.KickParticipant(roomID, requesterSessionID, targetSessionID)`:
+`RoomService.KickParticipant(roomID, requesterSessionID, targetPublicID)`:
 
 ```
 room := GetByID(roomID)                      (missing -> ErrRoomNotFound)
 requester == room.OwnerSessionID             (else -> ErrNotOwner)
-target != requester                          (else -> plain error)
-target := GetByID(targetSessionID)           (missing -> ErrParticipantNotFound)
+target := GetByPublicID(targetPublicID)       (missing -> ErrParticipantNotFound)
+target.ParticipantSessionID != requester     (else -> plain error)
 target.RoomID == roomID                      (else -> plain error)
 target.LeftAt != nil                         -> idempotent success (return nil)
-LiveKit RemoveParticipant(roomID, target)    (absent from LiveKit -> nil; error aborts)
-participants.Kick(target)                    (one statement: left_at = now, kicked = 1)
+LiveKit RemoveParticipant(roomID, target.PublicID)    (absent from LiveKit -> nil; error aborts)
+participants.Kick(target.ParticipantSessionID)                    (one statement: left_at = now, kicked = 1)
 ```
 
 The LiveKit disconnect runs before the DB write: a LiveKit failure returns the
@@ -77,10 +78,7 @@ Re-entry rule for a kicked session:
   `410 ROOM_UNAVAILABLE` -> "The room was closed by the owner", `410
   ROOM_EXPIRED` / `404` -> "The room is no longer available", and any other
   answer keeps the neutral notice. The probe never auto-rejoins.
-- In the owner's participant list the kicked member disappears through the
-  LiveKit `ParticipantDisconnected` event. `Participants` shows a kick button
-  (X-user icon) next to the mute button for non-local participants, owner
-  only, hidden until hover, mirroring the mute button.
+- The owner confirms removal in a dialog. `ParticipantDisconnected` removes the target from the live roster. Kicking a broadcaster starts cleanup after the database write. The pending-stop worker covers an unsuccessful retirement.
 
 ## Error Handling
 
@@ -102,12 +100,12 @@ Re-entry rule for a kicked session:
 - Only the room owner can mute or unmute participants — `TestMuteRequiresOwner` (service suite).
 - Self-mute requests from the owner are rejected — `TestMuteRejectsSelf` (service suite).
 - The target must belong to the same room and be active (`left_at IS NULL`) — `TestMuteRejectsTargetInOtherRoom`, `TestMuteRejectsInactiveTarget` (service suite).
-- Repeated requests with the same desired state return success without calling LiveKit — `TestMuteIsIdempotent` (service suite).
+- Repeated requests with the same desired state only update LiveKit metadata — `TestMuteIsIdempotent` (service suite).
 - The database is authoritative: on LiveKit mute failure the `muted_by_owner` value is rolled back to its previous value — `TestMuteRollsBackOnLiveKitFailure` (service suite).
 - `muted_by_owner` is mirrored into LiveKit participant metadata as `{"muted_by_owner": <bool>}` — `TestMuteMirrorsMetadata` (service suite).
-- An owner-muted participant remains muted from the client until the owner unmutes them.
+- Restrictions work without a microphone track. A rejoin JWT mirrors the SQLite mute flag. Listeners stop active and queued speech from that identity. Text remains available. Lifting a restriction does not open a microphone. See `TestMuteRetryRepairsMetadata` and `TestMutedRejoinAdvertisesOwnerRestriction`.
 - Only the room owner can kick participants — `TestKickRequiresOwner` (service and handlers suites).
-- A kick disconnects the target in LiveKit (`RemoveParticipant` with the participant_session_id identity) and marks the session `kicked = 1` with `left_at` set in one statement — `TestKickRemovesParticipantAndMarksKicked` (service suite), `TestKickSetsKickedAndLeftAt` (sqlite suite), `TestKickByOwnerRemovesAndMarksKicked` (handlers suite).
+- A kick disconnects the target in LiveKit (`RemoveParticipant` with the public_id identity) and marks the session `kicked = 1` with `left_at` set in one statement — `TestKickRemovesParticipantAndMarksKicked` (service suite), `TestKickSetsKickedAndLeftAt` (sqlite suite), `TestKickByOwnerRemovesAndMarksKicked` (handlers suite).
 - Effective kick errors are mapped like mute: non-sentinel failures (owner kicking self, target in another room, LiveKit failure) become `500 KICK_FAILED` — `TestKickRejectsSelf`, `TestKickRejectsTargetInOtherRoom` (service suite), `TestKickSelfReturns500`, `TestKickTargetInOtherRoomReturns500` (handlers suite).
 - A kick is idempotent: an already-left target (including a repeat kick) answers success without repeating LiveKit or DB work — `TestKickIsIdempotentWhenTargetAlreadyLeft`, `TestKickIsIdempotentOnRepeat` (service suite), `TestKickIsIdempotent` (handlers suite).
 - A target absent from the LiveKit room does not break a kick — the adapter returns nil for a missing participant (`RoomServiceClient.RemoveParticipant`), so the DB mark still runs.

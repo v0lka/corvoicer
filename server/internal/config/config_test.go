@@ -1,6 +1,10 @@
 package config
 
 import (
+	"crypto/rand"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,6 +20,7 @@ func setBaselineEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("INVITE_TOKEN_SECRET", testInviteSecret)
 	t.Setenv("ADMIN_TOKEN", testAdminToken)
+	unsetAdminEnv(t, "ADMIN_TOKENS")
 	for _, key := range []string{
 		"SERVER_PORT", "BIND_ADDR", "TLS_CERT_PATH", "TLS_KEY_PATH", "DATABASE_PATH",
 		"LIVEKIT_HOST", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "WHIP_BASE_URL",
@@ -276,5 +281,47 @@ func TestTLSEnabledRequiresBothPaths(t *testing.T) {
 	}
 	if !cfg.TLSEnabled() {
 		t.Error("TLSEnabled must be true when both cert and key paths are set")
+	}
+}
+
+func unsetAdminEnv(t *testing.T, name string) {
+	t.Helper()
+	t.Setenv(name, "")
+	if err := os.Unsetenv(name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdminKeySets(t *testing.T) {
+	setBaselineEnv(t)
+	a, b := rand.Text(), rand.Text()
+	entry := func(id, value string) string { return fmt.Sprintf(`{"id":%q,"token":%q}`, id, value) }
+	first, second := entry("one", a), entry("two", b)
+	both := "[" + first + "," + second + "]"
+	t.Setenv("ADMIN_TOKENS", both)
+	if _, err := Load(); err == nil {
+		t.Fatal("conflicting variables accepted")
+	}
+	unsetAdminEnv(t, "ADMIN_TOKEN")
+	for i, raw := range []string{"", "[]", "null", "[null]", "{}", a, first,
+		"[" + first + "," + entry("two", a) + "]", "[" + first + "," + entry(" one ", b) + "]",
+		"[" + first + "," + entry("  ", b) + "]", "[" + first + "," + entry("two", "") + "]",
+		"[" + first + "," + entry("two", "       ") + "]", "[" + first + "," + entry("two", b[:7]) + "]",
+		"[" + first + "," + second[:len(second)-1] + `,"extra":false}]`,
+		"[" + first + "," + second[:len(second)-1] + `,"id":"other"}]`,
+		"[" + first + `,{"id":"other","token":12345678}]`,
+	} {
+		t.Setenv("ADMIN_TOKENS", raw)
+		cfg, err := Load()
+		if err == nil || cfg != nil || strings.Contains(err.Error(), a) || strings.Contains(err.Error(), b[:7]) {
+			t.Fatalf("invalid set %d accepted or disclosed", i)
+		}
+	}
+	for _, raw := range []string{both, "[" + second + "]"} {
+		t.Setenv("ADMIN_TOKENS", raw)
+		cfg, err := Load()
+		if err != nil || !cfg.AdminKeys.Valid(b) || cfg.AdminKeys.Valid(a) != (raw == both) || cfg.AdminKeys.Valid("") || cfg.AdminKeys.Valid(rand.Text()) {
+			t.Fatal("wrong validation after load")
+		}
 	}
 }

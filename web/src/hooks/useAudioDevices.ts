@@ -59,7 +59,7 @@ export function useAudioDevices() {
                 setError('Microphone access not available - ensure you are using HTTPS or localhost')
                 setPermissionState('denied' as PermissionState)
                 setIsLoading(false)
-                return
+                return false
             }
 
             // Request microphone access to get device labels
@@ -70,10 +70,12 @@ export function useAudioDevices() {
 
             // Now enumerate devices to get labels
             await enumerateDevices()
-        } catch (err) {
-            logger.error('Failed to get microphone permission:', err)
+            setPermissionState('granted')
+            return true
+        } catch {
             setError('Microphone permission denied')
-            setPermissionState('denied' as PermissionState)
+            setPermissionState('denied')
+            return false
         } finally {
             setIsLoading(false)
         }

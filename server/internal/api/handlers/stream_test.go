@@ -169,3 +169,7 @@ func TestStartStreamHandlerClaimsSlotAndReturnsWhipInfo(t *testing.T) {
 		t.Fatalf("slot must hold the new stream id, got %v", room.ActiveStreamSessionID)
 	}
 }
+
+func (*fakeIngressManager) RetireRoomIngress(ctx context.Context, room string) error {
+	return ctx.Err()
+}

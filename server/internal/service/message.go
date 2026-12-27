@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -28,7 +30,11 @@ type SendMessageResult struct {
 }
 
 func (s *MessageService) SendMessage(ctx context.Context, roomID, participantSessionID, clientMessageID, text string) (*SendMessageResult, error) {
-	if text == "" {
+	return s.SendWithReferences(ctx, roomID, participantSessionID, clientMessageID, text, "", "")
+}
+
+func (s *MessageService) SendWithReferences(ctx context.Context, roomID, participantSessionID, clientMessageID, text, reply, mention string) (*SendMessageResult, error) {
+	if strings.TrimSpace(text) == "" {
 		return nil, domain.ErrMessageEmpty
 	}
 	if utf8.RuneCountInString(text) > 2000 {
@@ -40,12 +46,13 @@ func (s *MessageService) SendMessage(ctx context.Context, roomID, participantSes
 	if err != nil {
 		return nil, fmt.Errorf("get participant: %w", err)
 	}
-	if participant.RoomID != roomID || participant.LeftAt != nil {
+	if participant.RoomID != roomID || participant.LeftAt != nil || participant.Kicked {
 		return nil, domain.ErrParticipantNotFound
 	}
 
 	now := time.Now().UTC()
 	msg := &domain.ChatMessage{
+		ReplyTo: reply, Mention: mention,
 		MessageID:            uuid.New().String(),
 		RoomID:               roomID,
 		ParticipantSessionID: participantSessionID,
@@ -54,7 +61,13 @@ func (s *MessageService) SendMessage(ctx context.Context, roomID, participantSes
 		CreatedAt:            now,
 	}
 
-	if err := s.messages.Create(ctx, msg); err != nil {
+	if err := s.messages.Create(ctx, msg); errors.Is(err, domain.ErrMessageDuplicate) {
+		id, at, err := s.messages.MatchRetry(ctx, msg)
+		if err != nil {
+			return nil, fmt.Errorf("confirm message retry: %w", err)
+		}
+		return &SendMessageResult{MessageID: id, PersistedAt: at.UTC().Format(time.RFC3339)}, nil
+	} else if err != nil {
 		return nil, err
 	}
 
@@ -72,9 +85,33 @@ func (s *MessageService) SendMessage(ctx context.Context, roomID, participantSes
 	}, nil
 }
 
-func (s *MessageService) GetHistory(ctx context.Context, roomID string, limit int, beforeID string) ([]domain.ChatMessage, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 100
+func (s *MessageService) Chat(ctx context.Context, roomID string, c domain.ChatCommand) (domain.ChatPage, error) {
+	var empty domain.ChatPage
+	if c.Session == "" {
+		return empty, domain.ErrChatAccess
 	}
-	return s.messages.ListByRoom(ctx, roomID, limit, beforeID)
+	if c.Limit <= 0 || c.Limit > 100 {
+		c.Limit = 100
+	}
+	switch c.Action {
+	case "history", "sync", "pin":
+	case "search", "edit":
+		c.Text = strings.TrimSpace(c.Text)
+		if c.Text == "" || utf8.RuneCountInString(c.Text) > 2000 {
+			return empty, domain.ErrChatAction
+		}
+	case "react":
+		if c.Enabled == nil {
+			return empty, domain.ErrChatAction
+		}
+		switch c.Emoji {
+		case "👍", "❤️", "😂", "😮", "😢", "👏":
+		default:
+			return empty, domain.ErrChatAction
+		}
+	case "delete", "context":
+	default:
+		return empty, domain.ErrChatAction
+	}
+	return s.messages.Chat(ctx, roomID, c)
 }

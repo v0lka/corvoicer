@@ -17,8 +17,8 @@ func NewParticipantRepo(db *sql.DB) *ParticipantRepo {
 	return &ParticipantRepo{db: db}
 }
 
-const insertParticipantSQL = `INSERT INTO participant_sessions (participant_session_id, room_id, display_name, role, muted_by_owner, joined_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`
+const insertParticipantSQL = `INSERT INTO participant_sessions (participant_session_id, room_id, display_name, role, muted_by_owner, joined_at,public_id)
+		 VALUES (?, ?, ?, ?, ?, ?,coalesce(nullif(?,''),'p_' || lower(hex(randomblob(16)))))`
 
 func (r *ParticipantRepo) Create(ctx context.Context, p *domain.ParticipantSession) error {
 	_, err := r.db.ExecContext(ctx, insertParticipantSQL,
@@ -27,7 +27,7 @@ func (r *ParticipantRepo) Create(ctx context.Context, p *domain.ParticipantSessi
 		p.DisplayName,
 		p.Role,
 		p.MutedByOwner,
-		p.JoinedAt.UTC().Format(time.RFC3339),
+		p.JoinedAt.UTC().Format(time.RFC3339), p.PublicID,
 	)
 	if err != nil {
 		return fmt.Errorf("insert participant: %w", err)
@@ -64,7 +64,7 @@ func (r *ParticipantRepo) CreateIfCapacity(ctx context.Context, p *domain.Partic
 		p.DisplayName,
 		p.Role,
 		p.MutedByOwner,
-		p.JoinedAt.UTC().Format(time.RFC3339),
+		p.JoinedAt.UTC().Format(time.RFC3339), p.PublicID,
 	); err != nil {
 		return fmt.Errorf("insert participant: %w", err)
 	}
@@ -81,9 +81,9 @@ func (r *ParticipantRepo) GetByID(ctx context.Context, id string) (*domain.Parti
 	var leftAt sql.NullString
 
 	err := r.db.QueryRowContext(ctx,
-		`SELECT participant_session_id, room_id, display_name, role, muted_by_owner, kicked, joined_at, left_at
+		`SELECT public_id, participant_session_id, room_id, display_name, role, muted_by_owner, kicked, joined_at, left_at
 		 FROM participant_sessions WHERE participant_session_id = ?`, id).Scan(
-		&p.ParticipantSessionID,
+		&p.PublicID, &p.ParticipantSessionID,
 		&p.RoomID,
 		&p.DisplayName,
 		&p.Role,
@@ -224,7 +224,7 @@ func (r *ParticipantRepo) CountActive(ctx context.Context) (int, error) {
 
 func (r *ParticipantRepo) ListActiveByRoom(ctx context.Context, roomID string) ([]domain.ParticipantSession, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT participant_session_id, room_id, display_name, role, muted_by_owner, kicked, joined_at, left_at
+		`SELECT public_id, participant_session_id, room_id, display_name, role, muted_by_owner, kicked, joined_at, left_at
 		 FROM participant_sessions WHERE room_id = ? AND left_at IS NULL
 		 ORDER BY joined_at ASC`, roomID)
 	if err != nil {
@@ -237,7 +237,7 @@ func (r *ParticipantRepo) ListActiveByRoom(ctx context.Context, roomID string) (
 		var p domain.ParticipantSession
 		var joinedAt string
 		var leftAt sql.NullString
-		if err := rows.Scan(&p.ParticipantSessionID, &p.RoomID, &p.DisplayName, &p.Role, &p.MutedByOwner, &p.Kicked, &joinedAt, &leftAt); err != nil {
+		if err := rows.Scan(&p.PublicID, &p.ParticipantSessionID, &p.RoomID, &p.DisplayName, &p.Role, &p.MutedByOwner, &p.Kicked, &joinedAt, &leftAt); err != nil {
 			return nil, fmt.Errorf("scan participant row: %w", err)
 		}
 		p.JoinedAt, err = time.Parse(time.RFC3339, joinedAt)
@@ -247,4 +247,16 @@ func (r *ParticipantRepo) ListActiveByRoom(ctx context.Context, roomID string) (
 		result = append(result, p)
 	}
 	return result, rows.Err()
+}
+
+func (r *ParticipantRepo) GetByPublicID(ctx context.Context, id string) (*domain.ParticipantSession, error) {
+	var key string
+	err := r.db.QueryRowContext(ctx, `SELECT participant_session_id FROM participant_sessions WHERE public_id=?`, id).Scan(&key)
+	if err == sql.ErrNoRows {
+		return nil, domain.ErrParticipantNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve participant: %w", err)
+	}
+	return r.GetByID(ctx, key)
 }

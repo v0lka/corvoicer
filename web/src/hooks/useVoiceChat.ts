@@ -1,5 +1,7 @@
 import { useCallback, useState, useEffect, useRef } from 'react'
-import { Room, Track, LocalTrackPublication, RoomEvent } from 'livekit-client'
+import { Room, Track, LocalTrackPublication } from 'livekit-client'
+
+import { useListening } from '../stores/listening'
 import { useParticipantStore } from '../stores/participantStore'
 import { logger } from '../utils/logger'
 
@@ -16,11 +18,14 @@ export function useVoiceChat(
   const [micEnabled, setMicEnabled] = useState(false)
   const [audioOptions, setAudioOptions] = useState<VoiceChatOptions>(options)
 
-  // Ref to track latest micEnabled value to avoid stale closure in effect
-  const micEnabledRef = useRef(micEnabled)
+  const generation = useRef(0)
+  const [micError, setMicError] = useState(false)
+  const deaf = useListening((s) => s.deaf)
   useEffect(() => {
-    micEnabledRef.current = micEnabled
-  }, [micEnabled])
+    setMicEnabled(false)
+    setMicError(false)
+    generation.current++
+  }, [room])
 
   // Sync audioOptions from prop changes (e.g. parent updates mode)
   const { noiseSuppression, echoCancellation } = options
@@ -32,35 +37,56 @@ export function useVoiceChat(
       return { noiseSuppression, echoCancellation }
     })
   }, [noiseSuppression, echoCancellation])
-  const [isMutedByOwner, setIsMutedByOwner] = useState(false)
   const participantId = room?.localParticipant?.identity
-  const isMutedByOwnerFromStore = useParticipantStore(
-    (state) => participantId ? state.participants.get(participantId)?.isMutedByOwner : false
+  const isMutedByOwner = useParticipantStore(
+    (s) => !!participantId && !!s.participants.get(participantId)?.isMutedByOwner
   )
 
-  const toggleMic = useCallback(async () => {
-    if (!room) return
+  const setMic = useCallback(
+    async (enabled: boolean) => {
+      if (!room || (enabled && (useListening.getState().deaf || isMutedByOwner))) return
+      const run = ++generation.current
+      setMicError(false)
+      try {
+        await room.localParticipant.setMicrophoneEnabled(enabled)
+        if (run !== generation.current || (enabled && useListening.getState().deaf)) {
+          if (enabled) await room.localParticipant.setMicrophoneEnabled(false)
+          return
+        }
+        setMicEnabled(enabled)
+      } catch {
+        setMicError(true)
+        if (!enabled) {
+          // Fail closed even if signalling the mute failed.
+          room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track?.stop()
+          setMicEnabled(false)
+        }
+      }
+    },
+    [room, isMutedByOwner]
+  )
+  const toggleMic = useCallback(() => setMic(!micEnabled), [setMic, micEnabled])
 
-    // Prevent unmuting if muted by owner
-    if (isMutedByOwner && !micEnabled) {
-      return
+  useEffect(() => {
+    if (deaf || isMutedByOwner) {
+      generation.current++
+      if (micEnabled) void setMic(false)
     }
-
-    const newState = !micEnabled
-    await room.localParticipant.setMicrophoneEnabled(newState)
-    setMicEnabled(newState)
-  }, [room, micEnabled, isMutedByOwner])
+  }, [deaf, isMutedByOwner, micEnabled, setMic])
 
   // Switch microphone device when deviceId changes
-  const switchMicrophoneDevice = useCallback(async (newDeviceId: string) => {
-    if (!room) return
+  const switchMicrophoneDevice = useCallback(
+    async (newDeviceId: string) => {
+      if (!room) return
 
-    try {
-      await room.switchActiveDevice('audioinput', newDeviceId)
-    } catch (err) {
-      logger.error('Failed to switch microphone device:', err)
-    }
-  }, [room])
+      try {
+        await room.switchActiveDevice('audioinput', newDeviceId)
+      } catch (err) {
+        logger.error('Failed to switch microphone device:', err)
+      }
+    },
+    [room]
+  )
 
   // Handle device changes
   useEffect(() => {
@@ -87,54 +113,12 @@ export function useVoiceChat(
     ) as LocalTrackPublication | undefined
   }
 
-  // Watch for mute by owner changes from the participant store
-  useEffect(() => {
-    if (!room) return
-
-    // Update local state when store changes
-    if (isMutedByOwnerFromStore !== undefined) {
-      setIsMutedByOwner(isMutedByOwnerFromStore)
-
-      // If muted by owner, force mic off
-      if (isMutedByOwnerFromStore && micEnabled) {
-        room.localParticipant.setMicrophoneEnabled(false)
-        setMicEnabled(false)
-      }
-    }
-  }, [isMutedByOwnerFromStore, room, micEnabled])
-
-  // Also listen to ParticipantMetadataChanged for real-time updates
-  useEffect(() => {
-    if (!room) return
-
-    const handleMetadataChanged = (metadata: string | undefined) => {
-      try {
-        const meta = metadata ? JSON.parse(metadata) : {}
-        const mutedByOwner = meta.muted_by_owner ?? false
-        setIsMutedByOwner(mutedByOwner)
-
-        // If muted by owner, force mic off
-        if (mutedByOwner && micEnabledRef.current) {
-          room.localParticipant.setMicrophoneEnabled(false)
-          setMicEnabled(false)
-        }
-      } catch {
-        // Invalid metadata, treat as not muted
-        setIsMutedByOwner(false)
-      }
-    }
-
-    room.on(RoomEvent.ParticipantMetadataChanged, handleMetadataChanged)
-
-    return () => {
-      room.off(RoomEvent.ParticipantMetadataChanged, handleMetadataChanged)
-    }
-  }, [room])
-
   return {
     micEnabled,
+    micError,
     isMutedByOwner,
     toggleMic,
+    setMic,
     getMicPublication,
     noiseSuppression: audioOptions.noiseSuppression,
     echoCancellation: audioOptions.echoCancellation,

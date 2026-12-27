@@ -54,34 +54,19 @@ describe('api request helper', () => {
     })
   })
 
-  it('sends GET requests without a body or Content-Type', async () => {
-    const fetchMock = stubFetch(okResponse({ messages: [] }))
-
-    await expect(api.getChatHistory('room-1')).resolves.toEqual({ messages: [] })
-
-    expect(fetchMock).toHaveBeenCalledWith('/api/v1/rooms/room-1/messages', { method: 'GET' })
-  })
-
-  it('encodes the history page parameters as ?limit= and ?before= query keys', async () => {
-    const fetchMock = stubFetch(okResponse({ messages: [] }))
-
-    await api.getChatHistory('room-1', { limit: 100, before: 'msg-oldest' })
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/v1/rooms/room-1/messages?limit=100&before=msg-oldest',
-      { method: 'GET' },
-    )
-  })
-
-  it('sends only the provided history page parameter', async () => {
-    const fetchMock = stubFetch(okResponse({ messages: [] }))
-
-    await api.getChatHistory('room-1', { before: 'msg-oldest' })
-
-    expect(fetchMock).toHaveBeenCalledWith('/api/v1/rooms/room-1/messages?before=msg-oldest', {
-      method: 'GET',
-    })
-  })
+  it.each([{}, { limit: 100, before: 'msg-oldest' }, { before: 'msg-oldest' }])(
+    'posts history with the session and cursor in JSON',
+    async (params) => {
+      const mock = stubFetch(okResponse({ messages: [] }))
+      const session = crypto.randomUUID()
+      await expect(api.getChatHistory('room-1', params, session)).resolves.toEqual({ messages: [] })
+      expect(mock).toHaveBeenCalledWith('/api/v1/rooms/room-1/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ participant_session_id: session, action: 'history', ...params }),
+      })
+    }
+  )
 
   it('sends the chat message body including the text', async () => {
     const result = { message_id: 'm-1', persisted_at: '2026-01-01T00:00:00Z' }
@@ -116,9 +101,7 @@ describe('api request helper', () => {
   it('falls back to statusText when the error envelope has no message', async () => {
     stubFetch(errorResponse({ error: {} }, 'Bad Request'))
 
-    await expect(api.validateAdminToken('secret')).rejects.toThrow(
-      'Validate admin token failed: Bad Request',
-    )
+    await expect(api.validateAdminToken('secret')).rejects.toThrow('Validate admin token failed: Bad Request')
   })
 
   it('posts the close-room request with the requester session id', async () => {
@@ -171,10 +154,12 @@ describe('api request helper', () => {
   })
 
   it('uses the endpoint label in the thrown error message', async () => {
-    stubFetch(errorResponse({ error: { code: 'NOT_OWNER', message: 'only the room owner can start a stream' } }, 'Forbidden'))
+    stubFetch(
+      errorResponse({ error: { code: 'NOT_OWNER', message: 'only the room owner can start a stream' } }, 'Forbidden')
+    )
 
     await expect(api.startStream('room-1', 'p-1')).rejects.toThrow(
-      'Start stream failed: only the room owner can start a stream',
+      'Start stream failed: only the room owner can start a stream'
     )
   })
 })

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/vkochetkov/corvoicer/server/internal/api"
+	"github.com/vkochetkov/corvoicer/server/internal/domain"
 	"github.com/vkochetkov/corvoicer/server/internal/service"
 )
 
@@ -111,10 +112,15 @@ func TestWireTypesMatchTS(t *testing.T) {
 	ts := parseTSInterfaces(t, string(src))
 
 	pairs := []wirePair{
+		{tsInterface: "CinemaCommand", goSample: service.CinemaCommand{}},
+		{tsInterface: "CinemaPerson", goSample: service.CinemaPerson{}},
+		{tsInterface: "CinemaPoll", goSample: service.CinemaPoll{}},
+		{tsInterface: "CinemaView", goSample: service.CinemaView{}},
+		{tsInterface: "RoomPreview", goSample: service.RoomPreview{}},
 		{tsInterface: "RoomInfo", goSample: createRoomResponse{}},
 		{tsInterface: "JoinResult", goSample: joinRoomResponse{}},
 		{tsInterface: "RejoinResult", goSample: rejoinRoomResponse{}},
-		{tsInterface: "ChatMessage", goSample: messageItem{}, clientOnly: map[string]bool{"not_persisted": true}},
+		{tsInterface: "ChatMessage", goSample: domain.ChatItem{}, clientOnly: map[string]bool{"not_persisted": true}},
 		{
 			tsInterface: "WhipInfo",
 			goSample:    service.StartStreamResult{},
@@ -124,6 +130,9 @@ func TestWireTypesMatchTS(t *testing.T) {
 				"ingress_participant_identity": true,
 			},
 		},
+		{tsInterface: "DelegationCommand", goSample: service.DelegationCommand{}},
+		{tsInterface: "DelegationView", goSample: service.DelegationView{}},
+		{tsInterface: "StartStreamRequest", goSample: startStreamRequest{}},
 		{tsInterface: "StartStreamResult", goSample: service.StartStreamResult{}},
 		{tsInterface: "ValidateAdminTokenResult", goSample: validateAdminTokenResponse{}},
 		{tsInterface: "StopStreamResult", goSample: stopStreamResponse{}},
@@ -132,7 +141,8 @@ func TestWireTypesMatchTS(t *testing.T) {
 		{tsInterface: "MuteResult", goSample: muteResponse{}},
 		{tsInterface: "KickResult", goSample: kickResponse{}},
 		{tsInterface: "SendMessageResult", goSample: service.SendMessageResult{}},
-		{tsInterface: "ChatHistoryResponse", goSample: getMessagesResponse{}},
+		{tsInterface: "ChatHistoryResponse", goSample: domain.ChatPage{}},
+		{tsInterface: "ChatCommand", goSample: domain.ChatCommand{}}, {tsInterface: "Reaction", goSample: domain.Reaction{}},
 		{tsInterface: "ApiErrorBody", goSample: api.ErrorResponse{}},
 	}
 
@@ -192,7 +202,7 @@ func TestTSWireTypesPresent(t *testing.T) {
 
 	for _, want := range []string{
 		"RoomInfo", "JoinResult", "RejoinResult", "ChatMessage", "WhipInfo",
-		"StartStreamResult", "ValidateAdminTokenResult", "StopStreamResult",
+		"RoomPreview", "StartStreamResult", "ValidateAdminTokenResult", "StopStreamResult",
 		"LeaveResult", "CloseRoomResult", "MuteResult", "KickResult", "SendMessageResult",
 		"ChatHistoryResponse", "ApiErrorBody", "LiveKitParams",
 	} {

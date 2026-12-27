@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { JoinResult, RejoinResult } from '../../types'
 import { api, ApiError } from '../../services/api'
 import { useChatStore } from '../../stores/chatStore'
-import { useRoomStore } from '../../stores/roomStore'
+import { loadSessionFromStorage, useRoomStore } from '../../stores/roomStore'
 import { useStreamStore } from '../../stores/streamStore'
 import { logger } from '../../utils/logger'
 import {
@@ -88,6 +88,7 @@ beforeEach(() => {
   // test from a clean address.
   window.history.replaceState(null, '', '/')
   useRoomStore.setState({
+    recovery: null,
     state: 'NOT_CONNECTED',
     roomId: null,
     participantId: null,
@@ -186,7 +187,7 @@ describe('useSessionActions createRoom', () => {
 })
 
 describe('useSessionActions joinRoom', () => {
-  it('moves CONNECTING -> CONNECTED and maps a starting active stream to LIVE', async () => {
+  it('moves CONNECTING -> CONNECTED and waits for media when the slot is starting', async () => {
     let stateWhileCallingApi = ''
     vi.mocked(api.joinRoom).mockImplementation(async () => {
       stateWhileCallingApi = useRoomStore.getState().state
@@ -210,7 +211,7 @@ describe('useSessionActions joinRoom', () => {
       participantId: 'participant-1',
       role: 'member',
     })
-    expect(useStreamStore.getState().state).toBe('LIVE')
+    expect(useStreamStore.getState().state).toBe('AWAITING_STREAM')
     expect(useStreamStore.getState().streamSessionId).toBe('ss-1')
     expect(setLkParams).toHaveBeenCalledWith({
       url: 'ws://livekit.test',
@@ -235,7 +236,7 @@ describe('useSessionActions joinRoom', () => {
     expect(useStreamStore.getState().streamSessionId).toBeNull()
   })
 
-  it('maps a non-live active stream to IDLE while keeping the stream session id', async () => {
+  it('maps a non-live active stream to IDLE and frees the local slot', async () => {
     vi.mocked(api.joinRoom).mockResolvedValue(
       makeJoinResult({ active_stream: { stream_session_id: 'ss-2', state: 'ended' } }),
     )
@@ -250,7 +251,7 @@ describe('useSessionActions joinRoom', () => {
     })
 
     expect(useStreamStore.getState().state).toBe('IDLE')
-    expect(useStreamStore.getState().streamSessionId).toBe('ss-2')
+    expect(useStreamStore.getState().streamSessionId).toBeNull()
   })
 
   it('moves to NOT_CONNECTED and stores sessionError when join fails', async () => {
@@ -343,7 +344,7 @@ describe('useSessionActions leaveRoom', () => {
     seedLiveStream()
     useChatStore.getState().addMessage({
       message_id: 'm-1',
-      participant_session_id: 'participant-1',
+      author_id: 'participant-1',
       client_message_id: 'c-1',
       text: 'hello',
       created_at: '2026-01-01T00:00:00Z',
@@ -380,6 +381,18 @@ describe('useSessionActions leaveRoom', () => {
       whipInfo: null,
     })
     expect(useChatStore.getState().messages).toEqual([])
+  })
+
+  it('stops a verified delegate’s own source even when the subsequent leave is rate limited', async () => {
+    seedSession('member')
+    seedLiveStream()
+    vi.mocked(api.stopStream).mockResolvedValue({ stopped: true })
+    vi.mocked(api.leaveRoom).mockRejectedValue(new ApiError('Limited', 429))
+    const { result } = mountActions()
+    await act(async () => { await result.current.leaveRoom(true) })
+    expect(api.stopStream).toHaveBeenCalledWith('room-1', 'participant-1', 'ss-1')
+    expect(api.stopStream).toHaveBeenCalledBefore(vi.mocked(api.leaveRoom))
+    expect(result.current.sessionError).toBe('Leave failed')
   })
 
   it('does not call stopStream when a viewer leaves a room with an active stream', async () => {
@@ -523,7 +536,7 @@ describe('useSessionActions closeRoom', () => {
     seedLiveStream()
     useChatStore.getState().addMessage({
       message_id: 'm-1',
-      participant_session_id: 'participant-1',
+      author_id: 'participant-1',
       client_message_id: 'c-1',
       text: 'hello',
       created_at: '2026-01-01T00:00:00Z',
@@ -577,7 +590,7 @@ describe('useSessionActions handleRemoved', () => {
     seedLiveStream()
     useChatStore.getState().addMessage({
       message_id: 'm-1',
-      participant_session_id: 'participant-1',
+      author_id: 'participant-1',
       client_message_id: 'c-1',
       text: 'hello',
       created_at: '2026-01-01T00:00:00Z',
@@ -892,7 +905,7 @@ describe('useSessionActions autoRejoin', () => {
       await promise
     })
 
-    expect(useStreamStore.getState()).toMatchObject({ state: 'LIVE', streamSessionId: 'ss-9' })
+    expect(useStreamStore.getState()).toMatchObject({ state: 'AWAITING_STREAM', streamSessionId: 'ss-9' })
   })
 
   it('maps a non-live active stream to IDLE', async () => {
@@ -916,7 +929,7 @@ describe('useSessionActions autoRejoin', () => {
       await promise
     })
 
-    expect(useStreamStore.getState()).toMatchObject({ state: 'IDLE', streamSessionId: 'ss-9' })
+    expect(useStreamStore.getState()).toMatchObject({ state: 'IDLE', streamSessionId: null })
   })
 
   it('does nothing when there is no participant session to rejoin', async () => {
@@ -978,12 +991,12 @@ describe('useSessionActions autoRejoin', () => {
     [404, 'PARTICIPANT_NOT_FOUND'],
     [409, 'ROOM_FULL'],
     [403, 'PARTICIPANT_KICKED'],
-  ])('resets to the landing screen on a terminal %i %s without retrying', async (status, code) => {
+  ])('stops the live retry loop on %i %s', async (status, code) => {
     seedSession('member')
     seedLiveStream()
     useChatStore.getState().addMessage({
       message_id: 'm-1',
-      participant_session_id: 'participant-1',
+      author_id: 'participant-1',
       client_message_id: 'c-1',
       text: 'hello',
       created_at: '2026-01-01T00:00:00Z',
@@ -1012,6 +1025,7 @@ describe('useSessionActions autoRejoin', () => {
     expect(result.current.sessionError).toBe(`Rejoin room failed: session is over (${code})`)
     expect(result.current.notice).toBe('')
 
+    expect(useRoomStore.getState().recovery?.full).toBe(status === 409 ? true : undefined)
     // No retry ever fires, even after the whole backoff window.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60000)
@@ -1019,8 +1033,10 @@ describe('useSessionActions autoRejoin', () => {
     expect(api.rejoinRoom).toHaveBeenCalledTimes(1)
   })
 
-  it('gives up after REJOIN_MAX_ATTEMPTS retryable failures and shows a landing error', async () => {
+  it('preserves session after REJOIN_MAX_ATTEMPTS retryable failures for manual recovery', async () => {
     seedSession('member')
+    useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'member')
+    seedLiveStream()
     vi.useFakeTimers()
     vi.mocked(api.rejoinRoom).mockRejectedValue(new ApiError('Rejoin room failed: internal error', 500))
 
@@ -1042,6 +1058,9 @@ describe('useSessionActions autoRejoin', () => {
     expect(setLkParams).toHaveBeenCalledWith(null)
     expect(useRoomStore.getState().state).toBe('NOT_CONNECTED')
     expect(result.current.sessionError).toBe(REJOIN_FAILED_MESSAGE)
+    expect(useRoomStore.getState().recovery?.step).toBe('manual')
+    expect(useStreamStore.getState().whipInfo).toBeNull()
+    expect(loadSessionFromStorage()?.streamSessionId).toBe('ss-1')
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60000)
@@ -1200,4 +1219,31 @@ describe('useSessionActions autoRejoin', () => {
     expect(useRoomStore.getState().state).toBe('NOT_CONNECTED')
     expect(result.current.sessionError).toBe('')
   })
+})
+
+it('clears the creation secret on success and cancellation', async () => {
+  const { result } = mountActions()
+  vi.mocked(api.createRoom).mockResolvedValue(roomInfo)
+  act(() => result.current.setAdminToken(crypto.randomUUID()))
+  act(() => result.current.cancel())
+  expect(result.current.adminToken).toBe('')
+  act(() => {
+    result.current.setDisplayName('Alice')
+    result.current.setAdminToken(crypto.randomUUID())
+  })
+  await act(async () => { await result.current.createRoom({ name: 'Test', mode: 'cinema' }) })
+  expect(result.current.adminToken).toBe('')
+  expect(result.current.adminUnlocked).toBe(false)
+})
+
+it('allows just one in-flight join and remembers a name only on consent', async () => {
+  const { result } = mountActions()
+  vi.mocked(api.joinRoom).mockResolvedValue(makeJoinResult())
+  act(() => {
+    result.current.setDisplayName('Alice')
+    result.current.setInviteToken(crypto.randomUUID())
+  })
+  await act(async () => { await Promise.all([result.current.joinRoom(false, true), result.current.joinRoom(false, true)]) })
+  expect(api.joinRoom).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(localStorage.getItem('corvoicer.preferences.v1')!).rememberedName).toBe('Alice')
 })

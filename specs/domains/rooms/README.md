@@ -6,7 +6,7 @@ The Rooms domain owns the room lifecycle: admin-gated creation, invite-based joi
 
 ## Key Files
 
-- `server/internal/service/room.go` — `RoomService`: CreateRoom, JoinRoom, RejoinRoom, LeaveRoom, CloseRoom, ReconcileClosedRooms, GetRoomInfo, MuteParticipant, KickParticipant
+- `server/internal/service/room.go` — `RoomService`: CreateRoom, PreviewRoom, JoinRoom, RejoinRoom, LeaveRoom, CloseRoom, ReconcileClosedRooms, GetRoomInfo, MuteParticipant, KickParticipant
 - `server/internal/service/invite.go` — invite token signing, validation and hashing
 - `server/internal/api/handlers/rooms.go` — HTTP handlers for rooms, auth validation, leave, close, mute, kick, rejoin
 - `server/internal/domain/room.go` — `Room` entity
@@ -15,13 +15,14 @@ The Rooms domain owns the room lifecycle: admin-gated creation, invite-based joi
 - `server/internal/repository/sqlite/rooms.go` — room SQL; active participant count; status flip (`SetStatus`); expiry deletion
 - `server/internal/repository/sqlite/participants.go` — participant session SQL; atomic capacity-checked join insert (`CreateIfCapacity`), rejoin reactivation (`ClearLeftAtIfCapacity`), `Kick`
 - `server/internal/config/config.go` — `RoomDefaultTTL`, `RoomMaxParticipants`
+- `server/internal/config/admin.go` — single and multiple creation keys
 - `web/src/hooks/useSessionActions.ts` — create / join / leave / close / removed-session orchestration; auto-rejoin (`handleAutoRejoin`: `rejoinRoom` with bounded retries and terminal-error landing reset); invite-link prefill (`?token=` / `#token=`) on mount; `web/src/hooks/useSessionRestore.ts` — session restore
 - `web/src/hooks/useLiveKitRoom.ts` — LiveKit `Room` lifecycle; `Disconnected(reason)` routing to `onRemoved` (server-side removal) or `onUnrecoverableDisconnect` (auto-rejoin)
 - `web/src/components/LandingScreen.tsx` — create / join / admin screen and create/join error display, room-closed notice
 - `web/src/utils/inviteLink.ts` — invite-link parsing (`parseInviteTokenFromLocation`: `?token=` then `#token=`, with `history.replaceState` cleanup) and link building (`buildInviteLink`)
-- `web/src/App.tsx` — room layout; sidebar invite block (raw token, "Copy" and "Copy invite link", creator only)
+- `web/src/App.tsx` — header, view selector, mixer and room layout
 - `web/src/stores/roomStore.ts` — client room state, localStorage session and the `liveConnected` transport mirror
-- `web/src/services/api.ts` — `validateAdminToken`, `createRoom`, `joinRoom`, `rejoinRoom`, `leaveRoom`, `closeRoom`, `muteParticipant`, `kickParticipant`
+- `web/src/services/api.ts` — `validateAdminToken`, `createRoom`, `previewRoom`, `joinRoom`, `rejoinRoom`, `leaveRoom`, `closeRoom`, `muteParticipant`, `kickParticipant`
 
 ## Core Types
 
@@ -34,20 +35,21 @@ The Rooms domain owns the room lifecycle: admin-gated creation, invite-based joi
 ```
 Create (admin-gated):
   validateAdminToken(admin_token) ──► {valid:true}
-  CreateRoom(owner_display_name, admin_token)
-    -> roomId=uuid v4, ownerSessionId=uuid v4, expiresAt=now+TTL
+  CreateRoom(owner_display_name, admin_token, name?, mode?)
+    -> roomId and ownerSessionId = distinct UUIDs, public identity = p_ + independent UUID, expiresAt = now + TTL
     -> inviteToken = HMAC token (see invite-tokens.md), inviteTokenHash = SHA-256
     -> INSERT rooms(open), INSERT participant_sessions(role=owner)
-    <- {room_id, invite_token, invite_url, owner_session_id, livekit_token, livekit_url}
+    <- {name, mode, expires_at, room_id, invite_token, invite_url, owner_session_id, livekit_token, livekit_url}
 
 Join (invite):
+  PreviewRoom(invite_token) -> summary without reserving a seat
   JoinRoom(invite_token, display_name)
     -> validate HMAC + expiry -> roomId
     -> room must be status 'open' and now < expires_at
     -> CreateIfCapacity(participant, maxParticipants): one BEGIN IMMEDIATE
        transaction, active participants (left_at IS NULL) < maxParticipants
        -> INSERT participant_sessions(role=member), else ErrRoomFull
-    <- {room_id, participant_session_id, livekit_token, livekit_url, role,
+    <- {name, mode, expires_at, room_id, participant_session_id, livekit_token, livekit_url, role,
         muted_by_owner, active_stream?}
 
 Join by invite link (SPA, before calling JoinRoom):
@@ -56,8 +58,8 @@ Join by invite link (SPA, before calling JoinRoom):
     -> history.replaceState strips the token parameter (other query params kept)
     -> landing: inviteToken prefilled, showJoin = true
     -> manual paste still works and can replace the prefilled token
-  creator sidebar: "Copy invite link" copies ${origin}${pathname}?token=<url-encoded raw>
-    (buildInviteLink uses URLSearchParams; the raw token stays displayed)
+  creator header: the "Invite" link icon copies ${origin}${pathname}?token=<url-encoded raw>
+    (buildInviteLink uses URLSearchParams. The owner can also copy the raw code.)
 
 Rejoin (page reload / session restore / auto-rejoin):
   RejoinRoom(participant_session_id)
@@ -74,13 +76,14 @@ Rejoin (page reload / session restore / auto-rejoin):
     one attempt = rejoin call + connect + wait for the room store's
       liveConnected flag (up to 10s): a failed or timed-out connect burns
       the attempt
-    retryable failures: up to 3 attempts, backoff 1s / 2s / 4s
-    terminal 400/403/404/409/410 or attempts exhausted -> landing + message
+    retryable failures: up to 3 attempts, backoff 1s / 2s
+    terminal 400/403/404/410 -> clear session and show message
+    409 or attempts exhausted -> retain session for manual retry or forget
 
 Leave:
   LeaveRoom(participant_session_id)
     -> set left_at = now
-    -> if leaver is active broadcaster: delete ingress, end stream, clear active stream
+    -> if owner or assigned broadcaster exits, cancel delegation and initiate source retirement
     <- {left:true}
 
 Close (owner only, idempotent):
@@ -92,8 +95,8 @@ Close (owner only, idempotent):
     -> if room has an active stream: StreamEnder.EndActiveStream
        (failures logged, close continues)
     -> for each active participant (owner included):
-         LiveKit RemoveParticipant (failures logged, close continues)
-         set left_at = now
+       LiveKit RemoveParticipant(public_id) -> mark left only on success
+       on error log and continue with the next participant
     <- {closed:true}
 
 Close reconciliation (background, cmd/server/main.go ticker, the same
@@ -102,12 +105,12 @@ Close reconciliation (background, cmd/server/main.go ticker, the same
     -> for each room with status 'closed' and not yet expired
        (RoomRepository.ListClosedNotExpired):
          for each session still active (left_at IS NULL):
-           LiveKit RemoveParticipant (failures logged, pass continues)
-           set left_at = now (failures logged, pass continues)
+           retry removal by public ID, then set left_at only on success
+         also check for a remaining broadcast in the closed room
     -> idempotent: a fully processed closed room has no active sessions left
 
 Kick (owner only):
-  KickParticipant(room_id, requester, target)
+  KickParticipant(room_id, requesterSessionID, targetPublicID)
     -> room exists (else ErrRoomNotFound), requester == owner_session_id
        (else ErrNotOwner)
     -> target in the same room and active; already left -> idempotent success
@@ -123,41 +126,45 @@ NOT_CONNECTED --join/create/rejoin--> CONNECTING --joined--> CONNECTED
 CONNECTING --failure--> NOT_CONNECTED
 CONNECTED --explicit leave--> NOT_CONNECTED
 CONNECTED --server-side removal (owner closed the room / kick)--> NOT_CONNECTED
-CONNECTED --unrecoverable LiveKit disconnect--> CONNECTED (auto-rejoin: rejoinRoom -> new lkParams -> reconnect, <= 3 attempts, backoff 1s/2s/4s)
-CONNECTED --auto-rejoin terminal error (400/403/404/409/410) or attempts exhausted--> NOT_CONNECTED (landing + message)
+CONNECTED --unrecoverable LiveKit disconnect--> CONNECTED (auto-rejoin: rejoinRoom -> new lkParams -> reconnect, <= 3 attempts, backoff 1s/2s)
+CONNECTED --auto-rejoin terminal error (400/403/404/410)--> NOT_CONNECTED (clear session, show error)
+CONNECTED --409 or attempts exhausted--> NOT_CONNECTED (retry or forget)
 ```
 
-Transient LiveKit connection loss does not change `state`: `useLiveKitRoom` toggles the separate `reconnecting` flag (`RoomEvent.Reconnecting` → `true`, `RoomEvent.Reconnected` → `false`, shown as "Reconnecting..." in the status bar) and mirrors the actual transport state in the `liveConnected` flag (true once `room.connect` resolves, false on any disconnect or connect failure — the auto-rejoin loop waits on it), and `RoomEvent.Disconnected` clears tracks/participants and the LiveKit `Room` reference while `state` stays `CONNECTED`. The `DISCONNECTED` value remains part of the `RoomState` type and status-bar colors but is not currently entered.
+`CONNECTED` records a successful API entry. The UI also checks `liveConnected` and `reconnecting`. Signal or transport reconnection sets `reconnecting` until recovery. A disconnect clears tracks, participants and the LiveKit room reference. The client does not enter the declared `DISCONNECTED` state.
 
-Auto-rejoin (`useLiveKitRoom` -> `useSessionActions.handleAutoRejoin`, decision and experiment in `specs/contracts/livekit.md`): when livekit-client emits `Disconnected` with no recoverable path — its built-in reconnect policy is exhausted (observed: `reason` is `undefined` after ~47 s of outage) or the reconnect was rejected — the reason is routed as *unrecoverable* unless it is `CLIENT_INITIATED` (explicit leave/close/unmount), `PARTICIPANT_REMOVED` / `ROOM_CLOSED` (server-side removal -> `handleRemoved`, landing notice) or `DUPLICATE_IDENTITY` (another tab with the same identity). `handleRemoved` resets the stores and LiveKit params purely client-side (the server already marked the session left), shows the neutral notice ("You have been disconnected from the room") immediately and refines it with a one-shot diagnostic rejoin — kick and close are indistinguishable from the disconnect reason alone (both arrive as `PARTICIPANT_REMOVED`): `403 PARTICIPANT_KICKED` -> "You have been removed from the room by the owner", `410 ROOM_UNAVAILABLE` -> "The room was closed by the owner", `410 ROOM_EXPIRED` / `404` -> "The room is no longer available", and any other answer keeps the neutral notice; a probe resolving after the user re-joined leaves the new session's screen untouched. `handleAutoRejoin` sets `reconnecting`, calls `api.rejoinRoom(participantId)`, hands the fresh `LiveKitParams` to `useLiveKitRoom`, which reconnects on its own — no page reload — and waits for the room store's `liveConnected` flag (up to 10 s) before the attempt counts as restored: a connect failure or timeout burns the attempt, because the rejoin endpoint never touches LiveKit and an optimistic CONNECTED would dead-end the UI. Retryable failures (transport errors, 5xx, failed or timed-out connects) are retried up to 3 attempts with 1 s / 2 s / 4 s backoff; a terminal API answer (400/403/404/409/410: malformed, kicked, not found, room full, room unavailable/expired) or exhausted attempts reset to the landing screen with `sessionError` (`REJOIN_FAILED_MESSAGE` for exhausted attempts) and no further retries. An explicit leave, a server-side removal or unmount cancels a pending retry loop. `api.request` throws `ApiError` with `status` and envelope `code`; `isTerminalRejoinError` and the removal-notice probe branch on the status/code.
+On unrecoverable disconnect or an initial connect failure, `handleAutoRejoin` fetches new LiveKit parameters. Each attempt waits up to ten seconds for `liveConnected`. A rejected or timed-out connection consumes the attempt. A failed connection inside this loop cannot start another loop. See [disconnect routing](../../contracts/livekit.md).
 
-The client persists `{roomId, participantId, inviteToken, role, whipInfo, streamSessionId}` in `localStorage` under `corvoicer_session`; on mount it calls `rejoinRoom(participantId)` and restores connection state.
+Session recovery follows these rules in `useSessionActions` and `useSessionRestore`.
 
-Explicit leave (`web/src/hooks/useSessionActions.ts`, `handleLeave`): when the user is the owner and a stream is `LIVE`/`AWAITING_STREAM`, the client sets the stream state to `STOPPING` and calls `api.stopStream` before `api.leaveRoom`; viewers never call `stopStream`. Afterwards `resetRoom()`/`resetChat()`/`resetStream()` clear the stores and LiveKit params.
+- On reload, read `corvoicer_session` from localStorage. An invitation takes precedence over ordinary restore. Confirm the room and participant through `rejoinRoom`. Restore saved OBS data only when the response grants the same `active_stream` in `starting` or `active` state. Ignore stale responses if the saved session was replaced or marked for exit.
+- Network failures, timeouts, 429 and 5xx allow three attempts in total with waits of 1 s and 2 s. Each rejoin, stop and leave request has a 15 s timeout. On exhaustion or `409 ROOM_FULL`, keep the session for manual retry or explicit local discard. Clear it on terminal 400/403/404/410. An explicit leave, server removal or unmount cancels automatic reconnect.
+- On explicit leave, disconnect voice and reset the runtime stores immediately. Before waiting for the server, persist `leaving: true` with the room ID, participant ID and role, clearing invitation and OBS data. An owner or verified delegate with a stream session attempts `stopStream` once unless already stopping, then calls `leaveRoom` even if stop failed. Viewers skip stop. Until confirmation, warn that OBS may still broadcast. After a temporary failure or reload, retry only `leaveRoom`, even when an invite is present. Clear the pending record on `left: true`, a definitive refusal or explicit discard. Discarding a record does not terminate a remote broadcast. Recovery across reloads requires working browser storage.
 
-Closing (`web/src/hooks/useSessionActions.ts`, `handleCloseRoom`, surfaced as the owner-only "Close Room" button in `web/src/App.tsx`): the client calls `api.closeRoom` and touches no store on success — the server removes every participant (the owner included) from LiveKit, so the owner's own reset arrives through `onRemoved`/`handleRemoved` just like everyone else's. A failed close surfaces as a `sessionError`.
+The owner confirms **Close for everyone** in `RoomActionsRow`. `handleCloseRoom` calls `api.closeRoom`. Success leaves local reset to the same LiveKit removal callback used by other participants. On failure the client reports the error.
 
 ## Invariants
 
 - A room's `room_id` is a UUID v4 generated at creation; the LiveKit room name equals it.
 - A newly created room has `status = 'open'`, `active_stream_session_id = NULL`, and `expires_at = created_at + ROOM_DEFAULT_TTL`; the creator is recorded as the `owner` participant — enforced by `TestCreateRoomInitialState` (service suite).
+- Name and mode are immutable. The default name is empty and the default mode is `stream`. Only Stream supports the local Playing/Watching choice.
 - All invite joiners are `member`.
-- A room is joinable and rejoignable only while `status = 'open'` and `now < expires_at` — enforced by `TestJoinRoomRejectsClosedRoom`, `TestJoinRoomRejectsExpiredRoom` and `TestRejoinRoomRejectsClosedAndExpired` (service suite).
+- Join and rejoin check `status = 'open'` and `now < expires_at` before the capacity transaction. Only capacity and the participant write are atomic together — enforced by `TestJoinRoomRejectsClosedRoom`, `TestJoinRoomRejectsExpiredRoom` and `TestRejoinRoomRejectsClosedAndExpired` (service suite).
 - Active participant count is `COUNT(*) WHERE room_id=? AND left_at IS NULL`; a room accepts at most 16 active participants, and the count check plus the insert/reactivation are atomic: `ParticipantRepository.CreateIfCapacity` (join) and `ParticipantRepository.ClearLeftAtIfCapacity` (rejoin) each run one `BEGIN IMMEDIATE` transaction, so concurrent joins and rejoins never exceed the cap — enforced by `TestJoinRoomRejectsFullRoom`, `TestRejoinRoomRejectsFullRoom` (service suite), `TestCreateIfCapacityConcurrentLimit`, `TestCreateIfCapacityEnforcesSixteen`, `TestClearLeftAtIfCapacityEnforcesCap`, `TestClearLeftAtIfCapacityConcurrentLimit` (sqlite suite), and the cap by `TestConfigConstants` (config suite).
-- Only the SHA-256 hash of the invite token is stored; the raw token is returned once at creation — enforced by `TestHashTokenIsSHA256OfToken` (service suite).
+- SQLite stores only the invite hash. The creation response includes the raw token. The owner’s browser can retain it for sharing until exit. See `TestHashTokenIsSHA256OfToken`.
 - The SPA reads an invite token from the URL — `?token=` first, `#token=` fallback — prefills the join form (`inviteToken` + open join section) and strips the parameter with `history.replaceState`; a URL without a token leaves the landing form unchanged — pinned by `web/src/utils/inviteLink.test.ts` and `web/src/hooks/__tests__/useSessionActions.test.tsx` (web suite).
 - Disconnect-reason routing: `CLIENT_INITIATED` and `DUPLICATE_IDENTITY` trigger nothing, `PARTICIPANT_REMOVED` / `ROOM_CLOSED` route to `onRemoved` only (never to auto-rejoin), and every other reason — an absent reason included — routes to `onUnrecoverableDisconnect`; the callback is read through a ref so the handlers registered once in `connect()` never hold a stale closure — pinned by `web/src/hooks/__tests__/useLiveKitRoom.test.tsx` (web suite).
-- Auto-rejoin: an unrecoverable disconnect calls `/rooms/rejoin` and hands the fresh `LiveKitParams` to `useLiveKitRoom` (no page reload); an attempt counts as restored only once the transport is up (`liveConnected` within 10 s — a failed or timed-out connect burns the attempt); retryable failures are retried with 1 s / 2 s / 4 s backoff up to 3 attempts; terminal 400/403/404/409/410 answers and exhausted attempts reset to the landing screen with a message and issue no further calls; an explicit leave cancels a pending retry — pinned by `web/src/hooks/__tests__/useSessionActions.test.tsx` (`autoRejoin`) and `web/src/App.test.tsx` (web suite).
+- The web tests in `web/src/hooks/__tests__/useSessionActions.test.tsx`, `web/src/hooks/__tests__/useSessionRestore.test.tsx` and `web/src/App.test.tsx` cover bounded rejoin, transport confirmation, manual recovery, exit retries and cancellation.
 - Removal notice: `handleRemoved` resets client-side, shows the neutral notice immediately and refines it with a one-shot diagnostic rejoin (`PARTICIPANT_KICKED` -> "You have been removed from the room by the owner", `ROOM_UNAVAILABLE` -> "The room was closed by the owner", `ROOM_EXPIRED`/`ROOM_NOT_FOUND`/`PARTICIPANT_NOT_FOUND` -> "The room is no longer available"); the probe issues no auto-rejoin and never overwrites a screen the user re-joined — pinned by `web/src/hooks/__tests__/useSessionActions.test.tsx` (`handleRemoved`) (web suite).
-- Close reconciliation: the cleanup schedule re-runs the best-effort close effects for closed rooms that are not yet expired — every session still marked active gets `RemoveParticipant` and `left_at`, so a participant a failed close could not disconnect is bounded by the reconciliation interval (5 min) plus the room TTL; open rooms are never touched — enforced by `TestReconcileClosedRoomsReDisconnectsActiveSessions`, `TestReconcileClosedRoomsIsIdempotentForCleanRooms`, `TestReconcileClosedRoomsContinuesWhenRemoveParticipantFails` and `TestReconcileClosedRoomsOnlyTouchesClosedRooms` (service suite).
-- The creator's "Copy invite link" copies `${origin}${pathname}?token=<url-encoded raw token>` (`buildInviteLink`, `URLSearchParams` encoding); the sidebar still shows the raw token with its own Copy button — pinned by `web/src/hooks/__tests__/useSessionActions.test.tsx` and `web/src/App.test.tsx` (web suite).
-- `GET /api/v1/rooms/{room_id}` exposes room metadata without authentication.
-- Leaving marks `left_at`; rejoining clears it only when the room has a free active slot (an already-active rejoin is idempotent, a full room returns `ErrRoomFull`); both are idempotent with respect to the room's active stream slot — enforced by `TestRejoinRoomRejectsFullRoom`, `TestRejoinRoomReactivatesBelowCapacity` and `TestRejoinRoomIsIdempotentWhenAlreadyActiveAtCap` (service suite).
+- Every five minutes `ReconcileClosedRooms` retries failed participant cleanup and stream retirement in closed, unexpired rooms. An unsuccessful removal leaves the participant active for a later pass. See `TestReconcileClosedRoomsContinuesWhenRemoveParticipantFails` and `TestReconcileClosedRoomsOnlyTouchesClosedRooms`.
+- Invite copies the same-origin link. The owner can also select the raw guest code and see the expiry. The SPA strips the incoming token before preview and accepts same-origin links or raw codes.
+- The unauthenticated room summary returns only `room_id`, `status`, boolean `active_stream` and `participant_count`. A valid invitation is required to preview the name, mode and capacity.
+- Leaving records `left_at`. Rejoining an already active participant preserves authority. Reactivating after an explicit departure needs free capacity and never restores a lost delegation.
 - Rejoin rejects a kicked participant session with `ErrParticipantKicked` (`403 PARTICIPANT_KICKED`); re-entry is only possible through a fresh join with the invite token, which creates a new participant session — enforced by `TestRejoinRoomRejectsKickedSession`, `TestJoinRoomAfterKickCreatesNewSession` (service suite) and `TestRejoinKickedReturns403`, `TestJoinAfterKickCreatesNewSession` (handlers suite).
-- When the leaving participant is the active broadcaster, leaving also deletes the ingress and frees the stream slot — enforced by `TestLeaveByBroadcasterEndsStreamAndClearsSlot` (service suite).
+- Departure by the owner or delegate retires the active Ingress. Removal of the delegate has the same effect. An unrelated departure preserves assignment and slot. See `TestDelegation`.
 - Only the room owner may close a room (`ErrNotOwner` otherwise, `403 NOT_OWNER`), and closing is idempotent: an already-closed room answers `{closed:true}` without repeating effects — enforced by `TestCloseRoomRequiresOwner`, `TestCloseRoomIsIdempotent` (service suite) and `TestCloseRoomRequiresOwner`, `TestCloseRoomIsIdempotent` (handlers suite).
 - Closing flips `status = 'closed'` via `RoomRepository.SetStatus` before any disconnect work; after the commit, join and rejoin are rejected with `ErrRoomClosed` (`410 ROOM_UNAVAILABLE`) and the downstream steps (stream end, LiveKit removal, `left_at`) are best-effort with logged failures — enforced by `TestCloseRoomMarksClosedAndDisconnectsActiveParticipants`, `TestCloseRoomContinuesWhenStreamEnderFails`, `TestCloseRoomContinuesWhenRemoveParticipantFails`, `TestJoinRoomAfterClose` (service suite) and `TestJoinAndRejoinAfterCloseReturn410` (handlers suite).
-- Closing ends the active stream through `StreamEnder` and marks every active participant (owner included) left and removed from LiveKit — enforced by `TestCloseRoomDelegatesToStreamEnder` (service suite) and `TestCloseRoomByOwnerClosesRoomAndDisconnectsParticipants` (handlers suite).
+- Close initiates broadcast retirement and attempts to disconnect all active participants, including the owner. It does not wait for background retries. See `TestCloseRoomDelegatesToStreamEnder` and `TestCloseRoomByOwnerClosesRoomAndDisconnectsParticipants`.
 
 ## Configuration
 
@@ -165,7 +172,7 @@ Closing (`web/src/hooks/useSessionActions.ts`, `handleCloseRoom`, surfaced as th
 | --- | --- | --- | --- |
 | `ROOM_DEFAULT_TTL` | env (Go duration) | `24h` | Applied at creation; also embedded in the invite token expiry |
 | `RoomMaxParticipants` | constant in `config.Load` | `16` | Active participant cap; mirrored by `deploy/config/livekit.yaml` `room.max_participants` |
-| `ADMIN_TOKEN` | env (required, >= 8 chars) | — | Gates room creation |
+| `ADMIN_TOKEN` or `ADMIN_TOKENS` | env (exactly one, >= 8 bytes per key) | — | Gates room creation |
 | `INVITE_TOKEN_SECRET` | env (required, >= 32 bytes) | — | Signs invite tokens |
 
 Defaults and the required-secret rules are enforced by `TestLoadDefaults`, `TestLoadRejectsShortAdminToken` and `TestLoadRejectsShortInviteSecret` (config suite); the constant cap by `TestConfigConstants` (config suite).
@@ -179,6 +186,7 @@ Defaults and the required-secret rules are enforced by `TestLoadDefaults`, `Test
 ## Related Specs
 
 - [Invite Tokens](invite-tokens.md) — token format and validation rules
+- [Cinema](../cinema.md) — owner controls and guest participation
 - [Participants](../participants/README.md) — participant session lifecycle
 - [Streaming](../streaming/README.md) — who may start a stream and slot ownership
 - [HTTP API](../../contracts/http-api.md) — room endpoints and error codes

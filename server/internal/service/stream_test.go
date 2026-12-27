@@ -127,7 +127,7 @@ func TestStopStreamEndsSessionAndFreesSlot(t *testing.T) {
 		"s1": {StreamSessionID: "s1", RoomID: "room-a", ParticipantSessionID: "owner-1", State: "starting"},
 	}}
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
-	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, nil, "")
+	svc := NewStreamService(rooms, activeParticipantRepo("room-a", "owner-1"), streams, nil, "")
 
 	if err := svc.StopStream(context.Background(), "room-a", "owner-1", "s1"); err != nil {
 		t.Fatalf("StopStream returned error: %v", err)
@@ -258,10 +258,7 @@ func TestStartStreamAbortsWhenBroadcasterLeftDuringStart(t *testing.T) {
 	}
 }
 
-// TestStartStreamKeepsRunningWhenBroadcasterCheckFails pins the degraded
-// path: a transient broadcaster lookup failure is logged and the start
-// proceeds — LeaveRoom covers a leave that lands after the re-check.
-func TestStartStreamKeepsRunningWhenBroadcasterCheckFails(t *testing.T) {
+func TestStartStreamFailsClosedWhenBroadcasterCheckFails(t *testing.T) {
 	room := newRoomWithOwner("room-a", "owner-1")
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
 	participants := &stubParticipantRepo{getErr: errors.New("db unavailable")}
@@ -270,11 +267,8 @@ func TestStartStreamKeepsRunningWhenBroadcasterCheckFails(t *testing.T) {
 	svc := NewStreamService(rooms, participants, streams, ingress, "")
 
 	res, err := svc.StartStream(context.Background(), "room-a", "owner-1")
-	if err != nil {
-		t.Fatalf("a transient broadcaster lookup failure must not fail the start, got %v", err)
-	}
-	if room.ActiveStreamSessionID == nil || *room.ActiveStreamSessionID != res.StreamSessionID {
-		t.Fatalf("slot must stay claimed when the broadcaster is still active, got %v", room.ActiveStreamSessionID)
+	if !errors.Is(err, domain.ErrBroadcasterGone) || res != nil || room.ActiveStreamSessionID != nil || len(ingress.deleted) != 1 {
+		t.Fatal("failed authorization recheck must discard credentials and ingress")
 	}
 }
 
@@ -373,7 +367,7 @@ func TestStopStreamRunsDeleteEndClearInOrder(t *testing.T) {
 		events: &events,
 	}
 	ingress := &stubIngress{events: &events}
-	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
+	svc := NewStreamService(rooms, activeParticipantRepo("room-a", "owner-1"), streams, ingress, "")
 
 	if err := svc.StopStream(context.Background(), "room-a", "owner-1", "s1"); err != nil {
 		t.Fatalf("StopStream returned error: %v", err)
@@ -421,9 +415,7 @@ func TestEndActiveStreamRunsDeleteEndClearInOrder(t *testing.T) {
 	}
 }
 
-// TestEndActiveStreamContinuesWhenIngressDeleteFails guards the log-and-continue
-// rule: a LiveKit failure must not prevent the session end and slot release.
-func TestEndActiveStreamContinuesWhenIngressDeleteFails(t *testing.T) {
+func TestEndActiveStreamRetainsSlotWhenIngressDeleteFails(t *testing.T) {
 	room := newRoomWithOwner("room-a", "owner-1")
 	room.ActiveStreamSessionID = strPtr("s1")
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
@@ -439,21 +431,11 @@ func TestEndActiveStreamContinuesWhenIngressDeleteFails(t *testing.T) {
 	ingress := &stubIngress{deleteErr: errors.New("livekit unavailable")}
 	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
-	if err := svc.EndActiveStream(context.Background(), streams.streams["s1"]); err != nil {
-		t.Fatalf("EndActiveStream must not fail when only the ingress delete fails, got %v", err)
-	}
-	if len(streams.ended) != 1 || streams.ended[0] != "s1" {
-		t.Fatalf("expected stream s1 ended despite the ingress failure, got %v", streams.ended)
-	}
-	if room.ActiveStreamSessionID != nil {
-		t.Fatalf("expected the slot to be cleared despite the ingress failure, got %v", *room.ActiveStreamSessionID)
+	if err := svc.EndActiveStream(context.Background(), streams.streams["s1"]); err == nil || len(streams.ended) != 0 || room.ActiveStreamSessionID == nil || streams.streams["s1"].State != "stopping" {
+		t.Fatal("unconfirmed ingress deletion must block the next source")
 	}
 }
 
-// TestEndActiveStreamByIngressEndsStream covers the webhook path: the session
-// is resolved by ingress id and terminated through endStream. LiveKit sends
-// ingress_ended after the ingress is gone, so no outbound DeleteIngress is
-// issued; only the persistence cleanup runs.
 func TestEndActiveStreamByIngressEndsStream(t *testing.T) {
 	room := newRoomWithOwner("room-a", "owner-1")
 	room.ActiveStreamSessionID = strPtr("s1")
@@ -473,8 +455,8 @@ func TestEndActiveStreamByIngressEndsStream(t *testing.T) {
 	if err := svc.EndActiveStreamByIngress(context.Background(), "ing-1"); err != nil {
 		t.Fatalf("EndActiveStreamByIngress returned error: %v", err)
 	}
-	if len(ingress.deleted) != 0 {
-		t.Fatalf("webhook path must not call DeleteIngress, got %v", ingress.deleted)
+	if len(ingress.deleted) != 1 {
+		t.Fatalf("webhook must retire the WHIP key, got %v", ingress.deleted)
 	}
 	if len(streams.ended) != 1 || streams.ended[0] != "s1" {
 		t.Fatalf("expected stream s1 ended, got %v", streams.ended)
@@ -502,7 +484,7 @@ func TestEndActiveStreamPersistenceSurvivesCancelledCallerContext(t *testing.T) 
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ingress := &stubIngress{deleteErr: context.Canceled, onDelete: cancel}
+	ingress := &stubIngress{onDelete: cancel}
 	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
 
 	if err := svc.EndActiveStream(ctx, streams.streams["s1"]); err != nil {

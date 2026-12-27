@@ -4,10 +4,11 @@ Guide for autonomous coding agents working in this repository.
 
 ## Repo Overview
 
-- `server/` — Go control API (`net/http` ServeMux, SQLite via `modernc.org/sqlite`, LiveKit SDKs, embedded SPA). Requires **Go 1.26+** (`server/go.mod` declares `go 1.26.8`).
+- `server/` — Go control API (`net/http` ServeMux, SQLite via `modernc.org/sqlite`, LiveKit SDKs, embedded SPA). Requires **Go 1.26.8 or newer** (`server/go.mod` declares `go 1.26.8`).
 - `web/` — React 18 + TypeScript + Vite 6 + Tailwind 3 SPA (`zustand` stores, `livekit-client`).
 - `deploy/config/` — local dev configs: `livekit.yaml`, `ingress.yaml`.
 - `specs/` — specification tree (architecture, domain, contract, ADR documents). Start at `specs/INDEX.md`.
+- [UI/UX roadmap](docs/development/ui-ux-roadmap.md), [stabilization results](docs/development/ui-ux-stabilization.md) and [browser probes](docs/development/stage0/README.md) — implementation history, checks and open device testing.
 - `SECURITY.md` — security policy (must be read before changes).
 - `DEPLOY.md` — production server deployment guide.
 - `README.md` — product overview, quick start, API reference.
@@ -33,7 +34,9 @@ Detailed system specs live in `specs/`. Before making structural changes, read t
 
 ### Top-level (local dev)
 
-- Start everything: `./run.sh`
+First prepare the [embedded SPA](README.md#local-development). The script builds Go before starting Vite and may stop existing processes on its ports. Use a disposable local database when testing upgrades. See [migration precautions](DEPLOY.md#chat-upgrade-and-smoke-test) before opening an older database.
+
+- Start everything: `./run.sh` with the control API certificates, or `USE_HTTPS=false ./run.sh` for local HTTP
 - Infra only: `./run.sh --infra`
 - Server only: `./run.sh --server`
 - Frontend only: `./run.sh --frontend`
@@ -45,6 +48,7 @@ Run from `server/`:
 - Build: `go build ./cmd/server/`
 - Lint (basic): `go vet ./...`
 - Test (all): `go test ./...`
+- Check concurrent paths: `go test -race -count=1 ./...`
 - Test (single package): `go test ./internal/service`
 - Test (single test name): `go test ./internal/service -run TestName`
 - Test (single test name, all packages): `go test ./... -run TestName`
@@ -59,7 +63,7 @@ Notes:
 
 Run from `web/`:
 
-- Install: `npm install`
+- Install from the lockfile: `npm ci`
 - Dev server: `npm run dev`
 - Build (typecheck + build): `npm run build` (runs `tsc && vite build`)
 - Preview prod build: `npm run preview`
@@ -107,6 +111,7 @@ Notes:
   - `internal/service` must not import `database/sql`, `modernc.org/sqlite`, `internal/repository/sqlite`, `net/http` or `internal/api`.
   - Only `internal/repository/sqlite` may import `database/sql` / `modernc.org/sqlite`.
   - `internal/livekit` must not import `internal/service`, `internal/api`, `internal/api/handlers`, `internal/repository`, `internal/repository/sqlite`.
+  - Only `cmd/server` may import `internal/metrics` from outside that package. Keep metrics independent of the service, API, repository and SQL layers.
   - Wire concrete repositories/services in `server/cmd/server/main.go` only.
 
 ### TypeScript/React (web/)
@@ -135,27 +140,28 @@ Notes:
 
 ### Server layering
 
-- `cmd/server/main.go`: composition root — config, DB, migrations, LiveKit wiring, routes, SPA embed, cleanup loop, LiveKit webhook.
-- `cmd/server/migrations/`: embedded SQL migrations (`001_initial_schema.sql`, `002_drop_source_columns.sql`, `003_add_muted_by_owner.sql`).
+- `cmd/server/main.go`: composition root — config, DB, migrations, LiveKit wiring, routes, SPA embed, LiveKit webhook, startup recovery, pending broadcast stops, closed-room reconciliation and retention cleanup.
+- `cmd/server/migrations/`: embedded SQL migrations (`001_initial_schema.sql`, `002_drop_source_columns.sql`, `003_add_muted_by_owner.sql`, `004_add_kicked.sql`, `005_room_details.sql`, `006_cinema.sql`, `007_chat.sql`, `008_delegation.sql`, `009_chat_sequence.sql`). Register each embedded migration in `cmd/server/main.go`. Migration 007 closes legacy rooms and revokes their sessions.
 - `internal/api/handlers`: HTTP handlers (validation, status mapping, JSON I/O).
-- `internal/api/middleware`: `Recovery`, `Logger`, `CORS`.
+- `internal/api/middleware`: request IDs, recovery, logging, CORS and rate limiting.
+- `internal/metrics`: Prometheus instrumentation and the outer HTTP middleware.
 - `internal/api`: transport helpers — `DecodeJSON`, `WriteJSON`, `WriteError`, `FormatTime`.
-- `internal/service`: business logic and orchestration (room, stream, message, invite).
+- `internal/service`: room and invite lifecycle, OBS delegation and teardown, Cinema sessions and polls, chat commands and persistence.
 - `internal/livekit`: LiveKit adapters (tokens, ingress, room service).
 - `internal/repository`: persistence interfaces (`interfaces.go`).
 - `internal/repository/sqlite`: SQLite implementations, migration runner, cleanup runner.
 - `internal/domain`: core domain models and sentinel errors (stdlib only).
-- `internal/config`: environment parsing and validation.
+- `internal/config`: environment parsing, validation and single or multiple room creation keys (`admin.go`).
 - `internal/architecture`, `internal/specdoc`: test-only guard packages (no production code).
 
 ### Web layering
 
 - `src/components`: UI components
-- `src/hooks`: LiveKit + voice/chat logic (`useLiveKitRoom`, `useChat`, `useVoiceChat`, `useAudioDevices`)
-- `src/stores`: Zustand state containers (room, stream, chat, participant)
-- `src/services`: API client functions (`api.ts`)
+- `src/hooks`: session actions and recovery, LiveKit and voice, device selection, chat sync, Cinema, broadcast delegation, polling and shortcuts
+- `src/stores`: room, stream, chat, participants, listening state and device preferences
+- `src/services`: REST client (`api.ts`), local speech (`speech.ts`) and audio output (`output.ts`)
 - `src/types`: shared type definitions (`index.ts`)
-- `src/utils`: logging (`logger.ts`) and notification sounds (`sounds.ts`)
+- `src/utils`: logging, notifications, invite links, chat text, broadcast helpers and diagnostics
 
 ## Verification / Guard Tests
 
@@ -163,14 +169,15 @@ Notes:
 
 | Package | Enforces |
 | --- | --- |
+| `cmd/server` | `TestChatUpgradeAndAccess`, `TestCinemaAPI`, `TestDelegationUpgrade`, `TestDelegation`, `TestInterruptedBroadcast` |
 | `internal/architecture` | layer import rules listed above, plus `TestWebRestCallsGoThroughAPIService` (only `web/src/services/api.ts` may call `fetch(`) |
 | `internal/specdoc` | `specs/` structure: INDEX sync, cross-references, Key Files paths, template sections |
 | `internal/api/handlers` | `TestWireTypesMatchTS` (Go JSON tags ↔ `web/src/types/index.ts`), `TestTSWireTypesPresent` |
 | `internal/api` | `TestDecodeJSONRejectsUnknownFields`, `TestWriteErrorEnvelope`, `TestFormatTimeIsUTCRFC3339` |
 | `internal/api/middleware` | `TestCORSPreflightShortCircuits`, `TestRecoveryReturnsJSONErrorEnvelope`, `TestCORSHeaders` |
-| `internal/config` | `TestLoadDefaults`, `TestLoadRejectsShortInviteSecret`, `TestLoadRejectsShortAdminToken`, `TestLoadRejectsInvalidRoomDefaultTTL`, `TestTLSEnabledRequiresBothPaths`, `TestConfigConstants` |
+| `internal/config` | `TestAdminKeySets`, `TestLoadDefaults`, `TestLoadRejectsShortInviteSecret`, `TestLoadRejectsShortAdminToken`, `TestLoadRejectsInvalidRoomDefaultTTL`, `TestTLSEnabledRequiresBothPaths`, `TestConfigConstants` |
 | `internal/repository/sqlite` | `TestSchemaMatchesContract`, `TestSchemaIndexes`, `TestMigrationsRecorded`, `TestMigrationsAreIdempotent`, `TestChatMessageUniquePerRoom` |
-| `internal/service` | room/invite/stream/message rules (slot exclusivity, owner checks, mute, chat limits) |
+| `internal/service` | room, invite, stream, Cinema and chat rules, including owner checks, moderation, slot exclusivity and limits |
 
 ## Security Policy
 
@@ -190,6 +197,8 @@ Any code contribution that violates the rules in SECURITY.md will be rejected.
 ## Working Safely
 
 - Do not commit secrets (env files, tokens, `.cert/`).
+- Keep private session IDs in request bodies. LiveKit identities, moderation targets, delegation offers, chat authors and mentions use public IDs. A delegate controls OBS only. Room management stays with the owner.
+- A pending explicit exit retries only `/leave`. Preserve that intent across reloads. Ordinary recovery restores saved OBS credentials only for the confirmed broadcaster and matching slot.
 - When editing server responses or request bodies, update types in `web/src/types/index.ts`, `web/src/services/api.ts`, and `specs/contracts/http-api.md`; `TestWireTypesMatchTS` fails until Go and TS agree.
 - Keep API field names in sync between Go JSON tags and TS types (snake_case on the wire).
 - Keep `specs/` and `README.md`/`DEPLOY.md` in sync with code: adding a spec file requires listing it in `specs/INDEX.md`; changing an embedded-assets path, env var default or port requires updating the specs and deployment docs.
@@ -202,7 +211,7 @@ Any code contribution that violates the rules in SECURITY.md will be rejected.
 - Server main entry: `server/cmd/server/main.go`
 - REST handlers: `server/internal/api/handlers/`
 - Middleware: `server/internal/api/middleware/`
-- Configuration: `server/internal/config/config.go`
+- Configuration: `server/internal/config/config.go` and `server/internal/config/admin.go`
 - Migrations: `server/cmd/server/migrations/`
 - Frontend entry: `web/src/main.tsx`
 - Specs index: `specs/INDEX.md`

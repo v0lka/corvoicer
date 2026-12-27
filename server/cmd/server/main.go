@@ -39,6 +39,35 @@ var migration003 string
 //go:embed migrations/004_add_kicked.sql
 var migration004 string
 
+//go:embed migrations/005_room_details.sql
+var migration005 string
+
+//go:embed migrations/006_cinema.sql
+var migration006 string
+
+//go:embed migrations/007_chat.sql
+var migration007 string
+
+//go:embed migrations/008_delegation.sql
+var migration008 string
+
+//go:embed migrations/009_chat_sequence.sql
+var migration009 string
+
+func serverMigrations() []sqlite.NamedMigration {
+	return []sqlite.NamedMigration{
+		{Version: 1, Name: "initial_schema", SQL: migration001},
+		{Version: 2, Name: "drop_source_columns", SQL: migration002},
+		{Version: 3, Name: "add_muted_by_owner", SQL: migration003},
+		{Version: 4, Name: "add_kicked", SQL: migration004},
+		{Version: 5, Name: "room_details", SQL: migration005},
+		{Version: 6, Name: "cinema", SQL: migration006},
+		{Version: 7, Name: "chat", SQL: migration007},
+		{Version: 8, Name: "delegation", SQL: migration008},
+		{Version: 9, Name: "chat_sequence", SQL: migration009},
+	}
+}
+
 //go:embed all:dist
 var webAssets embed.FS
 
@@ -62,12 +91,7 @@ func main() {
 	}
 	defer db.Close()
 
-	if err := sqlite.RunMigrations(db, []sqlite.NamedMigration{
-		{Version: 1, Name: "initial_schema", SQL: migration001},
-		{Version: 2, Name: "drop_source_columns", SQL: migration002},
-		{Version: 3, Name: "add_muted_by_owner", SQL: migration003},
-		{Version: 4, Name: "add_kicked", SQL: migration004},
-	}); err != nil {
+	if err := sqlite.RunMigrations(db, serverMigrations()); err != nil {
 		slog.Error("failed to run migrations", "error", err)
 		os.Exit(1)
 	}
@@ -76,6 +100,10 @@ func main() {
 	roomRepo := sqlite.NewRoomRepo(db)
 	participantRepo := sqlite.NewParticipantRepo(db)
 	streamRepo := sqlite.NewStreamRepo(db)
+	if err := streamRepo.RecoverClaims(context.Background()); err != nil {
+		slog.Error("failed to restore stream claims", "error", err)
+		os.Exit(1)
+	}
 	messageRepo := sqlite.NewMessageRepo(db)
 
 	// LiveKit
@@ -112,7 +140,7 @@ func main() {
 	mux.Handle("GET /metrics", metrics.Handler())
 
 	// Register handlers
-	roomHandler := handlers.NewRoomHandler(roomService, tokenService, cfg.AdminToken)
+	roomHandler := handlers.NewRoomHandler(roomService, tokenService, cfg.AdminKeys)
 	roomHandler.Register(mux)
 
 	streamHandler := handlers.NewStreamHandler(streamService)
@@ -120,6 +148,9 @@ func main() {
 
 	messageHandler := handlers.NewMessageHandler(messageService)
 	messageHandler.Register(mux)
+
+	cinemaService := service.NewCinemaService(roomRepo, streamService)
+	mux.HandleFunc("POST /api/v1/rooms/{room_id}/cinema", handlers.Cinema(cinemaService))
 
 	// LiveKit webhook — handles ingress_ended events to clean up dead streams
 	webhookKeyProvider := auth.NewSimpleKeyProvider(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret)
@@ -191,6 +222,7 @@ func main() {
 	// Background jobs: room/message cleanup with each pass reported to the
 	// cleanup metrics, and the active-entity gauges refreshed every 30 s.
 	cleanup := sqlite.NewCleanupRunner(roomRepo, messageRepo)
+	go streamService.RetryStops(ctx, streamRepo)
 	go cleanup.Start(ctx, 5*time.Minute, cfg.ChatRetentionDays, cleanupReporter)
 
 	// Close reconciliation: CloseRoom commits the closed status first and
@@ -333,10 +365,8 @@ type streamTerminator interface {
 	EndActiveStreamByIngress(ctx context.Context, ingressID string) error
 }
 
-// webhookCleanupTimeout bounds the webhook's persistence cleanup. The
-// ingress_ended handler performs no outbound LiveKit call (the ingress is
-// already gone) and the service's persistence steps run on their own detached
-// bounded context, so this only caps how long the request goroutine waits.
+// Bound the webhook lookup. The service uses separate detached timeouts
+// for Ingress retirement and persistence, even after the publication ends.
 const webhookCleanupTimeout = 15 * time.Second
 
 // webhookMaxBodyBytes caps the webhook request body BEFORE signature

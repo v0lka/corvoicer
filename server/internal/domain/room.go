@@ -2,7 +2,17 @@ package domain
 
 import "time"
 
+const (
+	ModeStream = "stream"
+	ModeCinema = "cinema"
+)
+
 type Room struct {
+	BroadcastState        string    `json:"-"`
+	DelegateSessionID     string    `json:"-"`
+	BroadcastVersion      int64     `json:"-"`
+	Name                  string    `json:"name"`
+	Mode                  string    `json:"mode"`
 	RoomID                string    `json:"room_id"`
 	InviteTokenHash       string    `json:"-"`
 	Status                string    `json:"status"`

@@ -18,16 +18,20 @@ func NewRoomRepo(db *sql.DB) *RoomRepo {
 }
 
 func (r *RoomRepo) Create(ctx context.Context, room *domain.Room) error {
+	mode := room.Mode
+	if mode == "" {
+		mode = domain.ModeStream
+	}
 	_, err := r.db.ExecContext(ctx,
-		`INSERT INTO rooms (room_id, invite_token_hash, status, owner_session_id, active_stream_session_id, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO rooms (room_id, invite_token_hash, status, owner_session_id, active_stream_session_id, created_at, expires_at, name, mode)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		room.RoomID,
 		room.InviteTokenHash,
 		room.Status,
 		room.OwnerSessionID,
 		room.ActiveStreamSessionID,
 		room.CreatedAt.UTC().Format(time.RFC3339),
-		room.ExpiresAt.UTC().Format(time.RFC3339),
+		room.ExpiresAt.UTC().Format(time.RFC3339), room.Name, mode,
 	)
 	if err != nil {
 		return fmt.Errorf("insert room: %w", err)
@@ -35,20 +39,26 @@ func (r *RoomRepo) Create(ctx context.Context, room *domain.Room) error {
 	return nil
 }
 
+const selectRoom = `SELECT room_id, invite_token_hash, status, owner_session_id, active_stream_session_id, created_at, expires_at, name, mode, broadcast_state, delegate_session_id, broadcast_version FROM rooms WHERE room_id=?`
+
 func (r *RoomRepo) GetByID(ctx context.Context, roomID string) (*domain.Room, error) {
-	return r.scanRoom(r.db.QueryRowContext(ctx,
-		`SELECT room_id, invite_token_hash, status, owner_session_id, active_stream_session_id, created_at, expires_at
-		 FROM rooms WHERE room_id = ?`, roomID))
+	return r.scanRoom(r.db.QueryRowContext(ctx, selectRoom, roomID))
 }
 
-// ClaimActiveStream atomically occupies the room's single stream slot. The
-// conditional UPDATE guarantees at most one caller wins a concurrent race: a
-// zero row count means the slot was already occupied and ErrStreamSlotOccupied
-// is returned.
-func (r *RoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID string) error {
-	res, err := r.db.ExecContext(ctx,
-		`UPDATE rooms SET active_stream_session_id = ? WHERE room_id = ? AND active_stream_session_id IS NULL`,
-		streamSessionID, roomID)
+// Authorization and reservation have the same serialization point as an
+// offer, revoke, exit or close. A stale preflight is never sufficient.
+func (r *RoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID, actor string, version int64) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin stream claim: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE rooms SET active_stream_session_id=?
+ WHERE room_id=? AND active_stream_session_id IS NULL AND broadcast_version=?
+ AND status='open' AND expires_at>strftime('%Y-%m-%dT%H:%M:%SZ','now')
+ AND ((broadcast_state='owner' AND owner_session_id=?) OR (broadcast_state='accepted' AND delegate_session_id=?))
+ AND EXISTS (SELECT 1 FROM participant_sessions p WHERE p.room_id=rooms.room_id AND p.participant_session_id=? AND p.left_at IS NULL AND p.kicked=0)`,
+		streamSessionID, roomID, version, actor, actor, actor)
 	if err != nil {
 		return fmt.Errorf("claim active stream: %w", err)
 	}
@@ -59,7 +69,12 @@ func (r *RoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionI
 	if affected == 0 {
 		return domain.ErrStreamSlotOccupied
 	}
-	return nil
+	if _, err = tx.ExecContext(ctx, `INSERT INTO stream_sessions
+ (stream_session_id,room_id,participant_session_id,state,started_at)
+ VALUES(?,?,?,'provisioning',strftime('%Y-%m-%dT%H:%M:%SZ','now'))`, streamSessionID, roomID, actor); err != nil {
+		return fmt.Errorf("record stream claim: %w", err)
+	}
+	return tx.Commit()
 }
 
 // ClearActiveStream releases the room's stream slot only when it is still held
@@ -67,7 +82,9 @@ func (r *RoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionI
 // clobbered by a stale cleanup.
 func (r *RoomRepo) ClearActiveStream(ctx context.Context, roomID, streamSessionID string) error {
 	_, err := r.db.ExecContext(ctx,
-		`UPDATE rooms SET active_stream_session_id = NULL WHERE room_id = ? AND active_stream_session_id = ?`,
+		`UPDATE rooms SET active_stream_session_id = NULL,
+ broadcast_version=broadcast_version+(broadcast_state='revoking'),
+ broadcast_state=CASE WHEN broadcast_state='revoking' THEN 'owner' ELSE broadcast_state END WHERE room_id = ? AND active_stream_session_id = ?`,
 		roomID, streamSessionID)
 	if err != nil {
 		return fmt.Errorf("clear active stream: %w", err)
@@ -96,7 +113,7 @@ func (r *RoomRepo) CountActiveParticipants(ctx context.Context, roomID string) (
 	return count, nil
 }
 
-// DeleteExpired removes every room past its expiry, regardless of status: an
+// DeleteExpired keeps expired slots until ingress cleanup, regardless of status: an
 // expired open room and an expired closed room are both garbage. Deletion
 // cascades to the room's participant sessions and stream sessions
 // (ON DELETE CASCADE, see migrations). The status filter was dropped when
@@ -104,7 +121,7 @@ func (r *RoomRepo) CountActiveParticipants(ctx context.Context, roomID string) (
 // still be reaped once expired, or it would linger forever.
 func (r *RoomRepo) DeleteExpired(ctx context.Context) (int64, error) {
 	res, err := r.db.ExecContext(ctx,
-		`DELETE FROM rooms WHERE expires_at < ?`,
+		`DELETE FROM rooms WHERE expires_at < ? AND active_stream_session_id IS NULL`,
 		time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, fmt.Errorf("delete expired rooms: %w", err)
@@ -169,7 +186,7 @@ func (r *RoomRepo) scanRoom(row *sql.Row) (*domain.Room, error) {
 		&room.OwnerSessionID,
 		&activeStream,
 		&createdAt,
-		&expiresAt,
+		&expiresAt, &room.Name, &room.Mode, &room.BroadcastState, &room.DelegateSessionID, &room.BroadcastVersion,
 	)
 	if err == sql.ErrNoRows {
 		return nil, domain.ErrRoomNotFound

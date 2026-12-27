@@ -453,6 +453,7 @@ func TestIsMessagePost(t *testing.T) {
 		{http.MethodPost, "/api/v1/rooms/room-1/messages", true},
 		{http.MethodGet, "/api/v1/rooms/room-1/messages", false},
 		{http.MethodPost, "/api/v1/rooms/join", false},
+		{http.MethodPost, "/api/v1/rooms/preview", false},
 		{http.MethodPost, "/api/v1/rooms", false},
 		{http.MethodPost, "/api/v1/rooms/room-1/stream/start", false},
 		{http.MethodPost, "/messages", false},

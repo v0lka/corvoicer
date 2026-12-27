@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import { useRoomStore } from './stores/roomStore'
@@ -59,7 +59,7 @@ vi.mock('./hooks/useLiveKitRoom', () => ({
 vi.mock('./hooks/useAudioDevices', () => ({
   useAudioDevices: () => ({
     inputDevices: [],
-    selectedDeviceId: null,
+    selectedDeviceId: '',
     permissionState: 'prompt',
     isLoading: false,
     selectDevice: vi.fn(),
@@ -117,17 +117,81 @@ afterEach(() => {
   useRoomStore.getState().reset()
 })
 
+it('groups voice, sound and utility actions and keeps push-to-talk beside the microphone', () => {
+  useRoomStore.setState({ liveConnected: true })
+  render(<App />)
+  const group = (name: string) => within(screen.getByRole('group', { name }))
+  const voice = group('Voice chat')
+  const audio = group('Audio settings')
+  const tools = group('Shortcuts and connection')
+  expect(voice.getByRole('button', { name: 'Microphone' })).toBeTruthy()
+  expect(voice.getByRole('button', { name: 'Deafen & mute mic' })).toBeTruthy()
+  expect(audio.getByRole('button', { name: 'Mixer' })).toBeTruthy()
+  expect(audio.getByRole('button', { name: 'Audio' })).toBeTruthy()
+  expect(audio.getByRole('button', { name: 'Speech' })).toBeTruthy()
+  expect(tools.getByRole('button', { name: /Connection details/ })).toBeTruthy()
+  expect(group('Room details').getByText(/Others in room/)).toBeTruthy()
+  expect(group('Broadcast').getByText('Checking broadcast rights…')).toBeTruthy()
+
+  fireEvent.click(tools.getByRole('button', { name: 'Shortcuts' }))
+  fireEvent.click(screen.getByLabelText('Push to talk'))
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(voice.getByRole('button', { name: /Hold to talk/ }).matches(':enabled')).toBe(true)
+  expect(voice.getByRole('button', { name: /push-to-talk mode/ }).matches(':disabled')).toBe(true)
+})
+
+it('keeps only the microphone toggle on the toolbar and moves input settings into Audio', () => {
+  useRoomStore.setState({ liveConnected: true })
+  render(<App />)
+  expect(screen.getByRole('button', { name: 'Microphone', pressed: false })).toBeTruthy()
+  expect(screen.queryByRole('combobox', { name: 'Microphone' })).toBeNull()
+  expect(screen.queryByText('Noise suppression')).toBeNull()
+  expect(screen.queryByText('Echo cancellation')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Audio' }))
+  expect(screen.getByRole('combobox', { name: 'Microphone' }).matches(':disabled')).toBe(true)
+  expect(screen.getByRole('checkbox', { name: 'Noise suppression' })).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: 'Echo cancellation' })).toBeTruthy()
+})
+
+it('groups header actions and keeps room closure separate from leaving', () => {
+  render(<App />)
+  const header = within(screen.getByRole('banner'))
+  const group = (name: string) => within(header.getByRole('group', { name }))
+  expect(group('My view').getByRole('button', { name: 'Playing' })).toBeTruthy()
+  expect(group('Display and settings').getByRole('button', { name: 'Settings' })).toBeTruthy()
+  const exit = group('Exit options')
+  expect(exit.getByRole('button', { name: 'Leave' }).textContent).toBe('Leave')
+  fireEvent.click(exit.getByRole('button', { name: 'Close for everyone' }))
+  expect(screen.getByRole('dialog', { name: 'Close for everyone' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Confirm closure' })).toBeTruthy()
+})
+
+it('keeps the viewer header free of owner actions', () => {
+  useRoomStore.setState({ role: 'member', inviteToken: null })
+  render(<App />)
+  const header = within(screen.getByRole('banner'))
+  expect(header.queryByRole('group', { name: 'Invitations' })).toBeNull()
+  expect(header.queryByRole('button', { name: 'Close for everyone' })).toBeNull()
+  expect(header.getByRole('button', { name: 'Leave' })).toBeTruthy()
+})
+
 describe('App invite block', () => {
-  it('shows the raw invite token and wires the copy actions', () => {
+  it('copies a link and reveals the raw code only on request', () => {
     render(<App />)
 
-    expect(screen.getByText('invite-1')).toBeTruthy()
+    expect(screen.queryByDisplayValue('invite-1')).toBeNull()
+    const invitations = within(screen.getByRole('group', { name: 'Invitations' }))
+    const invite = invitations.getByRole('button', { name: 'Invite' })
+    fireEvent.focus(invite)
+    expect(screen.getByRole('tooltip').textContent).toBe('Copy invite link')
+    fireEvent.click(invite)
+    expect(copyInviteLinkMock).toHaveBeenCalledTimes(1)
+    fireEvent.click(invitations.getByRole('button', { name: 'Guest invitation' }))
+    expect(screen.getByDisplayValue('invite-1')).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy code' }))
     expect(copyInviteMock).toHaveBeenCalledTimes(1)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
-    expect(copyInviteLinkMock).toHaveBeenCalledTimes(1)
   })
 })
 

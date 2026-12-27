@@ -1,94 +1,73 @@
-import { useCallback } from 'react'
+import { useCallback, useContext, useState } from 'react'
+
 import { useParticipantStore } from '../stores/participantStore'
 import { useRoomStore } from '../stores/roomStore'
+import { Avatar, MicState, usePeople } from './Team'
+import { DelegationContext } from '../hooks/useDelegation'
+import { OfferBroadcast } from './Delegation'
+import { Dialog } from './Common'
+import { IconButton } from './IconButton'
+import { useText } from '../stores/preferences'
 import { api } from '../services/api'
 import { logger } from '../utils/logger'
 
-// Microphone icon for unmute button
-function MicIcon({ className }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 2a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3Z" />
-      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-      <line x1="12" x2="12" y1="19" y2="22" />
-    </svg>
-  )
-}
-
-// Microphone slash icon for mute button
-function MicSlashIcon({ className }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <line x1="2" x2="22" y1="2" y2="22" />
-      <path d="M12 2a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0V5" />
-      <path d="M19 10v2a7 7 0 0 1-10.9 5.8" />
-      <line x1="12" x2="12" y1="19" y2="22" />
-    </svg>
-  )
-}
-
-// X icon for muted indicator
-function XIcon({ className }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-      <line x1="18" x2="6" y1="6" y2="18" />
-      <line x1="6" x2="18" y1="6" y2="18" />
-    </svg>
-  )
-}
-
-// User-x icon for kick button
-function UserXIcon({ className }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-      <circle cx="9" cy="7" r="4" />
-      <line x1="17" x2="22" y1="8" y2="13" />
-      <line x1="22" x2="17" y1="8" y2="13" />
-    </svg>
-  )
-}
-
 export function Participants() {
+  const { view } = useContext(DelegationContext)
+  const t = useText()
+  const [failed, setFailed] = useState(false)
+  const [kick, setKick] = useState<string>()
   const roomState = useRoomStore((s) => s.state)
   const roomId = useRoomStore((s) => s.roomId)
   const participantId = useRoomStore((s) => s.participantId)
   const role = useRoomStore((s) => s.role)
-  const participants = useParticipantStore((s) => Array.from(s.participants.values()))
+  const participants = Array.from(usePeople().values())
+  const target = participants.find((p) => p.identity === kick)
   const setMutedByOwner = useParticipantStore((s) => s.setMutedByOwner)
 
   const isOwner = role === 'owner'
 
-  const handleMuteToggle = useCallback(async (targetSessionId: string, currentMuteState: boolean) => {
-    if (!roomId || !participantId) return
+  const handleMuteToggle = useCallback(
+    async (targetPublicId: string, currentMuteState: boolean) => {
+      if (!roomId || !participantId) return
 
-    const newMuteState = !currentMuteState
-    try {
-      await api.muteParticipant(roomId, targetSessionId, newMuteState, participantId)
-      // Optimistically update the local store
-      setMutedByOwner(targetSessionId, newMuteState)
-    } catch (err) {
-      logger.error('Failed to toggle mute:', err)
-    }
-  }, [roomId, participantId, setMutedByOwner])
+      const newMuteState = !currentMuteState
+      setFailed(false)
+      try {
+        await api.muteParticipant(roomId, targetPublicId, newMuteState, participantId)
+        // Optimistically update the local store
+        setMutedByOwner(targetPublicId, newMuteState)
+      } catch (err) {
+        setFailed(true)
+        logger.error('Failed to toggle mute:', err)
+      }
+    },
+    [roomId, participantId, setMutedByOwner]
+  )
 
-  const handleKick = useCallback(async (targetSessionId: string) => {
-    if (!roomId || !participantId) return
+  const handleKick = useCallback(
+    async (targetPublicId: string) => {
+      if (!roomId || !participantId) return
 
-    try {
-      await api.kickParticipant(roomId, targetSessionId, participantId)
-      // LiveKit disconnects the kicked participant; the resulting
-      // ParticipantDisconnected event removes them from the store.
-    } catch (err) {
-      logger.error('Failed to kick participant:', err)
-    }
-  }, [roomId, participantId])
+      setFailed(false)
+      try {
+        await api.kickParticipant(roomId, targetPublicId, participantId)
+        // LiveKit disconnects the kicked participant; the resulting
+        // ParticipantDisconnected event removes them from the store.
+      } catch (err) {
+        setFailed(true)
+        logger.error('Failed to kick participant:', err)
+      }
+    },
+    [roomId, participantId]
+  )
 
   if (roomState !== 'CONNECTED') {
     return (
       <div className="flex-1">
-        <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">Participants</span>
-        <p className="text-slate-600 text-xs mt-1">Not in a room</p>
+        <span className="text-xs font-medium text-mocha-subtext0 uppercase tracking-wider">
+          {t('Participants', 'Участники')}
+        </span>
+        <p className="text-mocha-overlay2 text-xs mt-1">{t('Not in a room', 'Вы вне комнаты')}</p>
       </div>
     )
   }
@@ -100,77 +79,105 @@ export function Participants() {
     return a.displayName.localeCompare(b.displayName)
   })
 
-  // Helper to determine if a participant is muted (either by owner or self-muted)
-  // Note: For remote participants, we rely on isMutedByOwner from metadata
-  // For local participant, we would need mic state from props, but for now we show
-  // the owner-mute indicator which is what matters for the UI
-  const isParticipantMuted = (p: typeof sorted[0]) => {
-    return p.isMutedByOwner
-  }
-
-  // Helper to get the indicator dot class
-  const getIndicatorClass = (p: typeof sorted[0]) => {
-    if (isParticipantMuted(p)) {
-      return 'bg-yellow-500'
-    }
-    if (p.isSpeaking) {
-      return 'bg-green-500 animate-pulse'
-    }
-    return 'bg-slate-600'
-  }
-
   return (
     <div className="flex-1">
-      <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">
-        Participants ({participants.length})
+      <span className="text-xs font-medium text-mocha-subtext0 uppercase tracking-wider">
+        {t('Participants', 'Участники')} ({participants.length})
       </span>
-      <ul className="mt-1 space-y-0.5">
+      {isOwner && view?.can_broadcast && view.occupied && (
+        <p className="hint">
+          {t(
+            'Stop the broadcast before offering it to someone else.',
+            'Для передачи прав сначала остановите эфир.'
+          )}
+        </p>
+      )}
+      <ul className="mt-1 divide-y divide-mocha-surface0/60">
         {sorted.map((p) => (
-          <li key={p.identity} className="flex items-center gap-1.5 text-xs group">
-            <span
-              className={`w-1.5 h-1.5 rounded-full flex-shrink-0 relative ${getIndicatorClass(p)}`}
-            >
-              {isParticipantMuted(p) && (
-                <span className="absolute inset-0 flex items-center justify-center">
-                  <XIcon className="w-2 h-2 text-black" />
-                </span>
+          <li key={p.identity} className="flex items-center gap-1.5 py-2 text-sm">
+            <Avatar person={p} compact />
+            <div className="flex-1 min-w-0">
+              <p className="break-words">
+                {p.displayName}
+                {p.isLocal && t(' (You)', ' (Вы)')}
+              </p>
+              <p className="text-xs">
+                <MicState person={p} />
+              </p>
+              {view?.target_id === p.identity && (
+                <p className="text-mocha-teal">
+                  {view.state === 'pending'
+                    ? t('Offer pending', 'Ждём ответа')
+                    : t('Broadcaster', 'Ведущий эфира')}
+                </p>
               )}
-            </span>
-            <span className="text-slate-300 truncate flex-1">
-              {p.displayName}
-              {p.isLocal && <span className="text-slate-500 ml-1">(You)</span>}
-            </span>
-            {/* Mute and kick buttons for owner - only show for non-local participants */}
+            </div>
             {isOwner && !p.isLocal && (
-              <>
-                <button
+              <div
+                role="group"
+                aria-label={t('Participant actions', 'Действия с участником') + ' · ' + p.displayName}
+                className="tool-group participant-actions shrink-0"
+              >
+                <OfferBroadcast id={p.identity} name={p.displayName} />
+                <IconButton
+                  icon={p.isMutedByOwner ? 'mic' : 'micOff'}
+                  className={p.isMutedByOwner ? 'text-mocha-yellow' : ''}
+                  label={
+                    (p.isMutedByOwner
+                      ? t('Allow voice and speech', 'Разрешить голос и озвучку')
+                      : t('Mute voice and speech', 'Отключить голос и озвучку')) +
+                    ' · ' +
+                    p.displayName
+                  }
                   onClick={() => handleMuteToggle(p.identity, p.isMutedByOwner)}
-                  className={`p-1 rounded transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100 ${
-                    p.isMutedByOwner
-                      ? 'text-yellow-500 hover:bg-yellow-500/20'
-                      : 'text-slate-400 hover:bg-slate-700 hover:text-slate-200'
-                  }`}
-                  title={p.isMutedByOwner ? 'Unmute participant' : 'Mute participant'}
-                >
-                  {p.isMutedByOwner ? (
-                    <MicIcon className="w-3 h-3" />
-                  ) : (
-                    <MicSlashIcon className="w-3 h-3" />
-                  )}
-                </button>
-                <button
-                  onClick={() => handleKick(p.identity)}
-                  className="p-1 rounded transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:bg-red-500/20 hover:text-red-400"
-                  title="Kick participant"
-                  aria-label="Kick participant"
-                >
-                  <UserXIcon className="w-3 h-3" />
-                </button>
-              </>
+                />
+                <IconButton
+                  icon="removePerson"
+                  className="remove-person"
+                  label={t('Kick participant ', 'Исключить участника ') + p.displayName}
+                  aria-haspopup="dialog"
+                  onClick={() => setKick(p.identity)}
+                />
+              </div>
             )}
           </li>
         ))}
       </ul>
+      {failed && (
+        <p role="alert" className="text-mocha-red">
+          {t('Action failed. Try again.', 'Действие не выполнено. Повторите попытку.')}
+        </p>
+      )}
+      {target && (
+        <Dialog
+          title={t('Remove ', 'Исключить ') + target.displayName + '?'}
+          close={() => setKick(undefined)}
+        >
+          <p>
+            {t(
+              'Their session will end and cannot reconnect.',
+              'Сеанс участника завершится без автоматического возврата.'
+            )}
+          </p>
+          {view?.target_id === target.identity && (
+            <p>
+              {t(
+                'This also cancels the offer or stops their broadcast.',
+                'Предложение отменится, текущий эфир участника остановится.'
+              )}
+            </p>
+          )}
+          <button
+            className="danger"
+            onClick={() => {
+              setKick(undefined)
+              handleKick(target.identity)
+            }}
+          >
+            {t('Confirm removal', 'Исключить')}
+          </button>
+        </Dialog>
+      )}
     </div>
   )
 }

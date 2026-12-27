@@ -18,11 +18,16 @@ func NewStreamRepo(db *sql.DB) *StreamRepo {
 }
 
 func (r *StreamRepo) Create(ctx context.Context, s *domain.StreamSession) error {
-	_, err := r.db.ExecContext(ctx,
+	res, err := r.db.ExecContext(ctx,
 		`INSERT INTO stream_sessions
 		 (stream_session_id, room_id, participant_session_id,
 		  state, ingress_id, ingress_participant_identity, started_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(stream_session_id) DO UPDATE SET
+ state=excluded.state, ingress_id=excluded.ingress_id,
+ ingress_participant_identity=excluded.ingress_participant_identity, started_at=excluded.started_at
+ WHERE stream_sessions.state='provisioning' AND stream_sessions.room_id=excluded.room_id
+ AND stream_sessions.participant_session_id=excluded.participant_session_id`,
 		s.StreamSessionID,
 		s.RoomID,
 		s.ParticipantSessionID,
@@ -33,6 +38,11 @@ func (r *StreamRepo) Create(ctx context.Context, s *domain.StreamSession) error 
 	)
 	if err != nil {
 		return fmt.Errorf("insert stream session: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("confirm stream: %w", err)
+	} else if n != 1 {
+		return domain.ErrStreamNotActive
 	}
 	return nil
 }
@@ -62,7 +72,7 @@ func (r *StreamRepo) GetActiveByRoom(ctx context.Context, roomID string) (*domai
 
 func (r *StreamRepo) SetState(ctx context.Context, id string, state string) error {
 	_, err := r.db.ExecContext(ctx,
-		`UPDATE stream_sessions SET state = ? WHERE stream_session_id = ?`,
+		`UPDATE stream_sessions SET state = ? WHERE stream_session_id = ? AND ended_at IS NULL`,
 		state, id)
 	if err != nil {
 		return fmt.Errorf("set stream state: %w", err)
@@ -82,7 +92,7 @@ func (r *StreamRepo) End(ctx context.Context, id string) error {
 
 // CountActive returns the number of stream sessions that have not ended
 // (ended_at IS NULL) — the same active-stream condition GetActiveByRoom and
-// GetByIngressID use. Server-side stream states are only "starting" and
+// GetByIngressID use. Server-side stream states include "starting", "stopping" and
 // "stopped", so ended_at is the single source of "active".
 func (r *StreamRepo) CountActive(ctx context.Context) (int, error) {
 	var count int

@@ -1,6 +1,11 @@
 import type {
   ApiErrorBody,
   ChatHistoryResponse,
+  ChatCommand,
+  DelegationCommand,
+  DelegationView,
+  CinemaCommand,
+  CinemaView,
   CloseRoomResult,
   JoinResult,
   KickResult,
@@ -8,19 +13,21 @@ import type {
   MuteResult,
   RejoinResult,
   RoomInfo,
+  RoomMode,
+  RoomPreview,
   SendMessageResult,
+  StartStreamRequest,
   StartStreamResult,
   StopStreamResult,
-  ValidateAdminTokenResult
+  ValidateAdminTokenResult,
 } from '../types'
 
 interface RequestOptions {
   method?: 'GET' | 'POST'
   body?: unknown
+  signal?: AbortSignal
 }
 
-// ChatHistoryParams are the optional history page parameters accepted by the
-// server as ?limit and ?before (no server contract change: both already exist).
 export interface ChatHistoryParams {
   limit?: number
   before?: string
@@ -28,6 +35,7 @@ export interface ChatHistoryParams {
 
 function buildInit(options: RequestOptions): RequestInit {
   const init: RequestInit = { method: options.method ?? 'GET' }
+  if (options.signal) init.signal = options.signal
   if (options.body !== undefined) {
     init.headers = { 'Content-Type': 'application/json' }
     init.body = JSON.stringify(options.body)
@@ -36,8 +44,8 @@ function buildInit(options: RequestOptions): RequestInit {
 }
 
 // ApiError carries the HTTP status and the stable error envelope code so
-// callers can branch on terminal responses (e.g. rejoin 404/409/410) instead
-// of parsing the message text.
+// callers can distinguish terminal responses from a full room (409)
+// without parsing the message text.
 export class ApiError extends Error {
   readonly status: number
   readonly code?: string
@@ -73,62 +81,100 @@ async function request<T>(label: string, url: string, options: RequestOptions = 
 }
 
 export const api = {
-  validateAdminToken(adminToken: string): Promise<ValidateAdminTokenResult> {
-    return request<ValidateAdminTokenResult>('Validate admin token', '/api/v1/auth/validate-admin-token', {
+  delegation(roomId: string, command: DelegationCommand, signal?: AbortSignal): Promise<DelegationView> {
+    return request<DelegationView>(
+      'Broadcast permissions',
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/stream/delegation`,
+      { method: 'POST', body: command, signal }
+    )
+  },
+  cinema(roomId: string, command: CinemaCommand, signal?: AbortSignal): Promise<CinemaView> {
+    return request<CinemaView>('Cinema', `/api/v1/rooms/${encodeURIComponent(roomId)}/cinema`, {
       method: 'POST',
-      body: { admin_token: adminToken }
+      body: command,
+      signal,
     })
   },
 
-  createRoom(displayName: string, adminToken: string): Promise<RoomInfo> {
+  validateAdminToken(adminToken: string): Promise<ValidateAdminTokenResult> {
+    return request<ValidateAdminTokenResult>('Validate admin token', '/api/v1/auth/validate-admin-token', {
+      method: 'POST',
+      body: { admin_token: adminToken },
+    })
+  },
+
+  createRoom(
+    displayName: string,
+    adminToken: string,
+    details?: { name: string; mode: RoomMode }
+  ): Promise<RoomInfo> {
     return request<RoomInfo>('Create room', '/api/v1/rooms', {
       method: 'POST',
-      body: { owner_display_name: displayName, admin_token: adminToken }
+      body: { owner_display_name: displayName, admin_token: adminToken, ...details },
+    })
+  },
+
+  previewRoom(inviteToken: string): Promise<RoomPreview> {
+    return request<RoomPreview>('Preview', '/api/v1/rooms/preview', {
+      method: 'POST',
+      body: { invite_token: inviteToken },
     })
   },
 
   joinRoom(inviteToken: string, displayName: string): Promise<JoinResult> {
     return request<JoinResult>('Join room', '/api/v1/rooms/join', {
       method: 'POST',
-      body: { invite_token: inviteToken, display_name: displayName }
+      body: { invite_token: inviteToken, display_name: displayName },
     })
   },
 
   rejoinRoom(participantSessionId: string): Promise<RejoinResult> {
     return request<RejoinResult>('Rejoin room', '/api/v1/rooms/rejoin', {
+      signal: AbortSignal.timeout(15000),
       method: 'POST',
-      body: { participant_session_id: participantSessionId }
+      body: { participant_session_id: participantSessionId },
     })
   },
 
   leaveRoom(roomId: string, participantSessionId: string): Promise<LeaveResult> {
-    return request<LeaveResult>('Leave room', `/api/v1/rooms/${roomId}/leave`, {
+    return request<LeaveResult>('Leave room', `/api/v1/rooms/${encodeURIComponent(roomId)}/leave`, {
+      signal: AbortSignal.timeout(15000),
       method: 'POST',
-      body: { participant_session_id: participantSessionId }
+      body: { participant_session_id: participantSessionId },
     })
   },
 
   closeRoom(roomId: string, participantSessionId: string): Promise<CloseRoomResult> {
     return request<CloseRoomResult>('Close room', `/api/v1/rooms/${roomId}/close`, {
       method: 'POST',
-      body: { participant_session_id: participantSessionId }
+      body: { participant_session_id: participantSessionId },
     })
   },
 
-  startStream(roomId: string, participantSessionId: string): Promise<StartStreamResult> {
+  async streamSlot(roomId: string): Promise<boolean> {
+    const info = await request<{ active_stream: boolean }>(
+      'Check broadcast',
+      `/api/v1/rooms/${encodeURIComponent(roomId)}`
+    )
+    if (typeof info.active_stream !== 'boolean') throw new Error('Invalid slot response')
+    return info.active_stream
+  },
+
+  startStream(roomId: string, participantSessionId: string, version?: number): Promise<StartStreamResult> {
     return request<StartStreamResult>('Start stream', `/api/v1/rooms/${roomId}/stream/start`, {
       method: 'POST',
-      body: { participant_session_id: participantSessionId }
+      body: { participant_session_id: participantSessionId, version } satisfies StartStreamRequest,
     })
   },
 
   stopStream(roomId: string, participantSessionId: string, streamSessionId: string): Promise<StopStreamResult> {
     return request<StopStreamResult>('Stop stream', `/api/v1/rooms/${roomId}/stream/stop`, {
+      signal: AbortSignal.timeout(15000),
       method: 'POST',
       body: {
         participant_session_id: participantSessionId,
-        stream_session_id: streamSessionId
-      }
+        stream_session_id: streamSessionId,
+      },
     })
   },
 
@@ -136,49 +182,45 @@ export const api = {
     roomId: string,
     participantSessionId: string,
     clientMessageId: string,
-    text: string
+    text: string,
+    references?: { reply_to?: string; mention_id?: string }
   ): Promise<SendMessageResult> {
     return request<SendMessageResult>('Send message', `/api/v1/rooms/${roomId}/messages`, {
       method: 'POST',
       body: {
         participant_session_id: participantSessionId,
         client_message_id: clientMessageId,
-        text
-      }
+        text,
+        ...references,
+      },
     })
   },
 
-  getChatHistory(roomId: string, params?: ChatHistoryParams): Promise<ChatHistoryResponse> {
-    const query = new URLSearchParams()
-    if (params?.limit !== undefined) query.set('limit', String(params.limit))
-    if (params?.before) query.set('before', params.before)
-    const search = query.toString()
-    return request<ChatHistoryResponse>(
-      'Get chat history',
-      `/api/v1/rooms/${roomId}/messages${search ? `?${search}` : ''}`
-    )
+  // History cursors are message IDs. The server resolves their immutable sequence.
+  chat(roomId: string, body: ChatCommand) {
+    return request<ChatHistoryResponse>('Chat', `/api/v1/rooms/${roomId}/chat`, { method: 'POST', body })
+  },
+
+  getChatHistory(roomId: string, params: ChatHistoryParams, session: string) {
+    return api.chat(roomId, { participant_session_id: session, action: 'history', ...params })
   },
 
   muteParticipant(
     roomId: string,
-    targetSessionId: string,
+    targetPublicId: string,
     muted: boolean,
     requesterSessionId: string
   ): Promise<MuteResult> {
-    return request<MuteResult>('Mute participant', `/api/v1/rooms/${roomId}/participants/${targetSessionId}/mute`, {
+    return request<MuteResult>('Mute participant', `/api/v1/rooms/${roomId}/participants/${targetPublicId}/mute`, {
       method: 'POST',
-      body: { participant_session_id: requesterSessionId, muted }
+      body: { participant_session_id: requesterSessionId, muted },
     })
   },
 
-  kickParticipant(
-    roomId: string,
-    targetSessionId: string,
-    requesterSessionId: string
-  ): Promise<KickResult> {
-    return request<KickResult>('Kick participant', `/api/v1/rooms/${roomId}/participants/${targetSessionId}/kick`, {
+  kickParticipant(roomId: string, targetPublicId: string, requesterSessionId: string): Promise<KickResult> {
+    return request<KickResult>('Kick participant', `/api/v1/rooms/${roomId}/participants/${targetPublicId}/kick`, {
       method: 'POST',
-      body: { participant_session_id: requesterSessionId }
+      body: { participant_session_id: requesterSessionId },
     })
-  }
+  },
 }

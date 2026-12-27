@@ -96,7 +96,7 @@ func TestWriteDecodeError(t *testing.T) {
 
 func TestWriteErrorEnvelope(t *testing.T) {
 	rec := httptest.NewRecorder()
-	WriteError(rec, http.StatusForbidden, "NOT_OWNER", "only the room owner can start a stream")
+	WriteError(rec, http.StatusForbidden, "NOT_OWNER", "broadcast permission required")
 
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
@@ -104,7 +104,7 @@ func TestWriteErrorEnvelope(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
 		t.Fatalf("Content-Type = %q, want application/json", ct)
 	}
-	want := `{"error":{"code":"NOT_OWNER","message":"only the room owner can start a stream"}}` + "\n"
+	want := `{"error":{"code":"NOT_OWNER","message":"broadcast permission required"}}` + "\n"
 	if got := rec.Body.String(); got != want {
 		t.Fatalf("body = %q, want %q", got, want)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/vkochetkov/corvoicer/server/internal/repository"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/vkochetkov/corvoicer/server/internal/api"
+	"github.com/vkochetkov/corvoicer/server/internal/config"
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
 	"github.com/vkochetkov/corvoicer/server/internal/service"
 )
@@ -34,7 +36,7 @@ func (m *memRoomRepo) GetByID(ctx context.Context, roomID string) (*domain.Room,
 	return r, nil
 }
 
-func (m *memRoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID string) error {
+func (m *memRoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSessionID, actor string, version int64) error {
 	r, ok := m.rooms[roomID]
 	if !ok {
 		return domain.ErrRoomNotFound
@@ -194,7 +196,7 @@ func (m *memStreamRepo) CountActive(ctx context.Context) (int, error) { return 0
 
 type fakeTokenIssuer struct{}
 
-func (fakeTokenIssuer) GenerateToken(roomID, participantID, displayName string) (string, error) {
+func (fakeTokenIssuer) GenerateToken(roomID, participantID, displayName string, muted bool) (string, error) {
 	return "livekit-token", nil
 }
 
@@ -224,6 +226,8 @@ const (
 	testInviteKey  = "test-invite-secret-0123456789"
 )
 
+var testAdminKeys, _ = config.SingleAdminKey(testAdminToken)
+
 func newTestRoomHandler() *RoomHandler {
 	rooms := &memRoomRepo{rooms: map[string]*domain.Room{}}
 	participants := &memParticipantRepo{byID: map[string]*domain.ParticipantSession{}}
@@ -233,12 +237,12 @@ func newTestRoomHandler() *RoomHandler {
 		participants,
 		streams,
 		service.NewInviteService(testInviteKey),
-		nil,
+		&stubLKService{},
 		service.NewStreamService(rooms, participants, streams, nil, ""),
 		time.Hour,
 		16,
 	)
-	return NewRoomHandler(svc, fakeTokenIssuer{}, testAdminToken)
+	return NewRoomHandler(svc, fakeTokenIssuer{}, testAdminKeys)
 }
 
 func newTestMux(h *RoomHandler) *http.ServeMux {
@@ -424,7 +428,7 @@ func TestRejoinRoomFullRoomReturns409(t *testing.T) {
 		time.Hour,
 		16,
 	)
-	mux := newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminToken))
+	mux := newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminKeys))
 
 	rec := postJSON(t, mux, "/api/v1/rooms/rejoin", map[string]string{
 		"participant_session_id": "p-left",
@@ -484,7 +488,7 @@ func closeRoomFixture(t *testing.T) (*http.ServeMux, *memRoomRepo, *memParticipa
 		time.Hour,
 		16,
 	)
-	return newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminToken)), rooms, participants, lk, room.RoomID
+	return newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminKeys)), rooms, participants, lk, room.RoomID
 }
 
 // TestCloseRoomRequiresOwner guards the ownership gate: a non-owner session
@@ -680,7 +684,7 @@ func kickFixture(t *testing.T) (*http.ServeMux, *memRoomRepo, *memParticipantRep
 		time.Hour,
 		16,
 	)
-	return newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminToken)), rooms, participants, lk, room.RoomID
+	return newTestMux(NewRoomHandler(svc, fakeTokenIssuer{}, testAdminKeys)), rooms, participants, lk, room.RoomID
 }
 
 // TestKickRequiresOwner guards the ownership gate: a non-owner session gets
@@ -892,4 +896,72 @@ func TestJoinAfterKickCreatesNewSession(t *testing.T) {
 	if _, ok := participants.byID[body.ParticipantSessionID]; !ok {
 		t.Fatal("the new session must be persisted")
 	}
+}
+
+func TestRoomDetailsAndPreview(t *testing.T) {
+	mux := newTestMux(newTestRoomHandler())
+	const base = "/api/v1/rooms"
+	create := func(name, mode string) *httptest.ResponseRecorder {
+		return postJSON(t, mux, base, map[string]string{"admin_token": testAdminToken, "owner_display_name": "owner", "name": name, "mode": mode})
+	}
+	nullMode := postJSON(t, mux, base, map[string]any{"admin_token": testAdminToken, "owner_display_name": "owner", "mode": nil})
+	if roomErrorCode(nullMode) != "INVALID_ROOM_MODE" {
+		t.Fatal("explicit null must not be treated as an omitted mode")
+	}
+	name := strings.Repeat("Ю", 80)
+	for _, tc := range []struct{ name, mode, code string }{{name + "ю", "stream", "INVALID_ROOM_NAME"}, {"", "other", "INVALID_ROOM_MODE"}, {"", "", "INVALID_ROOM_MODE"}} {
+		rec := create(tc.name, tc.mode)
+		if rec.Code != 400 || roomErrorCode(rec) != tc.code {
+			t.Fatal("invalid room details accepted")
+		}
+	}
+	rec := create(" "+name+" ", "cinema")
+	var created createRoomResponse
+	decodeBody(t, rec, &created)
+	if rec.Code != 201 || created.Name != name || created.Mode != "cinema" || created.ExpiresAt == "" {
+		t.Fatal("room details missing")
+	}
+	preview := func(token string) *httptest.ResponseRecorder {
+		return postJSON(t, mux, base+"/preview", map[string]string{"invite_token": token})
+	}
+	for range 2 {
+		rec = preview(created.InviteToken)
+		var summary map[string]any
+		decodeBody(t, rec, &summary)
+		if rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-store" || len(summary) != 5 || summary["name"] != name || summary["mode"] != "cinema" || summary["active_stream"] != false || summary["capacity"] == nil || summary["participant_count"] != float64(0) {
+			t.Fatal("unexpected preview contract")
+		}
+	}
+	rec = preview(created.InviteToken + "x")
+	if rec.Code != 401 || roomErrorCode(rec) != "INVALID_TOKEN" || strings.Contains(rec.Body.String(), name) {
+		t.Fatal("invalid preview")
+	}
+	rec = postJSON(t, mux, base+"/join", map[string]string{"invite_token": created.InviteToken, "display_name": "guest"})
+	var joined joinRoomResponse
+	decodeBody(t, rec, &joined)
+	if rec.Code != 200 || joined.Name != name || joined.Mode != "cinema" || joined.ExpiresAt != created.ExpiresAt {
+		t.Fatal("join differs from create")
+	}
+	rec = postJSON(t, mux, base+"/rejoin", map[string]string{"participant_session_id": joined.ParticipantSessionID})
+	var restored rejoinRoomResponse
+	decodeBody(t, rec, &restored)
+	if rec.Code != 200 || restored.Name != name || restored.Mode != "cinema" || restored.ExpiresAt != created.ExpiresAt {
+		t.Fatal("rejoin differs from create")
+	}
+	rec = postJSON(t, mux, base+"/"+created.RoomID+"/close", map[string]string{"participant_session_id": created.OwnerSessionID})
+	if rec.Code != 200 {
+		t.Fatal("close failed")
+	}
+	rec = preview(created.InviteToken)
+	if rec.Code != 410 || strings.Contains(rec.Body.String(), name) {
+		t.Fatal("closed room preview")
+	}
+}
+
+func (r *memParticipantRepo) GetByPublicID(ctx context.Context, id string) (*domain.ParticipantSession, error) {
+	return r.GetByID(ctx, id)
+}
+
+func (*memRoomRepo) UpdateBroadcast(context.Context, string, repository.BroadcastUpdate) error {
+	panic("unexpected broadcast update")
 }

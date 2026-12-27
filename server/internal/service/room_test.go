@@ -36,7 +36,7 @@ func TestCreateRoomInitialState(t *testing.T) {
 	invites := NewInviteService(testInviteSecret)
 	svc := NewRoomService(rooms, participants, streams, invites, &stubLiveKit{}, NewStreamService(rooms, &stubParticipantRepo{}, streams, &stubIngress{}, ""), testRoomTTL, testMaxParticipants)
 
-	res, err := svc.CreateRoom(context.Background(), "Alice")
+	res, err := svc.CreateRoom(context.Background(), "Alice", "", domain.ModeStream)
 	if err != nil {
 		t.Fatalf("CreateRoom returned error: %v", err)
 	}
@@ -114,8 +114,14 @@ func TestJoinRoomRejectsExpiredRoom(t *testing.T) {
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
 	svc := newRoomServiceForTest(rooms, &stubParticipantRepo{}, &stubStreamRepo{}, &stubLiveKit{}, &stubIngress{})
 
+	if _, err := svc.PreviewRoom(t.Context(), joinTokenFor(room)); !errors.Is(err, domain.ErrInvalidInviteToken) {
+		t.Fatalf("preview with expired invitation: %v", err)
+	}
 	// Token is still valid; the room itself is past its expiry.
 	token := joinTokenExpiring(room.RoomID, time.Now().UTC().Add(time.Hour))
+	if _, err := svc.PreviewRoom(t.Context(), token); !errors.Is(err, domain.ErrRoomExpired) {
+		t.Fatalf("expired preview: %v", err)
+	}
 	if _, err := svc.JoinRoom(context.Background(), token, "Bob"); !errors.Is(err, domain.ErrRoomExpired) {
 		t.Fatalf("expected ErrRoomExpired, got %v", err)
 	}
@@ -385,7 +391,7 @@ func TestMuteIsIdempotent(t *testing.T) {
 		t.Fatalf("unexpected error on idempotent mute: %v", err)
 	}
 	if len(lk.muteCalls) != 0 {
-		t.Fatal("an idempotent mute must not call LiveKit")
+		t.Fatal("an idempotent mute must not toggle the track twice")
 	}
 }
 
@@ -529,9 +535,9 @@ func closeRoomFixture() (*stubRoomRepo, *stubParticipantRepo, *stubLiveKit, *Roo
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
 	left := time.Now().UTC()
 	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
-		"owner-1":  {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
-		"member-1": {ParticipantSessionID: "member-1", RoomID: room.RoomID, DisplayName: "Bob", Role: "member"},
-		"left-1":   {ParticipantSessionID: "left-1", RoomID: room.RoomID, DisplayName: "Carol", Role: "member", LeftAt: &left},
+		"owner-1":  {PublicID: "p_owner-1", ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+		"member-1": {PublicID: "p_member-1", ParticipantSessionID: "member-1", RoomID: room.RoomID, DisplayName: "Bob", Role: "member"},
+		"left-1":   {PublicID: "p_left-1", ParticipantSessionID: "left-1", RoomID: room.RoomID, DisplayName: "Carol", Role: "member", LeftAt: &left},
 	}}
 	lk := &stubLiveKit{}
 	svc := NewRoomService(rooms, participants, &stubStreamRepo{}, NewInviteService(testInviteSecret), lk, &stubStreamEnder{}, testRoomTTL, testMaxParticipants)
@@ -579,18 +585,18 @@ func TestCloseRoomMarksClosedAndDisconnectsActiveParticipants(t *testing.T) {
 
 	// Every active participant (owner included) is removed from LiveKit and
 	// marked left; the already-left participant is untouched.
-	if len(lk.removeCalls) != 2 || lk.removeCalls[0] != "owner-1" && lk.removeCalls[1] != "owner-1" || len(participants.leftCalls) != 2 {
+	if len(lk.removeCalls) != 2 || lk.removeCalls[0] != "p_owner-1" && lk.removeCalls[1] != "p_owner-1" || len(participants.leftCalls) != 2 {
 		t.Fatalf("expected RemoveParticipant + left_at for owner-1 and member-1, got removes=%v lefts=%v", lk.removeCalls, participants.leftCalls)
 	}
 	for _, id := range []string{"owner-1", "member-1"} {
-		if !contains(lk.removeCalls, id) {
+		if !contains(lk.removeCalls, "p_"+id) {
 			t.Fatalf("participant %s must be removed from LiveKit, got %v", id, lk.removeCalls)
 		}
 		if !contains(participants.leftCalls, id) {
 			t.Fatalf("participant %s must have left_at set, got %v", id, participants.leftCalls)
 		}
 	}
-	if contains(lk.removeCalls, "left-1") || contains(participants.leftCalls, "left-1") {
+	if contains(lk.removeCalls, "p_left-1") || contains(participants.leftCalls, "left-1") {
 		t.Fatal("an already-left participant must not be touched by the close")
 	}
 }
@@ -666,7 +672,7 @@ func TestCloseRoomDelegatesToStreamEnder(t *testing.T) {
 	room.ActiveStreamSessionID = strPtr("s1")
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
 	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
-		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+		"owner-1": {PublicID: "p_owner-1", ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
 	}}
 	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
 		"s1": {
@@ -704,7 +710,7 @@ func TestCloseRoomContinuesWhenStreamEnderFails(t *testing.T) {
 	room.ActiveStreamSessionID = strPtr("s1")
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
 	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
-		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+		"owner-1": {PublicID: "p_owner-1", ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
 	}}
 	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
 		"s1": {StreamSessionID: "s1", RoomID: room.RoomID, ParticipantSessionID: "owner-1", State: "starting"},
@@ -726,7 +732,7 @@ func TestCloseRoomContinuesWhenStreamEnderFails(t *testing.T) {
 	if len(ender.calls) != 1 {
 		t.Fatalf("expected one EndActiveStream attempt, got %d", len(ender.calls))
 	}
-	if len(lk.removeCalls) != 1 || lk.removeCalls[0] != "owner-1" {
+	if len(lk.removeCalls) != 1 || lk.removeCalls[0] != "p_owner-1" {
 		t.Fatalf("participants must still be disconnected, got %v", lk.removeCalls)
 	}
 	if len(participants.leftCalls) != 1 || participants.leftCalls[0] != "owner-1" {
@@ -747,7 +753,7 @@ func TestCloseRoomEndsStreamClaimedDuringClose(t *testing.T) {
 	// close read it, but the stream row is already live in the repository.
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
 	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
-		"owner-1": {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+		"owner-1": {PublicID: "p_owner-1", ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
 	}}
 	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
 		"s1": {
@@ -789,7 +795,7 @@ func TestReconcileClosedRoomsReDisconnectsActiveSessions(t *testing.T) {
 	for _, id := range lk.removeCalls {
 		removeFor[id] = true
 	}
-	if len(lk.removeCalls) != 2 || !removeFor["owner-1"] || !removeFor["member-1"] {
+	if len(lk.removeCalls) != 2 || !removeFor["p_owner-1"] || !removeFor["p_member-1"] {
 		t.Fatalf("expected RemoveParticipant for owner-1 and member-1, got %v", lk.removeCalls)
 	}
 	if len(participants.leftCalls) != 2 {
@@ -916,7 +922,7 @@ func TestReconcileClosedRoomsEndsOrphanStream(t *testing.T) {
 // disconnect + left_at pair instead of writing the orphan connection away.
 func TestCloseRoomContinuesWhenRemoveParticipantFails(t *testing.T) {
 	_, participants, lk, svc, room := closeRoomFixture()
-	lk.removeErrFor = map[string]error{"owner-1": errors.New("livekit down")}
+	lk.removeErrFor = map[string]error{"p_owner-1": errors.New("livekit down")}
 
 	res, err := svc.CloseRoom(context.Background(), room.RoomID, "owner-1")
 	if err != nil {
@@ -1135,5 +1141,22 @@ func TestJoinRoomAfterKickCreatesNewSession(t *testing.T) {
 	}
 	if _, ok := participants.byID[res.ParticipantSessionID]; !ok {
 		t.Fatal("the new session must be persisted")
+	}
+}
+
+func TestMuteRetryRepairsMetadata(t *testing.T) {
+	_, participants, lk, svc := moderationFixture()
+	lk.metadataErr = errors.New("unavailable")
+	mute := func() error { return svc.MuteParticipant(context.Background(), "room-a", "owner-1", "member-1", true) }
+	if mute() == nil {
+		t.Fatal("missing failure")
+	}
+	participants.byID["member-1"].MutedByOwner = participants.mutedStates["member-1"]
+	lk.metadataErr = nil
+	if err := mute(); err != nil {
+		t.Fatal(err)
+	}
+	if len(lk.metadata) != 2 || len(lk.muteCalls) != 1 {
+		t.Fatal("retry must only repair metadata")
 	}
 }

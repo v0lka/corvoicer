@@ -51,7 +51,8 @@ Environment variables:
     LIVEKIT_API_KEY          LiveKit API key (default: devkey)
     LIVEKIT_API_SECRET       LiveKit API secret (default: secret-dev-key-min-32-characters!!)
     INVITE_TOKEN_SECRET      JWT secret for invites (default: invite-secret-dev-key-min-32-chars!!)
-    ADMIN_TOKEN              Admin token for room creation (default: admin-dev-token-12345)
+    ADMIN_TOKEN              Single room creation key (local default when ADMIN_TOKENS is unset)
+    ADMIN_TOKENS             JSON array of id/token objects, exclusive with ADMIN_TOKEN
     LOG_LEVEL                Logging level: debug, info, warn, error (default: debug)
 
 Requirements:
@@ -88,7 +89,9 @@ export VITE_LIVEKIT_HOST="${VITE_LIVEKIT_HOST:-ws://$DEV_HOST_IP:7880}"
 export LIVEKIT_API_KEY="${LIVEKIT_API_KEY:-devkey}"
 export LIVEKIT_API_SECRET="${LIVEKIT_API_SECRET:-secret-dev-key-min-32-characters!!}"
 export INVITE_TOKEN_SECRET="${INVITE_TOKEN_SECRET:-invite-secret-dev-key-min-32-chars!!}"
-export ADMIN_TOKEN="${ADMIN_TOKEN:-admin-dev-token-12345}"
+if [[ -z "${ADMIN_TOKENS+x}" ]]; then
+    export ADMIN_TOKEN="${ADMIN_TOKEN:-admin-dev-token-12345}"
+fi
 export ROOM_DEFAULT_TTL="${ROOM_DEFAULT_TTL:-24h}"
 export SERVER_PORT="${SERVER_PORT:-8080}"
 export LOG_LEVEL="${LOG_LEVEL:-debug}"

@@ -3,7 +3,6 @@ package handlers
 import (
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/vkochetkov/corvoicer/server/internal/api"
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
@@ -20,10 +19,15 @@ func NewMessageHandler(messageService *service.MessageService) *MessageHandler {
 
 func (h *MessageHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/rooms/{room_id}/messages", h.SendMessage)
-	mux.HandleFunc("GET /api/v1/rooms/{room_id}/messages", h.GetMessages)
+	mux.HandleFunc("GET /api/v1/rooms/{room_id}/messages", func(w http.ResponseWriter, _ *http.Request) {
+		api.WriteError(w, http.StatusGone, "UPDATE_REQUIRED", "reload the application")
+	})
+	mux.HandleFunc("POST /api/v1/rooms/{room_id}/chat", h.Chat)
 }
 
 type sendMessageRequest struct {
+	ReplyTo              string `json:"reply_to"`
+	Mention              string `json:"mention_id"`
 	ParticipantSessionID string `json:"participant_session_id"`
 	ClientMessageID      string `json:"client_message_id"`
 	Text                 string `json:"text"`
@@ -43,10 +47,18 @@ func (h *MessageHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.messageService.SendMessage(r.Context(), roomID, req.ParticipantSessionID, req.ClientMessageID, req.Text)
+	result, err := h.messageService.SendWithReferences(r.Context(), roomID, req.ParticipantSessionID, req.ClientMessageID, req.Text, req.ReplyTo, req.Mention)
 	if err != nil {
+		if errors.Is(err, domain.ErrChatAccess) {
+			api.WriteError(w, 403, "CHAT_ACCESS", "chat access denied")
+			return
+		}
 		if errors.Is(err, domain.ErrParticipantNotFound) {
 			api.WriteError(w, http.StatusNotFound, "PARTICIPANT_NOT_FOUND", "participant not found")
+			return
+		}
+		if errors.Is(err, domain.ErrMessageDuplicate) {
+			api.WriteError(w, http.StatusConflict, "MESSAGE_ID_CONFLICT", "message ID already in use")
 			return
 		}
 		if errors.Is(err, domain.ErrMessageTooLong) {
@@ -64,49 +76,22 @@ func (h *MessageHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	api.WriteJSON(w, http.StatusCreated, result)
 }
 
-type getMessagesResponse struct {
-	Messages []messageItem `json:"messages"`
-}
-
-type messageItem struct {
-	MessageID            string `json:"message_id"`
-	ParticipantSessionID string `json:"participant_session_id"`
-	ClientMessageID      string `json:"client_message_id"`
-	Text                 string `json:"text"`
-	CreatedAt            string `json:"created_at"`
-	DisplayName          string `json:"display_name"`
-}
-
-func (h *MessageHandler) GetMessages(w http.ResponseWriter, r *http.Request) {
-	roomID := r.PathValue("room_id")
-
-	limitStr := r.URL.Query().Get("limit")
-	limit := 100
-	if limitStr != "" {
-		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 100 {
-			limit = l
-		}
-	}
-
-	beforeID := r.URL.Query().Get("before")
-
-	messages, err := h.messageService.GetHistory(r.Context(), roomID, limit, beforeID)
-	if err != nil {
-		api.WriteError(w, http.StatusInternalServerError, "GET_MESSAGES_FAILED", "failed to get messages")
+func (h *MessageHandler) Chat(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var cmd domain.ChatCommand
+	if err := api.DecodeJSON(w, r, &cmd); err != nil {
+		api.WriteDecodeError(w, err)
 		return
 	}
-
-	items := make([]messageItem, 0, len(messages))
-	for _, m := range messages {
-		items = append(items, messageItem{
-			MessageID:            m.MessageID,
-			ParticipantSessionID: m.ParticipantSessionID,
-			ClientMessageID:      m.ClientMessageID,
-			Text:                 m.Text,
-			CreatedAt:            api.FormatTime(m.CreatedAt),
-			DisplayName:          m.DisplayName,
-		})
+	page, err := h.messageService.Chat(r.Context(), r.PathValue("room_id"), cmd)
+	switch {
+	case errors.Is(err, domain.ErrChatAccess):
+		api.WriteError(w, 403, "CHAT_ACCESS", "chat access denied")
+	case errors.Is(err, domain.ErrChatAction):
+		api.WriteError(w, 400, "CHAT_ACTION", "invalid chat command")
+	case err != nil:
+		api.WriteError(w, 500, "CHAT_FAILED", "chat unavailable")
+	default:
+		api.WriteJSON(w, 200, page)
 	}
-
-	api.WriteJSON(w, http.StatusOK, getMessagesResponse{Messages: items})
 }

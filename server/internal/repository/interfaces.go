@@ -2,14 +2,18 @@ package repository
 
 import (
 	"context"
+	"time"
 
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
 )
 
+type BroadcastUpdate func(room *domain.Room, people []domain.ParticipantSession) error
+
 type RoomRepository interface {
+	UpdateBroadcast(ctx context.Context, roomID string, update BroadcastUpdate) error
 	Create(ctx context.Context, room *domain.Room) error
 	GetByID(ctx context.Context, roomID string) (*domain.Room, error)
-	ClaimActiveStream(ctx context.Context, roomID, streamSessionID string) error
+	ClaimActiveStream(ctx context.Context, roomID, streamSessionID, actor string, version int64) error
 	ClearActiveStream(ctx context.Context, roomID, streamSessionID string) error
 	SetStatus(ctx context.Context, roomID string, status string) error
 	CountActiveParticipants(ctx context.Context, roomID string) (int, error)
@@ -26,6 +30,7 @@ type RoomRepository interface {
 }
 
 type ParticipantRepository interface {
+	GetByPublicID(ctx context.Context, id string) (*domain.ParticipantSession, error)
 	Create(ctx context.Context, p *domain.ParticipantSession) error
 	// CreateIfCapacity atomically inserts p only when the room has fewer than
 	// maxActive active participants (left_at IS NULL); otherwise it returns
@@ -65,9 +70,19 @@ type StreamRepository interface {
 }
 
 type MessageRepository interface {
+	Chat(ctx context.Context, roomID string, cmd domain.ChatCommand) (domain.ChatPage, error)
+	// MatchRetry returns the original receipt only for the exact same submission.
+	MatchRetry(ctx context.Context, m *domain.ChatMessage) (string, time.Time, error)
 	Create(ctx context.Context, m *domain.ChatMessage) error
-	ListByRoom(ctx context.Context, roomID string, limit int, beforeID string) ([]domain.ChatMessage, error)
 	CountByRoom(ctx context.Context, roomID string) (int, error)
 	DeleteOlderThan(ctx context.Context, roomID string, maxCount int) (int64, error)
 	DeleteExpired(ctx context.Context, retentionDays int) (int64, error)
+}
+
+// CinemaUpdate runs inside one transaction with the room and active roster.
+// Returning an error rolls back the entire update.
+type CinemaUpdate func(room domain.Room, roster []domain.ParticipantSession, session *domain.CinemaSession, hostLeft bool) error
+
+type CinemaRepository interface {
+	UpdateCinema(ctx context.Context, roomID string, update CinemaUpdate) error
 }

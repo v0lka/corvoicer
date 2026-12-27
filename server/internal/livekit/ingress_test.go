@@ -3,6 +3,7 @@ package livekit
 import (
 	"context"
 	"errors"
+	"github.com/twitchtv/twirp"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 // network access. With block set, every call waits for the context to end and
 // returns its error, modelling a hung LiveKit API.
 type fakeIngressClient struct {
+	list       *livekit.ListIngressResponse
+	listErr    error
 	createReq  *livekit.CreateIngressRequest
 	createInfo *livekit.IngressInfo
 	createErr  error
@@ -33,6 +36,9 @@ type fakeIngressClient struct {
 	deleteHasDeadline bool
 }
 
+func (f *fakeIngressClient) ListIngress(context.Context, *livekit.ListIngressRequest) (*livekit.ListIngressResponse, error) {
+	return f.list, f.listErr
+}
 func (f *fakeIngressClient) CreateIngress(ctx context.Context, req *livekit.CreateIngressRequest) (*livekit.IngressInfo, error) {
 	f.createCalls++
 	f.createReq = req
@@ -182,6 +188,13 @@ func TestDeleteIngressSendsIngressID(t *testing.T) {
 	}
 }
 
+func TestDeleteIngressAlreadyRetired(t *testing.T) {
+	svc := newIngressServiceWithClient(&fakeIngressClient{deleteErr: twirp.NotFoundError("gone")})
+	if err := svc.DeleteIngress(t.Context(), "gone"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDeleteIngressPropagatesClientError(t *testing.T) {
 	boom := errors.New("not found")
 	fake := &fakeIngressClient{deleteErr: boom}
@@ -296,4 +309,25 @@ func TestDeleteIngressAppliesDefaultCallTimeout(t *testing.T) {
 	}
 
 	assertDefaultDeadline(t, before, fake.deleteHasDeadline, fake.deleteDeadline, "DeleteIngress")
+}
+
+func TestRetireRoomIngressScopedAndFailClosed(t *testing.T) {
+	f := &fakeIngressClient{listErr: errors.New("offline")}
+	svc := newIngressServiceWithClient(f)
+	if svc.RetireRoomIngress(t.Context(), "a") == nil {
+		t.Fatal("lookup failure treated as absence")
+	}
+	f.listErr = nil
+	f.list = &livekit.ListIngressResponse{Items: []*livekit.IngressInfo{
+		{IngressId: "other", RoomName: "b", Name: "stream-a", ParticipantIdentity: "stream:a", InputType: livekit.IngressInput_WHIP_INPUT},
+		{IngressId: "unrelated", RoomName: "a", Name: "stream-a", ParticipantIdentity: "other", InputType: livekit.IngressInput_WHIP_INPUT},
+		{IngressId: "expected", RoomName: "a", Name: "stream-a", ParticipantIdentity: "stream:a", InputType: livekit.IngressInput_WHIP_INPUT},
+	}}
+	if err := svc.RetireRoomIngress(t.Context(), "a"); err != nil || f.deleteCalls != 1 || f.deleteReq.IngressId != "expected" {
+		t.Fatal("wrong recovery scope")
+	}
+	f.deleteErr = errors.New("offline")
+	if svc.RetireRoomIngress(t.Context(), "a") == nil {
+		t.Fatal("unconfirmed deletion")
+	}
 }

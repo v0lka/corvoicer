@@ -87,3 +87,17 @@ export function parseInviteTokenFromLocation(
   history.replaceState(null, '', `${location.pathname}${search}${hash}`)
   return token
 }
+
+// A pasted URL is data only. Never navigate to it or send a foreign URL to the API.
+export function inviteCode(input: string): string {
+  const value = input.trim()
+  if (/^[A-Za-z0-9._~-]{1,512}$/.test(value)) return value
+  try {
+    const url = new URL(value)
+    if (!/^https?:$/.test(url.protocol) || url.origin !== window.location.origin) return ''
+    const token = url.searchParams.get('token') || tokenFromHash(url.hash)
+    return token && /^[A-Za-z0-9._~-]{1,512}$/.test(token) ? token : ''
+  } catch {
+    return ''
+  }
+}

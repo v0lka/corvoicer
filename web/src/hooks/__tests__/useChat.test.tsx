@@ -2,12 +2,15 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Room } from 'livekit-client'
 import type { ChatMessage, SendMessageResult } from '../../types'
+import { requestSpeech } from '../../services/speech'
+import { playChatSound } from '../../utils/sounds'
 import { api } from '../../services/api'
 import { useChatStore } from '../../stores/chatStore'
 import { useRoomStore } from '../../stores/roomStore'
 import { useChat } from '../useChat'
 import { useChatActions } from '../useChatActions'
 
+vi.mock('../../services/speech', () => ({ requestSpeech: vi.fn() }))
 vi.mock('livekit-client', () => ({
   RoomEvent: { ChatMessage: 'chatMessage' },
 }))
@@ -32,8 +35,10 @@ const makeRoom = () => {
     localParticipant: {
       identity: 'participant-1',
       name: 'Alice',
-      sendChatMessage,
+      sendText: sendChatMessage,
     },
+    registerTextStreamHandler: vi.fn(),
+    unregisterTextStreamHandler: vi.fn(),
     on: (event: string, handler: RoomEventHandler) => {
       handlers.set(event, handler)
     },
@@ -53,7 +58,7 @@ const makeRoom = () => {
 
 const historyMessage = (id: string, text: string): ChatMessage => ({
   message_id: id,
-  participant_session_id: 'participant-2',
+  author_id: 'participant-2',
   client_message_id: id,
   text,
   created_at: '2026-01-01T00:00:00.000Z',
@@ -61,6 +66,7 @@ const historyMessage = (id: string, text: string): ChatMessage => ({
 })
 
 beforeEach(() => {
+  vi.mocked(requestSpeech).mockReset()
   localStorage.clear()
   useChatStore.getState().reset()
   useRoomStore.getState().reset()
@@ -75,7 +81,7 @@ describe('useChat', () => {
     sendChatMessage.mockReturnValue(
       new Promise<void>((resolve) => {
         resolveSend = resolve
-      }),
+      })
     )
 
     const { result } = renderHook(() => useChat(room))
@@ -88,7 +94,7 @@ describe('useChat', () => {
     expect(optimistic).toHaveLength(1)
     expect(optimistic[0]).toMatchObject({
       text: 'hello',
-      participant_session_id: 'participant-1',
+      author_id: 'participant-1',
       display_name: 'Alice',
       not_persisted: true,
     })
@@ -99,7 +105,10 @@ describe('useChat', () => {
       await pending
     })
 
-    expect(sendChatMessage).toHaveBeenCalledWith('hello')
+    expect(sendChatMessage).toHaveBeenCalledWith('hello', {
+      topic: 'corvoicer.chat.v2',
+      attributes: { client_message_id: optimistic[0].client_message_id, tts: '0' },
+    })
     expect(useChatStore.getState().messages).toHaveLength(1)
   })
 
@@ -150,14 +159,17 @@ describe('useChat', () => {
       emit(
         'chatMessage',
         { id: 'lk-1', message: 'hi from bob', timestamp: 1700000000000 },
-        { identity: 'participant-2', name: 'Bob' },
+        { identity: 'participant-2', name: 'Bob' }
       )
     })
 
     expect(useChatStore.getState().messages).toEqual([
       {
+        incoming: true,
+        requested: false,
+        not_persisted: true,
         message_id: 'lk-1',
-        participant_session_id: 'participant-2',
+        author_id: 'participant-2',
         client_message_id: 'lk-1',
         text: 'hi from bob',
         created_at: new Date(1700000000000).toISOString(),
@@ -169,7 +181,7 @@ describe('useChat', () => {
       emit(
         'chatMessage',
         { id: 'lk-2', message: 'local echo', timestamp: 1700000000000 },
-        { identity: 'participant-1', name: 'Alice' },
+        { identity: 'participant-1', name: 'Alice' }
       )
     })
 
@@ -188,7 +200,7 @@ describe('useChat', () => {
       await result.current.loadHistory()
     })
 
-    expect(api.getChatHistory).toHaveBeenCalledWith('room-1', { limit: 100 })
+    expect(api.getChatHistory).toHaveBeenCalledWith('room-1', { limit: 100 }, useRoomStore.getState().participantId)
     expect(useChatStore.getState().messages.map((m) => m.message_id)).toEqual(['m1', 'm2'])
     expect(useChatStore.getState().historyLoaded).toBe(true)
 
@@ -218,7 +230,11 @@ describe('useChat history pagination', () => {
       await result.current.loadOlder()
     })
 
-    expect(api.getChatHistory).toHaveBeenCalledWith('room-1', { limit: 100, before: 'm1' })
+    expect(api.getChatHistory).toHaveBeenCalledWith(
+      'room-1',
+      { limit: 100, before: 'm1' },
+      useRoomStore.getState().participantId
+    )
     expect(useChatStore.getState().messages.map((m) => m.message_id)).toEqual(['m0', 'm1', 'm2'])
     expect(useChatStore.getState().hasMoreHistory).toBe(false)
     expect(result.current.loadingOlder).toBe(false)
@@ -264,7 +280,7 @@ describe('useChat history pagination', () => {
     vi.mocked(api.getChatHistory).mockReturnValue(
       new Promise((resolve) => {
         resolvePage = resolve
-      }),
+      })
     )
 
     const { result } = renderHook(() => useChat(null))
@@ -318,7 +334,7 @@ describe('useChatActions persistence', () => {
     vi.mocked(api.sendChatMessage).mockReturnValue(
       new Promise<SendMessageResult>((resolve) => {
         resolveApi = resolve
-      }),
+      })
     )
 
     const { result } = renderHook(() => useChatActions(useChat(room).sendMessage))
@@ -339,6 +355,7 @@ describe('useChatActions persistence', () => {
       'participant-1',
       optimistic[0].client_message_id,
       'hello',
+      {}
     )
 
     await act(async () => {
@@ -348,7 +365,8 @@ describe('useChatActions persistence', () => {
 
     const persisted = useChatStore.getState().messages[0]
     expect(persisted.not_persisted).toBe(false)
-    expect(persisted.message_id).toBe(optimistic[0].client_message_id)
+    expect(persisted.message_id).toBe('server-1')
+    expect(persisted.client_message_id).toBe(optimistic[0].client_message_id)
   })
 
   it('leaves not_persisted=true when the persist request fails', async () => {
@@ -379,5 +397,88 @@ describe('useChatActions persistence', () => {
     expect(api.sendChatMessage).not.toHaveBeenCalled()
     expect(useChatStore.getState().messages).toHaveLength(1)
     expect(useChatStore.getState().messages[0].not_persisted).toBe(true)
+  })
+})
+
+describe('live delivery and independent persistence', () => {
+  it.each([true, false])(
+    'merges replayed pages, late live data and duplicates, history first = %s',
+    async (first) => {
+      const { room } = makeRoom()
+      const author = { identity: 'participant-2', name: 'Bob' }
+      const id = crypto.randomUUID()
+      const page = [{ ...historyMessage(id, 'hello'), message_id: 'persisted' }]
+      const receive = vi.fn()
+      Object.assign(room, {
+        remoteParticipants: new Map([[author.identity, author]]),
+        registerTextStreamHandler: receive,
+      })
+      renderHook(() => useChat(room))
+      const history = () => useChatStore.getState().loadMessages(page)
+      const packet = () =>
+        receive.mock.calls[0][1](
+          {
+            info: { attributes: { tts: '1', client_message_id: id } },
+            async *[Symbol.asyncIterator]() {
+              yield 'hel'
+              yield 'lo'
+            },
+          },
+          author
+        )
+      vi.mocked(requestSpeech).mockReturnValue(true)
+      vi.mocked(playChatSound).mockClear()
+      await act(async () => {
+        if (first) history()
+        expect(requestSpeech).not.toHaveBeenCalled()
+        await packet()
+        history()
+        await packet()
+        history()
+      })
+      expect(useChatStore.getState().messages).toMatchObject([
+        { message_id: 'persisted', client_message_id: id, incoming: true, requested: true },
+      ])
+      expect(requestSpeech).toHaveBeenCalledOnce()
+      expect(playChatSound).not.toHaveBeenCalled()
+    }
+  )
+  it('retries the failed leg alone and reuses the same id after both failures', async () => {
+    const { room, sendChatMessage } = makeRoom()
+    useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'owner')
+    sendChatMessage.mockRejectedValueOnce(new Error())
+    vi.mocked(api.sendChatMessage)
+      .mockRejectedValueOnce(new Error())
+      .mockResolvedValueOnce({ message_id: 'saved', persisted_at: 'time' })
+    const { result } = renderHook(() => useChatActions(useChat(room).sendMessage))
+    const current = () => useChatStore.getState().messages[0]
+    await act(async () => result.current.sendChat('hello', true))
+    const id = current().client_message_id
+    expect(current()).toMatchObject({ delivery: 'failed', storage: 'failed' })
+    await act(async () => result.current.retry(current(), 'storage'))
+    expect(sendChatMessage).toHaveBeenCalledOnce()
+    expect(current()).toMatchObject({ storage: 'done', delivery: 'failed', message_id: 'saved' })
+    await act(async () => result.current.retry(current(), 'delivery'))
+    expect(sendChatMessage.mock.calls[1]).toEqual(sendChatMessage.mock.calls[0])
+    expect(api.sendChatMessage).toHaveBeenCalledTimes(2)
+    expect(api.sendChatMessage).toHaveBeenLastCalledWith('room-1', 'participant-1', id, 'hello', {})
+    expect(useChatStore.getState().messages).toMatchObject([
+      { message_id: 'saved', delivery: 'done', storage: 'done' },
+    ])
+  })
+  it('keeps new live messages on a stale response and silently refreshes on reconnect', async () => {
+    const { room } = makeRoom()
+    useRoomStore.getState().setRoomInfo('room-1', 'participant-1', 'owner')
+    const fresh = historyMessage('fresh', 'live')
+    useChatStore.getState().receive(fresh)
+    vi.mocked(api.getChatHistory)
+      .mockResolvedValueOnce({ messages: [historyMessage('old', 'first')] })
+      .mockResolvedValueOnce({ messages: [historyMessage('last', 'offline'), fresh] })
+    renderHook(() => useChat(room))
+    await act(async () => useRoomStore.getState().setLiveConnected(true))
+    act(() => useRoomStore.getState().setReconnecting(true))
+    await act(async () => useRoomStore.getState().setReconnecting(false))
+    expect(useChatStore.getState().messages.map((m) => m.text)).toEqual(['first', 'live', 'offline'])
+    expect(requestSpeech).not.toHaveBeenCalled()
   })
 })

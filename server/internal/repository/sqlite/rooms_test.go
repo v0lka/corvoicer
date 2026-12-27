@@ -24,6 +24,13 @@ func insertRoomForStreamTest(t *testing.T, repo *RoomRepo, roomID string) {
 	}
 }
 
+func insertOwnerForSlot(t *testing.T, repo *RoomRepo, roomID string) {
+	t.Helper()
+	if err := NewParticipantRepo(repo.db).Create(t.Context(), &domain.ParticipantSession{ParticipantSessionID: "owner-1", RoomID: roomID, Role: "owner", JoinedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestRoomCountActive pins the active-rooms definition used by the
 // corvoicer_active_rooms gauge: open rooms whose expiry is still in the
 // future (DeleteExpired is broader since room closing: it also reaps expired
@@ -68,12 +75,13 @@ func TestClaimActiveStreamIsExclusive(t *testing.T) {
 	db := openMigratedDB(t)
 	repo := NewRoomRepo(db)
 	insertRoomForStreamTest(t, repo, "room-1")
+	insertOwnerForSlot(t, repo, "room-1")
 	ctx := context.Background()
 
-	if err := repo.ClaimActiveStream(ctx, "room-1", "s1"); err != nil {
+	if err := repo.ClaimActiveStream(ctx, "room-1", "s1", "owner-1", 0); err != nil {
 		t.Fatalf("first ClaimActiveStream: %v", err)
 	}
-	if err := repo.ClaimActiveStream(ctx, "room-1", "s2"); !errors.Is(err, domain.ErrStreamSlotOccupied) {
+	if err := repo.ClaimActiveStream(ctx, "room-1", "s2", "owner-1", 0); !errors.Is(err, domain.ErrStreamSlotOccupied) {
 		t.Fatalf("second ClaimActiveStream: expected ErrStreamSlotOccupied, got %v", err)
 	}
 
@@ -90,9 +98,10 @@ func TestClearActiveStreamOnlyReleasesOwningStream(t *testing.T) {
 	db := openMigratedDB(t)
 	repo := NewRoomRepo(db)
 	insertRoomForStreamTest(t, repo, "room-1")
+	insertOwnerForSlot(t, repo, "room-1")
 	ctx := context.Background()
 
-	if err := repo.ClaimActiveStream(ctx, "room-1", "s1"); err != nil {
+	if err := repo.ClaimActiveStream(ctx, "room-1", "s1", "owner-1", 0); err != nil {
 		t.Fatalf("ClaimActiveStream: %v", err)
 	}
 
@@ -121,7 +130,7 @@ func TestClearActiveStreamOnlyReleasesOwningStream(t *testing.T) {
 	}
 
 	// After release a new stream can claim the slot.
-	if err := repo.ClaimActiveStream(ctx, "room-1", "s3"); err != nil {
+	if err := repo.ClaimActiveStream(ctx, "room-1", "s3", "owner-1", 0); err != nil {
 		t.Fatalf("ClaimActiveStream after release: %v", err)
 	}
 }
@@ -186,5 +195,28 @@ func TestDeleteExpiredRemovesExpiredClosedRooms(t *testing.T) {
 	}
 	if _, err := participants.GetByID(ctx, "p-live"); err != nil {
 		t.Fatalf("the surviving closed room's participant must stay, got %v", err)
+	}
+}
+
+func TestCinemaRosterFollowsPublicOrder(t *testing.T) {
+	db := openMigratedDB(t)
+	repo := NewRoomRepo(db)
+	insertRoomForStreamTest(t, repo, "room-1")
+	for id, public := range map[string]string{"a": "p_z", "z": "p_a"} {
+		err := NewParticipantRepo(db).Create(t.Context(), &domain.ParticipantSession{ParticipantSessionID: id, PublicID: public, RoomID: "room-1", DisplayName: "Alex", Role: "member", JoinedAt: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		err := repo.UpdateCinema(t.Context(), "room-1", func(_ domain.Room, people []domain.ParticipantSession, _ *domain.CinemaSession, _ bool) error {
+			if len(people) != 2 || people[0].PublicID != "p_a" || people[1].PublicID != "p_z" {
+				t.Fatal("names depend on private order")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }

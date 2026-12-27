@@ -1,211 +1,250 @@
 import { useEffect, useRef, useState } from 'react'
 import type { RemoteTrack } from 'livekit-client'
-import { logger } from '../utils/logger'
+
+import { IconButton } from './IconButton'
+import { followOutput } from '../services/output'
+import { useSpeech } from '../services/speech'
+import { useStreamStore } from '../stores/streamStore'
+import { Team } from './Team'
+import { useListening, useProfile, ducking } from '../stores/listening'
+import { useParticipantStore } from '../stores/participantStore'
+import { useText, savePreferences, usePreferences } from '../stores/preferences'
 
 interface Props {
+  phrases: (el: HTMLDivElement | null) => void
   streamTrack: RemoteTrack | null
   streamAudioTrack?: RemoteTrack | null
 }
 
-export function VideoPanel({ streamTrack, streamAudioTrack }: Props) {
+export function VideoPanel({ streamTrack, streamAudioTrack, phrases }: Props) {
   const videoRef = useRef<HTMLDivElement>(null)
-  const containerRef = useRef<HTMLDivElement>(null)
+  const slider = useRef<HTMLInputElement>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
-  const [volume, setVolume] = useState(() => {
-    const saved = localStorage.getItem('corvoicer-volume')
-    return saved ? parseFloat(saved) : 1.0
-  })
-  // Latest volume without re-running the attach effects on every slider move.
-  const volumeRef = useRef(volume)
-  const [audioBlocked, setAudioBlocked] = useState(false)
-  const [isFullscreen, setIsFullscreen] = useState(false)
-  const [isStreamPaused, setIsStreamPaused] = useState(false)
-
-  // Reset pause state when stream track changes (new stream or stream stops)
+  const t = useText()
+  const mix = useListening()
+  const levels = useProfile()
+  const participants = useParticipantStore((s) => s.participants)
+  const speaker = useSpeech((s) => s.speaker)
+  const reduced = ducking(mix, levels, participants) || (levels.duck && !!speaker && !mix.streamMuted)
+  const volume = levels.stream / 100
+  const target = mix.streamMuted ? 0 : volume * (reduced ? 1 - levels.depth / 100 : 1)
+  const volumeRef = useRef(target)
+  volumeRef.current = target
+  const { audioBlocked, hasFrame, paused: isStreamPaused, previewOff } = useStreamStore()
+  const [pip, setPip] = useState(false)
+  const [pipError, setPipError] = useState(false)
+  const [element, setElement] = useState<HTMLVideoElement | null>(null)
+  const visible = !mix.playing && !previewOff
   useEffect(() => {
-    setIsStreamPaused(false)
-  }, [streamTrack, streamAudioTrack])
-
-  // Video track attachment effect
-  useEffect(() => {
-    if (!videoRef.current) return
-
-    // Handle video track - skip attachment when paused
-    if (streamTrack && !isStreamPaused) {
-      const el = streamTrack.attach()
-      el.style.width = '100%'
-      el.style.height = '100%'
-      el.style.objectFit = 'contain'
-      if (el instanceof HTMLVideoElement) {
-        el.volume = volumeRef.current
-        // Disable native controls and context menu
-        el.controls = false
-        el.oncontextmenu = (e) => e.preventDefault()
-      }
-      videoRef.current.innerHTML = ''
-      videoRef.current.appendChild(el)
-    } else {
-      videoRef.current.innerHTML = ''
+    const sliderEl = slider.current
+    if (!sliderEl) return
+    function wheel(event: WheelEvent) {
+      if (event.ctrlKey || !event.deltaY) return
+      event.preventDefault()
+      const mode = useListening.getState().mode
+      const profile = usePreferences.getState()[mode]
+      savePreferences({ [mode]: { ...profile, stream: profile.stream - Math.sign(event.deltaY) * 5 } })
     }
-
+    sliderEl.addEventListener('wheel', wheel, { passive: false })
+    return () => sliderEl.removeEventListener('wheel', wheel)
+  }, [streamTrack, streamAudioTrack, visible])
+  useEffect(() => {
+    const host = videoRef.current
+    if (!host || !visible || !streamTrack || isStreamPaused) return
+    const el = streamTrack.attach() as HTMLVideoElement
+    el.muted = true
+    el.playsInline = true
+    el.className = 'w-full h-full object-contain'
+    const ready = () => useStreamStore.setState({ hasFrame: true })
+    const waiting = () => useStreamStore.setState({ hasFrame: false })
+    const enter = () => setPip(true)
+    const leave = () => setPip(false)
+    el.addEventListener('playing', ready)
+    el.addEventListener('waiting', waiting)
+    el.addEventListener('enterpictureinpicture', enter)
+    el.addEventListener('leavepictureinpicture', leave)
+    host.appendChild(el)
+    setElement(el)
+    if (el.readyState >= 2) ready()
     return () => {
-      if (streamTrack) {
-        streamTrack.detach()
-      }
+      if (document.pictureInPictureElement === el) void document.exitPictureInPicture().catch(() => {})
+      el.removeEventListener('playing', ready)
+      el.removeEventListener('waiting', waiting)
+      el.removeEventListener('enterpictureinpicture', enter)
+      el.removeEventListener('leavepictureinpicture', leave)
+      streamTrack.detach(el)
+      el.remove()
+      waiting()
+      leave()
+      setElement(null)
+      setPipError(false)
     }
-  }, [streamTrack, isStreamPaused])
-
-  // Audio track management effect
-  useEffect(() => {
-    if (!streamAudioTrack) return
-
-    const audioEl = streamAudioTrack.attach()
-    if (audioEl instanceof HTMLAudioElement) {
-      audioEl.volume = volumeRef.current
-      audioEl.autoplay = true
-      audioRef.current = audioEl
-      // Add to DOM to ensure audio playback works reliably
-      audioEl.style.display = 'none'
-      document.body.appendChild(audioEl)
-
-      // Handle pause state - mute when paused
-      if (isStreamPaused) {
-        audioEl.muted = true
-      } else {
-        audioEl.muted = false
-      }
-
-      // Try to play - this may fail due to autoplay policies until user interaction
-      const tryPlay = () => {
-        audioEl.play().then(() => {
-          setAudioBlocked(false)
-        }).catch(() => {
-          setAudioBlocked(true)
-        })
-      }
-
-      // Try immediately
-      tryPlay()
-
-      // Also try on first user interaction (click anywhere)
-      const handleInteraction = () => {
-        tryPlay()
-        document.removeEventListener('click', handleInteraction)
-      }
-      document.addEventListener('click', handleInteraction, { once: true })
-    }
-
-    return () => {
-      streamAudioTrack.detach()
-      // Remove from DOM if we added it
-      if (audioRef.current && audioRef.current.parentNode) {
-        audioRef.current.parentNode.removeChild(audioRef.current)
-      }
-    }
-  }, [streamAudioTrack, isStreamPaused])
-
-  const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = parseFloat(e.target.value)
-    setVolume(val)
-    volumeRef.current = val
-    localStorage.setItem('corvoicer-volume', val.toString())
-
-    // Apply to existing video element
-    if (videoRef.current) {
-      const video = videoRef.current.querySelector('video')
-      if (video) {
-        video.volume = val
-      }
-    }
-    // Also update audio element volume
-    if (audioRef.current) {
-      audioRef.current.volume = val
-    }
-  }
-
-  const togglePause = () => {
-    setIsStreamPaused((prev) => !prev)
-  }
-
-  const toggleFullscreen = async () => {
-    if (!containerRef.current) return
-
+  }, [streamTrack, isStreamPaused, visible])
+  async function picture() {
+    if (!element) return
+    setPipError(false)
     try {
-      if (!document.fullscreenElement) {
-        await containerRef.current.requestFullscreen()
-        setIsFullscreen(true)
-      } else {
-        await document.exitFullscreen()
-        setIsFullscreen(false)
+      if (document.pictureInPictureElement === element) await document.exitPictureInPicture()
+      else {
+        await element.requestPictureInPicture()
+        if (!element.isConnected && document.pictureInPictureElement === element)
+          await document.exitPictureInPicture()
       }
-    } catch (err) {
-      logger.error('Fullscreen error:', err)
+    } catch {
+      setPipError(true)
     }
   }
 
-  // Listen for fullscreen changes (user pressing Esc, etc.)
   useEffect(() => {
-    const handleFullscreenChange = () => {
-      setIsFullscreen(!!document.fullscreenElement)
+    if (!streamAudioTrack || !visible) return
+    const el = streamAudioTrack.attach() as HTMLAudioElement
+    el.volume = volumeRef.current
+    el.muted = useListening.getState().streamMuted || useStreamStore.getState().paused
+    el.autoplay = true
+    const release = followOutput(el)
+    audioRef.current = el
+    el.hidden = true
+    document.body.appendChild(el)
+    el.play().then(
+      () => {
+        if (audioRef.current === el) useStreamStore.setState({ audioBlocked: false })
+      },
+      () => {
+        if (audioRef.current === el) useStreamStore.setState({ audioBlocked: true })
+      }
+    )
+    return () => {
+      release()
+      streamAudioTrack.detach(el)
+      el.remove()
+      audioRef.current = null
+      useStreamStore.setState({ audioBlocked: false })
     }
-    document.addEventListener('fullscreenchange', handleFullscreenChange)
-    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange)
-  }, [])
+  }, [streamAudioTrack, visible])
+
+  useEffect(() => {
+    const el = audioRef.current
+    if (!el) return
+    el.muted = isStreamPaused || mix.streamMuted
+  }, [isStreamPaused, mix.streamMuted, streamAudioTrack])
+
+  // Only speech transitions ramp. Changes to base level never stack attenuation.
+  const previous = useRef(false)
+  useEffect(() => {
+    const el = audioRef.current
+    if (!el) return
+    const duration = previous.current === reduced || mix.streamMuted || volume === 0 ? 0 : reduced ? 150 : 600
+    previous.current = reduced
+    const start = performance.now()
+    const from = el.volume
+    let timer = 0
+    const step = () => {
+      const fraction = duration ? Math.min(1, (performance.now() - start) / duration) : 1
+      el.volume = from + (target - from) * fraction
+      if (fraction < 1) timer = window.setTimeout(step, 16)
+    }
+    step()
+    return () => window.clearTimeout(timer)
+  }, [target, reduced, streamAudioTrack, mix.streamMuted, volume])
 
   return (
-    <div ref={containerRef} className="flex-1 flex flex-col bg-black/30 relative min-h-0">
-      <div
-        className="flex-1 flex items-center justify-center overflow-hidden relative"
-        onContextMenu={(e) => e.preventDefault()}
-      >
-        {streamTrack ? (
-          <div ref={videoRef} className="w-full h-full" />
-        ) : (
-          <p className="text-slate-500 text-lg">No active stream</p>
-        )}
-        {streamTrack && isStreamPaused && (
-          <div
-            className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center gap-4"
-            onContextMenu={(e) => e.preventDefault()}
-          >
-            <div className="text-white text-6xl">▶</div>
-            <p className="text-slate-300 text-lg">Stream Paused</p>
+    <section
+      tabIndex={0}
+      data-playback
+      aria-label={t('Player', 'Плеер')}
+      className="flex-1 flex flex-col min-h-0 bg-mocha-crust"
+    >
+      <div className="flex-1 relative min-h-0">
+        {visible && streamTrack && !isStreamPaused && !hasFrame && (
+          <div className="absolute inset-0 z-10 bg-mocha-crust">
+            <Team playing={false} phrases={phrases} />
           </div>
         )}
-      </div>
-      {(streamTrack || isStreamPaused) && (
-        <div className="flex items-center gap-3 px-4 py-2 bg-black/50">
-          <button
-            onClick={togglePause}
-            className="text-slate-400 hover:text-white text-xs px-2 py-1 rounded hover:bg-white/10 transition-colors"
-            title={isStreamPaused ? 'Resume' : 'Pause'}
-          >
-            {isStreamPaused ? '▶' : '❚❚'}
-          </button>
-          <span className="text-slate-400 text-xs">Volume</span>
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.05"
-            value={volume}
-            onChange={handleVolumeChange}
-            className="w-24 h-1 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-blue-500"
+        {visible && streamTrack && !isStreamPaused ? (
+          <div
+            ref={videoRef}
+            className="absolute inset-0"
+            onDoubleClick={() => document.querySelector<HTMLButtonElement>('[data-fullscreen]')?.click()}
           />
-          <span className="text-slate-400 text-xs w-8">{Math.round(volume * 100)}%</span>
-          {audioBlocked && (
-            <span className="text-yellow-400 text-xs ml-2">Click to enable audio</span>
+        ) : visible && isStreamPaused ? (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-4 text-center">
+            <p>
+              {t(
+                'The broadcast continues. Missed parts cannot be replayed.',
+                'Эфир продолжается. Пропущенный фрагмент нельзя перемотать.'
+              )}
+            </p>
+            <button className="primary" onClick={() => useStreamStore.setState({ paused: false })}>
+              {t('Return to live', 'Вернуться в эфир')}
+            </button>
+          </div>
+        ) : (
+          <Team playing={mix.playing} phrases={phrases} />
+        )}
+      </div>
+      {visible && (streamTrack || streamAudioTrack) && (
+        <div data-chrome className="playback-tools flex items-center flex-wrap gap-2 p-2 bg-mocha-crust">
+          {!isStreamPaused && (
+            <IconButton
+              icon="pause"
+              label={t('Pause viewing', 'Приостановить просмотр')}
+              onClick={() => useStreamStore.setState({ paused: true })}
+            />
           )}
-          <div className="flex-1" />
-          <button
-            onClick={toggleFullscreen}
-            className="text-slate-400 hover:text-white text-xs px-2 py-1 rounded hover:bg-white/10 transition-colors"
-            title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
-          >
-            {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
-          </button>
+          {streamAudioTrack && (
+            <>
+              <IconButton
+                shortcut="mute"
+                icon={mix.streamMuted ? 'muted' : 'volume'}
+                label={
+                  mix.streamMuted
+                    ? t('Unmute broadcast', 'Включить звук эфира')
+                    : t('Mute broadcast', 'Выключить звук эфира')
+                }
+                onClick={() => useListening.setState({ streamMuted: !mix.streamMuted })}
+              />
+              <input
+                ref={slider}
+                type="range"
+                min="0"
+                max="100"
+                step="5"
+                value={levels.stream}
+                aria-label={t('Broadcast volume', 'Громкость эфира')}
+                onChange={(e) => savePreferences({ [mix.mode]: { ...levels, stream: +e.target.value } })}
+              />
+              <span className="tabular-nums text-sm">{levels.stream}%</span>
+              {audioBlocked && (
+                <button
+                  className="primary"
+                  onClick={() => {
+                    useListening.setState({ streamMuted: false })
+                    void audioRef.current
+                      ?.play()
+                      .then(() => useStreamStore.setState({ audioBlocked: false }))
+                      .catch(() => {})
+                  }}
+                >
+                  {t('Allow audio', 'Разрешить звук')}
+                </button>
+              )}
+            </>
+          )}
+          {document.pictureInPictureEnabled &&
+            element?.requestPictureInPicture &&
+            !element.disablePictureInPicture && (
+              <IconButton
+                icon="pip"
+                label={
+                  pip ? t('Return video', 'Вернуть видео') : t('Picture in picture', 'Картинка в картинке')
+                }
+                aria-pressed={pip}
+                onClick={picture}
+              />
+            )}
+          {pipError && <span role="alert">{t('Cannot open video window', 'Не удалось открыть окно видео')}</span>}
         </div>
       )}
-    </div>
+    </section>
   )
 }

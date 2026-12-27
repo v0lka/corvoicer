@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { api } from '../../services/api'
 import { LandingScreen } from '../LandingScreen'
 
 const baseProps = {
@@ -28,6 +29,13 @@ const renderLanding = (overrides: Partial<typeof baseProps> = {}) =>
 
 beforeEach(() => {
   vi.resetAllMocks()
+  vi.spyOn(api, 'previewRoom').mockResolvedValue({
+    name: 'Movie',
+    mode: 'stream',
+    active_stream: false,
+    participant_count: 1,
+    capacity: 10,
+  })
 })
 
 describe('LandingScreen', () => {
@@ -61,7 +69,7 @@ describe('LandingScreen', () => {
 
     expect(screen.getByText('Restoring session...')).toBeTruthy()
     expect(screen.queryByPlaceholderText('Your display name')).toBeNull()
-    expect(screen.queryByRole('button', { name: 'I have an admin token' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Create Room' })).toBeNull()
   })
 
   it('enables Create Room only when the admin is unlocked and a display name is set', () => {
@@ -82,14 +90,22 @@ describe('LandingScreen', () => {
     const unlockAdmin = vi.fn()
     const { rerender } = renderLanding({ showAdminInput: false })
 
-    fireEvent.click(screen.getByRole('button', { name: 'I have an admin token' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Create Room' }))
     expect(baseProps.setShowAdminInput).toHaveBeenCalledWith(true)
 
     rerender(<LandingScreen {...baseProps} showAdminInput={true} adminToken="" unlockAdmin={unlockAdmin} />)
     const unlock = screen.getByRole('button', { name: 'Unlock' }) as HTMLButtonElement
     expect(unlock.disabled).toBe(true)
 
-    rerender(<LandingScreen {...baseProps} showAdminInput={true} adminToken="secret" adminError="Invalid admin token" unlockAdmin={unlockAdmin} />)
+    rerender(
+      <LandingScreen
+        {...baseProps}
+        showAdminInput={true}
+        adminToken="secret"
+        adminError="Invalid admin token"
+        unlockAdmin={unlockAdmin}
+      />
+    )
     expect(unlock.disabled).toBe(false)
     expect(screen.getByText('Invalid admin token')).toBeTruthy()
 
@@ -97,18 +113,16 @@ describe('LandingScreen', () => {
     expect(unlockAdmin).toHaveBeenCalledTimes(1)
   })
 
-  it('enables Join Room only when both the invite token and display name are set', () => {
+  it('waits for preview and enables Join Room with a name', async () => {
     const joinRoom = vi.fn()
-    const { rerender } = renderLanding({ showJoin: true, joinRoom })
-    const join = () => screen.getByRole('button', { name: 'Join Room' }) as HTMLButtonElement
-
-    expect(join().disabled).toBe(true)
-
-    rerender(<LandingScreen {...baseProps} showJoin={true} joinRoom={joinRoom} inviteToken="invite-1" displayName="Bob" />)
-    expect(join().disabled).toBe(false)
-
-    fireEvent.click(join())
-    expect(joinRoom).toHaveBeenCalledTimes(1)
+    const { rerender } = renderLanding({ showJoin: true, inviteToken: 'invite-1', joinRoom })
+    expect(screen.queryByText('Join Room')).toBeNull()
+    const join = (await screen.findByRole('button', { name: 'Join Room' })) as HTMLButtonElement
+    expect(join.disabled).toBe(true)
+    rerender(<LandingScreen {...baseProps} showJoin joinRoom={joinRoom} inviteToken="invite-1" displayName="Bob" />)
+    expect(join.disabled).toBe(false)
+    fireEvent.click(join)
+    expect(joinRoom).toHaveBeenCalledWith(false, false)
   })
 
   it('opens the join form through setShowJoin', () => {
@@ -118,11 +132,14 @@ describe('LandingScreen', () => {
     expect(baseProps.setShowJoin).toHaveBeenCalledWith(true)
   })
 
-  it('renders a prefilled invite token in the open join form', () => {
+  it('renders a prefilled invite token in the open join form', async () => {
     renderLanding({ showJoin: true, inviteToken: 'invite-from-link', displayName: 'Bob' })
 
     const input = screen.getByPlaceholderText('Paste invite token') as HTMLInputElement
     expect(input.value).toBe('invite-from-link')
+    await screen.findByText('Movie')
+    expect(screen.queryByDisplayValue('invite-from-link')).toBeNull()
+    expect(screen.getByPlaceholderText('Your display name')).toBe(document.activeElement)
     expect((screen.getByRole('button', { name: 'Join Room' }) as HTMLButtonElement).disabled).toBe(false)
   })
 })

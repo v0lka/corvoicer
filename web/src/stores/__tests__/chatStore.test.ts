@@ -4,7 +4,7 @@ import { useChatStore } from '../chatStore'
 
 const msg = (id: string, overrides: Partial<ChatMessage> = {}): ChatMessage => ({
   message_id: id,
-  participant_session_id: 'participant-1',
+  author_id: 'participant-1',
   client_message_id: id,
   text: `text-${id}`,
   created_at: '2026-01-01T00:00:00.000Z',
@@ -55,7 +55,7 @@ describe('chatStore.prependMessages', () => {
         msg('m2'), // duplicate by message_id
         msg('m1'),
       ],
-      false,
+      false
     )
 
     expect(ids()).toEqual(['m1', 'm2', 'm3'])
@@ -100,4 +100,39 @@ describe('chatStore.reset', () => {
     expect(useChatStore.getState().historyLoaded).toBe(false)
     expect(useChatStore.getState().hasMoreHistory).toBe(false)
   })
+})
+
+it('reconciles an older source, tombstone, quote, pin and late deliveries silently', () => {
+  const chat = useChatStore.getState()
+  const a = msg('a', { revision: 1 })
+  const b = msg('b', { reply_to: 'a', quote: a.text, revision: 2 })
+  chat.receive(a)
+  chat.loadMessages([b, a])
+  chat.apply({ revision: 2, pin: a, messages: [b, a] }, 'initial')
+  const changed = { ...a, text: 'ok ||hidden||', edited: true, revision: 3 }
+  chat.apply({ revision: 3, pin: changed, messages: [changed] }, 'sync')
+  expect(useChatStore.getState().messages[1].quote?.trim()).toBe('ok')
+  expect(chat.receive(changed)).toBe(false)
+  chat.apply({ revision: 4, pin: null, messages: [{ ...a, text: '', revision: 4, deleted: true }] }, 'command')
+  chat.apply({ revision: 3, pin: changed, messages: [changed] }, 'sync')
+  chat.loadMessages([b, a])
+  expect(chat.receive(a)).toBe(false)
+  expect(useChatStore.getState()).toMatchObject({
+    pin: null,
+    unread: 1,
+    recent: [],
+    messages: [{ text: '', deleted: true }, { quote: '' }],
+  })
+})
+
+it('uses insertion sequence even if replies and newer revisions arrive out of order', () => {
+  const store = useChatStore.getState()
+  const a = msg('z', { sequence: 1, revision: 1 })
+  const b = msg('a', { sequence: 2, revision: 2, reply_to: 'z' })
+  store.loadMessages([b])
+  store.apply({ messages: [{ ...a, revision: 3, edited: true }, b], revision: 3, more: false }, 'sync')
+  expect(ids()).toEqual(['z', 'a'])
+  store.prependMessages([a])
+  expect(ids()).toEqual(['z', 'a'])
+  expect(useChatStore.getState().messages[0].edited).toBe(true)
 })

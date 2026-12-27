@@ -2,6 +2,8 @@
 
 Step-by-step guide for installing and configuring Corvoicer on a dedicated Linux server with a public IPv4 address.
 
+**Upgrading an existing installation.** Read the [upgrade precautions](#19-application-update) before starting the new binary. Applying migration 007 for the first time closes existing rooms and revokes their sessions.
+
 ---
 
 ## Table of Contents
@@ -125,6 +127,7 @@ chown corvoicer:corvoicer /var/lib/corvoicer
 
 # Directory for backups
 mkdir -p /var/backups/corvoicer
+chmod 700 /var/backups/corvoicer
 ```
 
 ---
@@ -249,7 +252,7 @@ Ingress does not have pre-built binaries. Must be built from source.
 
 ### 5.1. Install Go
 
-Go is used to build both LiveKit Ingress (this section) and the Corvoicer server (section 6.5). `server/go.mod` requires Go **1.26** (`go 1.26.8`), so install 1.26.8 or newer.
+Go is used to build both LiveKit Ingress (this section) and the Corvoicer server (section 6.5). Use **Go 1.26.8 or newer** as required by `server/go.mod`.
 
 ```bash
 # Download Go (replace version with current; use linux-arm64 on aarch64)
@@ -353,6 +356,8 @@ rm -rf /tmp/livekit*.tar.gz
 
 ### 6.1. Install Node.js
 
+Use the engine range in `web/package.json`. The 22.x installation below needs at least 22.22.2. The other supported versions are 24.15.0 or later within 24.x, and 26 or newer. CI uses Node 24.
+
 ```bash
 # Install Node.js 22 LTS via NodeSource
 curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
@@ -365,13 +370,15 @@ npm --version
 
 ### 6.2. Clone Repository
 
+Use the revision containing both the SPA and the matching server migrations. A fresh clone or `git pull` includes only published changes. When deploying a local build, include new source files and SQL migrations from the working tree.
+
 ```bash
 cd /opt
 git clone https://github.com/v0lka/corvoicer.git
 cd corvoicer
 ```
 
-The upstream repository is `v0lka/corvoicer`; replace the URL with your fork if you deploy your own copy.
+Replace the clone URL with your fork if you deploy your own copy.
 
 ### 6.3. Build Frontend
 
@@ -379,7 +386,7 @@ The upstream repository is `v0lka/corvoicer`; replace the URL with your fork if 
 cd /opt/corvoicer/web
 
 # Install dependencies
-npm install
+npm ci
 
 # Build production version
 npm run build
@@ -403,7 +410,7 @@ cp -r /opt/corvoicer/web/dist/* /opt/corvoicer/server/cmd/server/dist/
 ```bash
 cd /opt/corvoicer/server
 
-# Build (requires Go 1.26+, see section 5.1)
+# Build (requires Go 1.26.8 or newer, see section 5.1)
 go build -o /opt/corvoicer/server-bin ./cmd/server/
 
 # Set permissions
@@ -464,7 +471,15 @@ Example output:
 xK9mN2vB5cX8zQ1wE4rT6yU9iO3p
 ```
 
-**Record this value as `ADMIN_TOKEN`**
+For one organizer, use this value as `ADMIN_TOKEN`. For multiple organizers remove the single-key setting entirely and generate an independent value per person with the same command. Keep labels and keys in a protected environment file outside the repository. The following illustrates the file format with placeholders to replace.
+
+```dotenv
+ADMIN_TOKENS='[{"id":"host-a","token":"<random value A>"},{"id":"host-b","token":"<random value B>"}]'
+```
+
+For systemd replace the unit's `Environment="ADMIN_TOKEN=..."` line with `EnvironmentFile=/etc/corvoicer/organizers.env` and restrict the file to root (0600). Do not set both variables, even if one is empty. The list must be nonempty. Only `id` and `token` are accepted. Both must be nonblank and unique, with at least 8 bytes per token. Invalid entries reject the entire configuration. Distribute only the individual key to each organizer.
+
+To rotate, add a new entry with a distinct label, restart the service, check creation, then remove the previous entry and restart again. Revoke a compromised key immediately. Run `systemctl daemon-reload` before restarting if the unit changed. Revocation affects creation and validation only. Existing owner sessions still control their own rooms.
 
 ### 7.4. Choose LIVEKIT_API_KEY
 
@@ -741,8 +756,8 @@ Corvoicer is configured via environment variables. Values are set in the systemd
 | `LIVEKIT_API_KEY`     | Your key from section 7           | LiveKit API key                       |
 | `LIVEKIT_API_SECRET`  | Your secret from section 7        | LiveKit API secret                    |
 | `WHIP_BASE_URL`       | `https://YOUR_DOMAIN/whip`        | URL for OBS WHIP (displayed in UI)    |
-| `INVITE_TOKEN_SECRET` | Your secret from section 7        | JWT secret for invites (min 32 chars) |
-| `ADMIN_TOKEN`         | Your token from section 7         | Administrator token (min 8 chars)     |
+| `INVITE_TOKEN_SECRET` | Your secret from section 7        | HMAC signing key for invites (min 32 bytes) |
+| `ADMIN_TOKEN` or `ADMIN_TOKENS` | Section 7.3 | Single key or JSON list, mutually exclusive |
 | `ROOM_DEFAULT_TTL`    | `24h`                             | Room lifetime                         |
 | `LOG_LEVEL`           | `info`                            | Log level                             |
 | `ALLOWED_ORIGINS`     | _(empty)_                         | Origins allowed by CORS (comma-separated; validated at startup) |
@@ -750,7 +765,7 @@ Corvoicer is configured via environment variables. Values are set in the systemd
 
 Notes:
 
-- `INVITE_TOKEN_SECRET` must be at least 32 bytes and `ADMIN_TOKEN` at least 8 characters; the server exits at startup if either is missing or too short, if `ROOM_DEFAULT_TTL` is not a valid Go duration, if an `ALLOWED_ORIGINS` entry is not an absolute `http`/`https` origin (scheme + host, no path/query/userinfo), or if a `TRUSTED_PROXY_CIDRS` entry is not valid CIDR notation.
+- `INVITE_TOKEN_SECRET` must be at least 32 bytes and each creation key at least 8 bytes; the server exits at startup if either is missing or too short, if `ROOM_DEFAULT_TTL` is not a valid Go duration, if an `ALLOWED_ORIGINS` entry is not an absolute `http`/`https` origin (scheme + host, no path/query/userinfo), or if a `TRUSTED_PROXY_CIDRS` entry is not valid CIDR notation.
 - `ALLOWED_ORIGINS` can stay empty in the standard deployment: nginx serves the SPA and the API on one origin, so no cross-origin headers are needed. Set it only when a separate frontend origin must call the API directly. Entries must be exact origins as browsers send them (`https://app.example.com`, `http://localhost:5173`; a port is allowed, a trailing slash is not) — the server validates the shape at startup so a typo fails fast instead of silently matching no `Origin`.
 - `TRUSTED_PROXY_CIDRS` restores per-client rate-limit buckets behind the reverse proxy: with the nginx setup from section 12 every proxied client otherwise arrives as `127.0.0.1` and would share one bucket. When the transport-level peer address falls inside a listed network, the bucket key is the `X-Real-IP` header (the nginx config from section 12.3 sets `proxy_set_header X-Real-IP $remote_addr` at the server level, so every location that proxies — including the static-assets regex location, which also matches `/api/v1/*.js`-style paths, not just bundled assets — overwrites the header with the client's real address; clients cannot pre-forge the value that reaches the limiter). Leave it empty when the server is reachable directly — then `X-Real-IP` is ignored and the peer address itself is the key. See section 17.3.
 - `WHIP_BASE_URL` is optional: when unset, the WHIP URL returned by LiveKit Ingress is used.
@@ -1316,6 +1331,8 @@ To                         Action      From
 
 ### 15.1. Start in Correct Order
 
+For an existing database, complete the [pre-upgrade steps](#19-application-update) before starting Corvoicer. Run one control server per SQLite database.
+
 ```bash
 # 1. Redis (should already be running)
 systemctl status redis-server
@@ -1434,12 +1451,36 @@ Try to create a room and connect. In case of problems check:
 
 ### 16.5. Check WHIP (for OBS)
 
+In a Stream room, open a second browser as a guest. Select **Watching** and enable broadcast audio. In the owner's session select **Set up OBS** and **Prepare broadcast**. Expect a waiting state until the source connects. Use separate game or film audio capture so the stream does not include room voices.
+
 In OBS:
 
 1. Settings → Stream
 2. Service: WHIP
 3. Server: `https://YOUR_DOMAIN/whip`
 4. Bearer Token: the `whip_bearer_token` returned by `POST /api/v1/rooms/{room_id}/stream/start`
+
+Start streaming manually. Check the guest picture and sound. **Playing** keeps voice but skips both broadcast tracks. Select the connection indicator to inspect local media statistics. Stop the broadcast in the owner's session and check that another preparation is possible. The status check uses the existing room metadata GET.
+
+With the slot free, test **People → Offer broadcast**. Have the guest accept, prepare and publish. Revoke the assignment as owner. Check that the old key can no longer publish and a fresh owner key works. If retirement is pending, restore LiveKit API connectivity. Keep credentials out of diagnostics.
+
+If exit is unconfirmed, stop OBS at the source. The client disconnects voice and retries only `/leave`, even after reload with browser storage available. **Retry exit** resumes the request. **Forget session** only discards local access. On ordinary reload a temporary `/rejoin` failure allows up to three attempts with 1 s and 2 s delays, then manual retry. Check that the broadcaster sees saved OBS data only after the same slot is confirmed.
+
+#### Chat upgrade and smoke test
+
+For an **existing database without migration 007**, schedule a maintenance window, stop new admissions and back up SQLite. Close existing rooms and stop OBS and old ingress sessions. Drain remaining media connections. A database migration cannot revoke issued LiveKit JWTs. With the old token issuer offline, keep LiveKit access closed until issued tokens expire (allow at least the one-hour token lifetime after the last issuance), or rotate the signing credentials across the coordinated deployment and disconnect old clients.
+
+When first applied, migration 007 closes **all** existing rooms and permanently revokes old participant sessions, including owners. It preserves message attribution until normal cleanup. Existing invitations cannot reopen those rooms. After that transition, reload all tabs and create fresh rooms and invitations. Do not mix server versions or roll back to the public history handler.
+
+No extra port, proxy route or LiveKit permission is required. Keep JSON bodies and invitation query strings out of logs. Each connected client checks `POST /api/v1/rooms/{room_id}/chat` on a roster-dependent interval and combines LiveKit hints with scheduled checks. Keep shared-IP protections enabled.
+
+Check that the old GET history endpoint returns `410 UPDATE_REQUIRED`. A `history` request to `/chat` using the public identity as `participant_session_id` must return `403 CHAT_ACCESS`. With two active clients verify message order after reload, search, a reaction and author deletion. Confirm owner mute and kick use the target's public identity.
+
+#### Cinema smoke test
+
+Deploy the updated API with the embedded SPA. Startup migration 006 adds a room-scoped snapshot and owner exit trigger. Keep the existing API proxy and request limits. No extra port or LiveKit grant is needed. A connected Cinema page adjusts polling to the roster size, starting at two seconds with jitter. Older clients remain in the roster but cannot mark themselves ready. Ask them to reload.
+
+In a Cinema room start a readiness check, enter from a second browser, and start and cancel a countdown. During a break reload the guest and verify the deadline. The broadcaster manually starts or pauses playback. End the film with a delegated source and confirm that the assignment ends and the slot clears after Ingress cleanup. The room stays open. Check a parallel Stream room for absence of film controls.
 
 ### 16.6. Check the LiveKit Webhook Endpoint
 
@@ -1628,7 +1669,7 @@ Alert delivery (email, messengers, on-call) is Alertmanager territory (`apt inst
 
 ### 17.3. Reverse Proxy and Rate Limiting (D-02)
 
-The rate limiter lives in the application, not in the proxy: every `/api/v1/` request (except the LiveKit webhook) passes a per-client token bucket — 10 req/s with a burst of 20 for general endpoints, 1 req/s with a burst of 5 for message posts — and every request to `/health/ready` (any method: the route is registered as `GET`, which per net/http also serves `HEAD`, and the bucket deliberately does not gate on the verb) passes its own generous bucket (5 req/s, burst 10). An exhausted bucket is answered with `429 RATE_LIMITED` (counted in `corvoicer_http_requests_total{code="429"}` and logged with its `request_id`).
+The rate limiter lives in the application, not in the proxy: every `/api/v1/` request (except the LiveKit webhook) passes a per-client token bucket — 10 req/s with a burst of 20 for general endpoints, an additional 1 req/s with a burst of 5 for `POST …/messages` — and every request to `/health/ready` (any method: the route is registered as `GET`, which per net/http also serves `HEAD`, and the bucket deliberately does not gate on the verb) passes its own generous bucket (5 req/s, burst 10). An exhausted bucket is answered with `429 RATE_LIMITED` (counted in `corvoicer_http_requests_total{code="429"}` and logged with its `request_id`).
 
 The bucket key is the transport-level peer address by default. Proxy headers are never trusted from arbitrary peers: any client can forge `X-Forwarded-For`/`X-Real-IP` directly against the application, and trusting those headers there would let an attacker rotate to a fresh bucket per request. The one exception is `TRUSTED_PROXY_CIDRS` (set to `127.0.0.1/32,::1/128` in the systemd unit from section 11.3): when the transport-level peer is one of the listed proxy networks, the key is the `X-Real-IP` header instead — nginx overwrites `X-Real-IP` with the real client address on every proxied request, so a client cannot pre-forge the value that reaches the limiter. That guarantee is a property of the section 12.3 config: the `proxy_set_header X-Real-IP $remote_addr` (and the rest of the set) is defined at the server level, and nginx inherits these directives into a location only when that location defines none of its own — so every location that proxies (`location /`, `/health` and the static-assets regex location, which also matches `/api/v1/*.js`-style paths and therefore serves API traffic too) carries the overwritten header. This is why the headers live at the server level and why `/livekit` repeats the full set (it adds websocket headers, and a location defining any `proxy_set_header` inherits none — never add a partial set to a location). If you swap nginx for a different proxy, that proxy must likewise overwrite `X-Real-IP` on every path it forwards, or `TRUSTED_PROXY_CIDRS` must be dropped — otherwise the bucket key is forgeable. With it configured, every proxied client keeps its own bucket in this deployment; without it, all proxied clients share the proxy's address and the numbers above become aggregate limits for the whole deployment (the messages bucket would then cap the whole server's chat, not one user — do not omit the variable).
 
@@ -1647,6 +1688,8 @@ The bucket rates are compile-time constants (`server/internal/config/config.go`)
 
 ### 18.1. Create Backup Script
 
+Restrict access to the backup directory and archives. The database contains private session IDs, chat history and Cinema state.
+
 ```bash
 nano /usr/local/bin/backup-corvoicer.sh
 ```
@@ -1658,6 +1701,7 @@ Content:
 # Corvoicer backup script
 
 set -euo pipefail
+umask 077
 
 BACKUP_DIR=/var/backups/corvoicer
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
@@ -1712,6 +1756,19 @@ crontab -l
 
 ## 19. Application Update
 
+Before replacing the binary, identify which migrations the existing database has already applied. Run the query as the service user so SQLite can open its WAL and shared-memory files even after a clean shutdown. `mode=rw` requires an existing database, and `query_only` prevents SQL writes on this connection. If you changed `DATABASE_PATH`, substitute the actual path.
+
+```bash
+runuser -u corvoicer -- sqlite3 'file:/var/lib/corvoicer/corvoicer.db?mode=rw' \
+  'PRAGMA query_only=ON; SELECT version FROM schema_migrations ORDER BY version;'
+```
+
+1. Schedule maintenance and stop new admissions. Back up SQLite using the [backup script](#183-test-run) and check the archive before proceeding. Keep the backup private. It contains session credentials, messages and Cinema state.
+2. **If version 7 is absent**, complete the [legacy room and LiveKit drain](#chat-upgrade-and-smoke-test) before the new server starts. Old invitations and sessions will no longer work. With version 7 already recorded, subsequent migrations do not repeat this reset.
+3. Deploy the API and embedded SPA from the same revision. Run only one control server against this database. Reload open tabs after the restart. Avoid a binary-only rollback across identity or delegation changes.
+
+The [embedded migrations](server/cmd/server/migrations) run automatically at startup. Version 005 adds room names and modes, 006 stores Cinema state, 007 separates public identities from session credentials and adds chat state, 008 adds OBS delegation, and 009 assigns stable chat positions. Version 008 preserves rooms and reservations from 007 and defaults control to the owner. Version 009 preserves insertion order across edits and pagination.
+
 ### 19.1. Get Updates
 
 ```bash
@@ -1723,13 +1780,14 @@ git pull origin main
 
 ```bash
 cd /opt/corvoicer/web
-npm install
+npm ci
 npm run build
 ```
 
 ### 19.3. Copy Frontend
 
 ```bash
+mkdir -p /opt/corvoicer/server/cmd/server/dist
 rm -rf /opt/corvoicer/server/cmd/server/dist/*
 cp -r /opt/corvoicer/web/dist/* /opt/corvoicer/server/cmd/server/dist/
 ```
@@ -1747,7 +1805,7 @@ go build -o /opt/corvoicer/server-bin ./cmd/server/
 systemctl restart corvoicer
 ```
 
-Schema migrations embedded in the rebuilt binary are applied automatically during startup (`schema_migrations` records applied versions), so old databases are upgraded in place — back up the database first (section 18).
+On startup the server marks unfinished preparations for recovery. A slot stays blocked until the server can check and retire matching Ingress resources. The worker runs immediately and every ten seconds. Restore LiveKit API connectivity if the journal reports `broadcast stop still pending`. Never clear a reservation manually while its key may work.
 
 ### 19.6. Verify
 
@@ -1755,7 +1813,12 @@ Schema migrations embedded in the rebuilt binary are applied automatically durin
 systemctl status corvoicer
 journalctl -u corvoicer -n 50
 curl https://YOUR_DOMAIN/health
+curl http://127.0.0.1:8080/health/ready
+runuser -u corvoicer -- sqlite3 'file:/var/lib/corvoicer/corvoicer.db?mode=rw' \
+  'PRAGMA query_only=ON; SELECT version FROM schema_migrations ORDER BY version;'
 ```
+
+Expect versions 1 through 9. Repeat the [OBS](#165-check-whip-for-obs), [chat](#chat-upgrade-and-smoke-test) and [Cinema](#cinema-smoke-test) checks. Readiness checks SQLite and LiveKit room access. It does not test WHIP publishing.
 
 ---
 
@@ -1899,7 +1962,7 @@ Restart `livekit-ingress` and verify that a WHIP answer contains only IPv4 candi
 
 **Symptom:** the broadcaster cannot start a new stream — `409 STREAM_SLOT_OCCUPIED` — although OBS is closed; the room still reports an active stream.
 
-**Cause:** the stream slot is released by `stream/stop`, by the broadcaster leaving, or by the LiveKit `ingress_ended` webhook. If the webhook is not configured (or LiveKit cannot reach it), an OBS crash or network loss leaves the slot occupied until the room expires or the broadcaster leaves.
+**Cause** — The service holds the slot while awaiting Ingress deletion. Verify webhook delivery and the LiveKit control API. The service retries failed deletions on startup and every ten seconds. A missing `ingress_ended` can leave a disconnected source reserved until stop, revoke, exit, closure or expiry. Do not manually clear the slot while a key may still be usable.
 
 **Check:**
 
@@ -1921,16 +1984,23 @@ grep -A4 '^webhook:' /etc/livekit/config.yaml
 ```
 INVITE_TOKEN_SECRET is required
 INVITE_TOKEN_SECRET must be at least 32 bytes
-ADMIN_TOKEN is required
-ADMIN_TOKEN must be at least 8 characters
+ADMIN_TOKEN is required and must be at least 8 bytes
+configure only one of ADMIN_TOKEN and ADMIN_TOKENS
+ADMIN_TOKENS must be a non-empty JSON array
 invalid ROOM_DEFAULT_TTL "..."
 ```
 
 **Cause:** the server validates its configuration in `config.Load` and refuses to start on a missing/too-short secret or an unparsable duration.
 
-**Fix:** correct the `Environment=` lines in `/etc/systemd/system/corvoicer.service` (section 11.3): both secrets are mandatory, the invite secret needs ≥ 32 bytes and the admin token ≥ 8 characters, and `ROOM_DEFAULT_TTL` must be a Go duration such as `24h`. Then `systemctl daemon-reload && systemctl restart corvoicer`.
+**Fix.** Check the unit and any organizer environment file from [section 7.3](#73-generate-admin_token). Set a signing secret of at least 32 bytes and exactly one of `ADMIN_TOKEN` and `ADMIN_TOKENS`. Each creation key needs at least 8 bytes. Check the Go duration (e.g. `24h`), allowed origins and trusted proxy CIDRs. After editing the unit, run `systemctl daemon-reload && systemctl restart corvoicer`.
 
 ---
+
+## Upgrading chat and audio controls
+
+Follow the [database upgrade procedure](#19-application-update) and refresh all clients. The SPA sends live text on `corvoicer.chat.v2` and saves messages over REST. It accepts legacy LiveKit chat events as plain text only. Old clients cannot read history through the retired GET route. Check that listeners must opt in to speech again after a reload and that old messages are never spoken automatically.
+
+Test the microphone and speaker controls over HTTPS. The browser may restrict output devices. Speech uses an installed local voice and the system output. Confirm a matching voice and background playback on the actual device. No external speech service or credentials are required.
 
 ## Checklist
 

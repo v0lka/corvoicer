@@ -39,7 +39,6 @@ export default defineConfig(({ mode }) => {
           manualChunks: {
             react: ['react', 'react-dom', 'zustand'],
             livekit: ['livekit-client'],
-            emoji: ['@emoji-mart/react'],
             emojiData: ['@emoji-mart/data'],
           },
         },
