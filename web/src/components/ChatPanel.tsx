@@ -1,4 +1,4 @@
-import { Fragment, useRef, useLayoutEffect, useCallback } from 'react'
+import { Fragment, useRef, useLayoutEffect, useCallback, type ComponentProps } from 'react'
 
 import { usePeople } from './Team'
 import { Composer } from './Composer'
@@ -12,7 +12,7 @@ import { useChatStore, messageKey, type ChatEntry } from '../stores/chatStore'
 
 interface Props {
   controls?: ChatControls
-  onSend: (text: string, requested?: boolean) => void
+  onSend: ComponentProps<typeof Composer>['onSend']
   onRetry?: (msg: ChatEntry, which: 'storage' | 'delivery') => void
   retryHistory?: () => void
   disabled: boolean
@@ -70,6 +70,7 @@ export function ChatPanel({
   const stream = useListening((s) => s.mode === 'stream')
   const first = prompt && stream ? messages.find((m) => !m.deleted && !m.edited && m.incoming && m.requested) : null
   const persisted = useRef(false)
+  const wasVisible = useRef(visible)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<ScrollMetrics>({ scrollHeight: 0, scrollTop: 0, clientHeight: 0 })
   const listRef = useRef<ListState>({ count: 0, firstId: null })
@@ -98,7 +99,13 @@ export function ChatPanel({
   // only when the reader is already at (or near) the bottom edge.
   useLayoutEffect(() => {
     const el = messagesContainerRef.current
-    if (!el || !visible) return
+    if (!el) return
+    if (!visible) {
+      wasVisible.current = false
+      return
+    }
+    const revealed = !wasVisible.current
+    wasVisible.current = true
 
     const prevScroll = scrollRef.current
     const prevList = listRef.current
@@ -109,7 +116,13 @@ export function ChatPanel({
     const prevFirstStillPresent =
       prevList.firstId !== null && messages.some((m) => messageKey(m) === prevList.firstId)
 
-    if (
+    if (revealed && el.scrollTop === 0 && prevScroll.scrollTop > 0) {
+      // display:none resets the scroll offset while the panel is hidden. Restore
+      // the reader's position, or follow the latest message if they were at the
+      // bottom before the panel was hidden.
+      el.scrollTop =
+        distanceFromBottom <= NEAR_BOTTOM_PX ? el.scrollHeight : Math.min(prevScroll.scrollTop, el.scrollHeight)
+    } else if (
       (prevList.count === 0 && messages.length > 0) ||
       (firstId !== prevList.firstId && !persisted.current && messages.some((m) => !m.not_persisted))
     ) {

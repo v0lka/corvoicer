@@ -75,6 +75,35 @@ describe('useStreamActions startStream transitions', () => {
     expect(useStreamStore.getState().state).toBe('FAILED')
     expect(useStreamStore.getState().streamSessionId).toBeNull()
   })
+
+  it('applies a start result after a transient snapshot loss while rights are unknown', async () => {
+    let reply!: (result: typeof startStreamResult) => void
+    vi.mocked(api.startStream).mockReturnValue(
+      new Promise((resolve) => {
+        reply = resolve
+      })
+    )
+    const { result, rerender } = renderHook(
+      ({ version, known }) => useStreamActions(version, known),
+      { initialProps: { version: 5 as number | null, known: true } }
+    )
+    let started!: Promise<void>
+    act(() => {
+      started = result.current.startStream()
+    })
+    rerender({ version: null, known: false })
+    rerender({ version: 5, known: true })
+    await act(async () => {
+      reply(startStreamResult)
+      await started
+    })
+
+    expect(useStreamStore.getState()).toMatchObject({
+      state: 'AWAITING_STREAM',
+      streamSessionId: 'ss-1',
+      whipInfo: { whip_url: 'https://whip.example/1', whip_bearer_token: 'token-1' },
+    })
+  })
 })
 
 describe('useStreamActions stopStream transitions', () => {

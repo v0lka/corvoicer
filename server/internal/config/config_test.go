@@ -255,6 +255,12 @@ func TestConfigConstants(t *testing.T) {
 	if cfg.RateLimitMessagesBurst != 5 {
 		t.Errorf("RateLimitMessagesBurst = %d, want 5", cfg.RateLimitMessagesBurst)
 	}
+	if cfg.RateLimitChatPerSecond != 2 {
+		t.Errorf("RateLimitChatPerSecond = %v, want 2", cfg.RateLimitChatPerSecond)
+	}
+	if cfg.RateLimitChatBurst != 10 {
+		t.Errorf("RateLimitChatBurst = %d, want 10", cfg.RateLimitChatBurst)
+	}
 	if cfg.RateLimitReadinessPerSecond != 5 {
 		t.Errorf("RateLimitReadinessPerSecond = %v, want 5", cfg.RateLimitReadinessPerSecond)
 	}

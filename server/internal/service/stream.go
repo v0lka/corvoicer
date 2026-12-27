@@ -93,8 +93,14 @@ func (s *StreamService) StartWithVersion(ctx context.Context, roomID, participan
 	streamID := uuid.New().String()
 
 	// Atomically claim the slot. The conditional UPDATE guarantees a single
-	// winner when two starts race for the same room.
+	// winner when two starts race for the same room. A lost claim is
+	// classified so a stale version, a closed or expired room or a departed
+	// broadcaster surfaces the error the client can act on instead of a
+	// misleading "slot occupied".
 	if err := s.rooms.ClaimActiveStream(ctx, roomID, streamID, participantSessionID, room.BroadcastVersion); err != nil {
+		if errors.Is(err, domain.ErrStreamSlotOccupied) {
+			return nil, s.classifyClaimFailure(ctx, roomID, participantSessionID, room.BroadcastVersion)
+		}
 		return nil, err
 	}
 
@@ -107,16 +113,17 @@ func (s *StreamService) StartWithVersion(ctx context.Context, roomID, participan
 		defer cancel()
 		// A lost response can leave a created endpoint with no recorded ID.
 		if retireErr := s.ingress.RetireRoomIngress(cleanupCtx, roomID); retireErr != nil {
-			markCtx, done := detachedCleanupContext(ctx)
-			defer done()
-			if markErr := s.streams.SetState(markCtx, streamID, "recovering"); markErr != nil {
-				slog.Error("failed to queue interrupted preparation")
-			}
+			// The retirement is unconfirmed, so the slot stays claimed until
+			// the worker retries it.
+			slog.Error("failed to retire room ingress after ingress creation failure",
+				"room_id", roomID, "stream_id", streamID, "error", retireErr)
+			s.queueRecovery(ctx, roomID, streamID, participantSessionID, retireErr)
 			return nil, fmt.Errorf("create ingress: %w", err)
 		}
 		if clearErr := s.releasePreparation(cleanupCtx, roomID, streamID); clearErr != nil {
 			slog.Error("failed to release stream slot after ingress creation failure",
 				"room_id", roomID, "stream_id", streamID, "error", clearErr)
+			s.queueRecovery(ctx, roomID, streamID, participantSessionID, clearErr)
 		}
 		return nil, fmt.Errorf("create ingress: %w", err)
 	}
@@ -141,14 +148,22 @@ func (s *StreamService) StartWithVersion(ctx context.Context, roomID, participan
 			stream.State = "stopping"
 			persistCtx, done := detachedCleanupContext(ctx)
 			defer done()
-			if s.streams.Create(persistCtx, stream) != nil {
-				slog.Error("failed to record pending ingress retirement", "stream_id", streamID)
+			if createErr := s.streams.Create(persistCtx, stream); createErr != nil {
+				slog.Error("failed to record pending ingress retirement",
+					"room_id", roomID, "stream_id", streamID, "error", createErr, "delete_error", delErr)
+				// Nothing local records the pending retirement: hand the
+				// interrupted preparation to the worker instead.
+				s.queueRecovery(ctx, roomID, streamID, participantSessionID, createErr)
+			} else {
+				slog.Warn("pending ingress retirement recorded",
+					"room_id", roomID, "stream_id", streamID, "delete_error", delErr)
 			}
 			return nil, fmt.Errorf("create stream session: %w", err)
 		}
 		if clearErr := s.releasePreparation(cleanupCtx, roomID, streamID); clearErr != nil {
 			slog.Error("failed to release stream slot after stream session create failure",
 				"room_id", roomID, "stream_id", streamID, "error", clearErr)
+			s.queueRecovery(ctx, roomID, streamID, participantSessionID, clearErr)
 		}
 		return nil, fmt.Errorf("create stream session: %w", err)
 	}
@@ -162,8 +177,9 @@ func (s *StreamService) StartWithVersion(ctx context.Context, roomID, participan
 	if roomErr != nil || memberErr != nil || participant.LeftAt != nil || participant.Kicked || participant.RoomID != roomID ||
 		current.Status != "open" || !time.Now().Before(current.ExpiresAt) || current.BroadcastVersion != room.BroadcastVersion ||
 		!controlsOBS(current, participantSessionID) || current.ActiveStreamSessionID == nil || *current.ActiveStreamSessionID != streamID {
-		if s.EndActiveStream(ctx, stream) != nil {
-			slog.Warn("aborted broadcast cleanup pending")
+		if endErr := s.EndActiveStream(ctx, stream); endErr != nil {
+			slog.Warn("aborted broadcast cleanup pending",
+				"room_id", roomID, "stream_id", streamID, "error", endErr)
 		}
 		return nil, domain.ErrBroadcasterGone
 	}
@@ -260,8 +276,98 @@ func (s *StreamService) EndActiveStream(ctx context.Context, stream *domain.Stre
 }
 
 func (s *StreamService) releasePreparation(ctx context.Context, room, id string) error {
+	var errs []error
 	if err := s.streams.End(ctx, id); err != nil {
-		return fmt.Errorf("end preparation: %w", err)
+		errs = append(errs, fmt.Errorf("end preparation: %w", err))
 	}
-	return s.rooms.ClearActiveStream(ctx, room, id)
+	// Always attempt the slot release: a failed End must not leave the room
+	// stuck at 409 STREAM_SLOT_OCCUPIED.
+	if err := s.rooms.ClearActiveStream(ctx, room, id); err != nil {
+		errs = append(errs, fmt.Errorf("clear active stream: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+// classifyClaimFailure re-reads the room and participant after a lost claim
+// and maps the actual reason to the matching domain error. The claim's
+// conditional UPDATE fails for any of its conditions; returning
+// ErrStreamSlotOccupied for all of them would tell a client with stale rights
+// or a departed broadcaster to wait for an occupied slot instead of
+// refreshing rights or stopping.
+//
+// Room state and membership are checked before the broadcast version because
+// the broadcast_close and broadcast_exit triggers bump broadcast_version in
+// the same commit as a room close, an owner/delegate leave and a kick: a
+// version check first would mask every one of those races as a stale version
+// and make the closed, expired and departed outcomes unreachable.
+func (s *StreamService) classifyClaimFailure(ctx context.Context, roomID, participantSessionID string, version int64) error {
+	room, err := s.rooms.GetByID(ctx, roomID)
+	if err != nil {
+		return domain.ErrStreamSlotOccupied
+	}
+	if room.Status != "open" {
+		return domain.ErrRoomClosed
+	}
+	if time.Now().UTC().After(room.ExpiresAt) {
+		return domain.ErrRoomExpired
+	}
+	participant, err := s.participants.GetByID(ctx, participantSessionID)
+	if err != nil || participant.RoomID != roomID || participant.LeftAt != nil || participant.Kicked {
+		return domain.ErrNotOwner
+	}
+	if room.BroadcastVersion != version || !controlsOBS(room, participantSessionID) {
+		return domain.ErrBroadcastVersion
+	}
+	return domain.ErrStreamSlotOccupied
+}
+
+// queueRecovery makes an interrupted preparation visible to the retirement
+// worker. ClaimActiveStream commits the conditional slot claim and the
+// `provisioning` row in one transaction, so a claimed stream already has a
+// row and recovery only moves it to `recovering`. Creating the row is a
+// defensive fallback for a claim whose row is absent (a legacy claim recorded
+// before the slot and row were written together, or a row removed outside the
+// service), so the worker can still see the claim without a restart. A row
+// whose preparation already ended keeps its terminal state: PendingStops
+// selects it through the room's slot anyway, and resurrecting a finished
+// stream as `recovering` would misreport it.
+func (s *StreamService) queueRecovery(ctx context.Context, roomID, streamID, participantSessionID string, cause error) {
+	markCtx, done := detachedCleanupContext(ctx)
+	defer done()
+	row, rowErr := s.streams.GetByID(markCtx, streamID)
+	if rowErr == nil && row.EndedAt != nil {
+		slog.Warn("interrupted preparation already ended; left to the retirement worker",
+			"room_id", roomID, "stream_id", streamID, "cause", cause, "row", "ended")
+		return
+	}
+	if rowErr != nil && errors.Is(rowErr, domain.ErrStreamNotActive) {
+		createErr := s.streams.Create(markCtx, &domain.StreamSession{
+			StreamSessionID:      streamID,
+			RoomID:               roomID,
+			ParticipantSessionID: participantSessionID,
+			State:                "recovering",
+			StartedAt:            time.Now().UTC(),
+		})
+		if createErr != nil {
+			slog.Error("failed to queue interrupted preparation for recovery",
+				"room_id", roomID, "stream_id", streamID, "error", createErr, "cause", cause)
+			return
+		}
+		slog.Warn("interrupted preparation queued for recovery",
+			"room_id", roomID, "stream_id", streamID, "cause", cause, "row", "created")
+		return
+	}
+	if rowErr != nil {
+		// Unknown read result: marking is the only attempt left, and SetState
+		// is a no-op when the row is in fact absent.
+		slog.Warn("interrupted preparation row unreadable; marking it anyway",
+			"room_id", roomID, "stream_id", streamID, "error", rowErr, "cause", cause)
+	}
+	if markErr := s.streams.SetState(markCtx, streamID, "recovering"); markErr != nil {
+		slog.Error("failed to queue interrupted preparation for recovery",
+			"room_id", roomID, "stream_id", streamID, "error", markErr, "cause", cause)
+		return
+	}
+	slog.Warn("interrupted preparation queued for recovery",
+		"room_id", roomID, "stream_id", streamID, "cause", cause, "row", "marked")
 }

@@ -4,24 +4,43 @@ import { useRoomStore } from '../stores/roomStore'
 import { useStreamStore } from '../stores/streamStore'
 import { api } from '../services/api'
 
-export function useStreamActions(version: number | null) {
+// useStreamActions drives the local OBS controls from the delegation grant.
+// `version` is the broadcast version this participant may use (null when they
+// may not broadcast). `rightsKnown` separates a definitive revocation (a
+// snapshot exists and says the participant cannot broadcast) from a missing
+// snapshot: only a definitive revocation invalidates an in-flight start, while
+// a temporarily missing snapshot keeps the last working grant until the same
+// version returns.
+export function useStreamActions(version: number | null, rightsKnown = true) {
   const roomId = useRoomStore((s) => s.roomId)
   const participantId = useRoomStore((s) => s.participantId)
   const allowed = version !== null
-  const grant = useRef(version)
+  const identity = `${roomId ?? ''}:${participantId ?? ''}`
+  // Track the broadcast grant by identity and version. A transient `null`
+  // (a missing snapshot, decided by rightsKnown) keeps the last working grant
+  // so an in-flight start still applies when the same version returns; a real
+  // revocation or a change of version or identity bumps the generation so a
+  // stale result is discarded.
+  const grant = useRef<{ identity: string; version: number } | null>(null)
   const generation = useRef(0)
   useLayoutEffect(() => {
-    grant.current = version
-    generation.current++
-    return () => {
+    const previous = grant.current
+    const changedIdentity = previous !== null && previous.identity !== identity
+    if (version !== null) {
+      if (changedIdentity || !previous || previous.version !== version) generation.current++
+      grant.current = { identity, version }
+      return
+    }
+    if (changedIdentity || rightsKnown) {
+      generation.current++
       grant.current = null
     }
-  }, [version])
+  }, [identity, version, rightsKnown])
   useEffect(() => {
     const stream = useStreamStore.getState()
-    if (!allowed && (stream.state === 'PROVISIONING' || stream.state === 'STOPPING'))
+    if (!allowed && rightsKnown && (stream.state === 'PROVISIONING' || stream.state === 'STOPPING'))
       stream.setState(stream.sourceSince ? 'LIVE' : stream.streamSessionId ? 'AWAITING_STREAM' : 'IDLE')
-  }, [allowed])
+  }, [allowed, rightsKnown])
   const state = useStreamStore((s) => s.state)
   const current = useCallback(
     () => useRoomStore.getState().participantId === participantId && useRoomStore.getState().roomId === roomId,
@@ -35,7 +54,8 @@ export function useStreamActions(version: number | null) {
       !participantId ||
       !current() ||
       version === null ||
-      grant.current !== version ||
+      grant.current?.identity !== identity ||
+      grant.current?.version !== version ||
       stream.streamSessionId ||
       !['IDLE', 'FAILED'].includes(stream.state)
     )
@@ -44,19 +64,30 @@ export function useStreamActions(version: number | null) {
     stream.setState('PROVISIONING')
     try {
       const result = await api.startStream(roomId, participantId, version)
-      if (!current() || started !== generation.current || grant.current !== version) return
+      if (
+        !current() ||
+        started !== generation.current ||
+        grant.current?.identity !== identity ||
+        grant.current?.version !== version
+      )
+        return
       stream.setStreamStartInfo(result.stream_session_id, {
         whip_url: result.whip_url,
         whip_bearer_token: result.whip_bearer_token,
       })
       stream.setState(useStreamStore.getState().sourceSince ? 'LIVE' : 'AWAITING_STREAM')
     } catch {
-      if (current() && started === generation.current && grant.current === version) {
+      if (
+        current() &&
+        started === generation.current &&
+        grant.current?.identity === identity &&
+        grant.current?.version === version
+      ) {
         stream.setError('start')
         stream.setState('FAILED')
       }
     }
-  }, [roomId, participantId, current, version])
+  }, [roomId, participantId, current, version, identity])
 
   const stopStream = useCallback(async () => {
     const stream = useStreamStore.getState()
@@ -66,7 +97,8 @@ export function useStreamActions(version: number | null) {
       !participantId ||
       !current() ||
       version === null ||
-      grant.current !== version ||
+      grant.current?.identity !== identity ||
+      grant.current?.version !== version ||
       !id ||
       stream.state === 'STOPPING'
     )
@@ -82,7 +114,7 @@ export function useStreamActions(version: number | null) {
       stream.setState(source ? 'LIVE' : stream.sourceSince ? 'FAILED' : stream.state)
       stream.setError('stop')
     }
-  }, [roomId, participantId, current, version])
+  }, [roomId, participantId, current, version, identity])
 
   const checkStream = useCallback(async () => {
     const snapshot = useStreamStore.getState()

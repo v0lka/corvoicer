@@ -40,7 +40,10 @@ const slot: StartStreamResult = {
 
 function useControls() {
   const access = useDelegation()
-  const controls = useStreamActions(access.view?.can_broadcast ? access.view.version : null)
+  const controls = useStreamActions(
+    access.view?.can_broadcast ? access.view.version : null,
+    access.view !== undefined
+  )
   return { ...access, ...controls }
 }
 beforeEach(() => {
@@ -80,15 +83,16 @@ it('only enables OBS after acceptance and drops its data on offline revocation w
     useStreamStore.setState({ sourceSince: 45, state: 'LIVE' })
     useRoomStore.setState({ reconnecting: true })
   })
-  expect(result.current.view).toBeUndefined()
+  // A reconnect does not revoke the working grant: the snapshot survives.
+  expect(result.current.view).toEqual(broadcaster)
   expect(result.current.wasAssigned).toBe(true)
-  await act(() => result.current.stopStream())
-  expect(api.stopStream).not.toHaveBeenCalled()
   vi.mocked(api.delegation).mockResolvedValue(guest)
   await act(async () => {
     useRoomStore.setState({ reconnecting: false })
   })
   expect(result.current.view).toEqual(guest)
+  await act(() => result.current.stopStream())
+  expect(api.stopStream).not.toHaveBeenCalled()
   expect(loadSessionFromStorage()?.whipInfo).toBeNull()
   expect(useStreamStore.getState()).toMatchObject({
     state: 'LIVE',
@@ -96,6 +100,20 @@ it('only enables OBS after acceptance and drops its data on offline revocation w
     streamSessionId: null,
     whipInfo: null,
   })
+})
+it('keeps the last known rights when a poll fails instead of blocking control', async () => {
+  vi.mocked(api.delegation)
+    .mockResolvedValueOnce(broadcaster)
+    .mockRejectedValueOnce(new Error('network'))
+  const { result } = renderHook(useControls)
+  await waitFor(() => expect(result.current.view).toEqual(broadcaster))
+  await act(async () => {
+    result.current.change('sync')
+  })
+  expect(result.current.failed).toBe(true)
+  expect(result.current.view).toEqual(broadcaster)
+  await act(() => result.current.startStream())
+  expect(api.startStream).toHaveBeenCalledWith('room', 'participant', 3)
 })
 it('rejects a late WHIP response after a permission change', async () => {
   let reply!: (s: StartStreamResult) => void

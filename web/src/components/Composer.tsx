@@ -63,19 +63,28 @@ export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }:
   useLayoutEffect(() => {
     if (reply?.message_id) field.current?.focus()
   }, [reply?.message_id])
-  function send(marked: boolean) {
-    if (!canSend || (marked && !canSpeak)) return
+  // Shared by the composer and the quick phrases so both send the pending
+  // reply/mention references, stop the typing indicator and clear the
+  // reply/mention state the same way.
+  function submit(text: string, marked: boolean) {
+    const trimmed = text.trim()
+    if (disabled || !trimmed || lengthOf(text) > chatLimit || (marked && (muted || !speakable(text)))) return false
     if (reply || mention)
-      onSend(input.trim(), marked, {
+      onSend(trimmed, marked, {
         reply_to: reply?.message_id,
         quote: reply ? visibleText(reply.text) : undefined,
         mention_id: mention || undefined,
       })
-    else onSend(input.trim(), marked)
+    else onSend(trimmed, marked)
     onTyping?.(false)
     useChatStore.setState({ reply: null })
     setMention('')
     setSelecting(false)
+    return true
+  }
+  function send(marked: boolean) {
+    if (!canSend || (marked && !canSpeak)) return
+    if (!submit(input, marked)) return
     setInput('')
     field.current?.focus()
   }
@@ -111,7 +120,7 @@ export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }:
                 key={i}
                 className="btn max-w-full truncate"
                 disabled={disabled || !value || lengthOf(value) > chatLimit}
-                onClick={() => onSend(value, !muted && speakable(value))}
+                onClick={() => submit(value, !muted && speakable(value))}
               >
                 {visibleText(value).trim() || t('Phrase', 'Фраза') + ' ' + (i + 1)}
               </button>
@@ -327,7 +336,7 @@ export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }:
                   className="btn"
                   disabled={disabled || !text.trim() || lengthOf(text) > chatLimit}
                   onClick={() => {
-                    onSend(text.trim(), marked)
+                    submit(text, marked)
                     setPanel(null)
                   }}
                 >

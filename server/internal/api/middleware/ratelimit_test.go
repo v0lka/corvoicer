@@ -11,10 +11,11 @@ import (
 
 // rateLimitTestLimits mirrors the production constants from
 // internal/config: general 10 rps / burst 20, messages 1 rps / burst 5,
-// readiness 5 rps / burst 10.
+// chat 2 rps / burst 10, readiness 5 rps / burst 10.
 var rateLimitTestLimits = RateLimits{
 	General:   BucketLimits{RefillPerSecond: 10, Burst: 20},
 	Messages:  BucketLimits{RefillPerSecond: 1, Burst: 5},
+	Chat:      BucketLimits{RefillPerSecond: 2, Burst: 10},
 	Readiness: BucketLimits{RefillPerSecond: 5, Burst: 10},
 }
 
@@ -241,6 +242,35 @@ func TestRateLimitMessagesStrictBucket(t *testing.T) {
 	}
 }
 
+func TestRateLimitChatBucket(t *testing.T) {
+	rl, _ := newTestRateLimiter(t)
+	h := newRateLimitedHandler(rl)
+	addr := "192.0.2.1:1000"
+	chatPath := "/api/v1/rooms/room-1/chat"
+
+	for i := 0; i < 10; i++ {
+		rec := doRateLimitedRequest(h, http.MethodPost, chatPath, addr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("chat POST %d within burst: status = %d", i+1, rec.Code)
+		}
+	}
+	rec := doRateLimitedRequest(h, http.MethodPost, chatPath, addr)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th chat POST: status = %d, want %d (chat bucket)", rec.Code, http.StatusTooManyRequests)
+	}
+
+	// The chat bucket is independent of the messages bucket: a drained chat
+	// bucket leaves the stricter message-endpoint bucket untouched.
+	if rec := doRateLimitedRequest(h, http.MethodPost, "/api/v1/rooms/room-1/messages", addr); rec.Code != http.StatusOK {
+		t.Fatalf("POST .../messages after chat exhaustion: status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	// Only POST consumes the chat bucket: a chat sync GET stays on the
+	// general bucket.
+	if rec := doRateLimitedRequest(h, http.MethodGet, chatPath, addr); rec.Code != http.StatusOK {
+		t.Fatalf("GET .../chat after chat exhaustion: status = %d, want %d", rec.Code, http.StatusOK)
+	}
+}
+
 func TestRateLimitReadinessBucketBurstThen429(t *testing.T) {
 	rl, _ := newTestRateLimiter(t)
 	h := newRateLimitedHandler(rl)
@@ -462,6 +492,26 @@ func TestIsMessagePost(t *testing.T) {
 	for _, c := range cases {
 		if got := isMessagePost(c.path, c.method); got != c.want {
 			t.Errorf("isMessagePost(%q, %q) = %v, want %v", c.path, c.method, got, c.want)
+		}
+	}
+}
+
+func TestIsChatPost(t *testing.T) {
+	cases := []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		{http.MethodPost, "/api/v1/rooms/room-1/chat", true},
+		{http.MethodGet, "/api/v1/rooms/room-1/chat", false},
+		{http.MethodPost, "/api/v1/rooms/room-1/messages", false},
+		{http.MethodPost, "/api/v1/rooms/room-1/stream/start", false},
+		{http.MethodPost, "/api/v1/chat", false},
+		{http.MethodPost, "/chat", false},
+	}
+	for _, c := range cases {
+		if got := isChatPost(c.path, c.method); got != c.want {
+			t.Errorf("isChatPost(%q, %q) = %v, want %v", c.path, c.method, got, c.want)
 		}
 	}
 }

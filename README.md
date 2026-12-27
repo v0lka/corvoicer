@@ -233,7 +233,7 @@ The JSON API uses `snake_case` keys and an error envelope of `{"error":{"code":"
 
 Rate limits apply per client IP. An exhausted bucket returns `429 RATE_LIMITED`. For trusted proxies configured through `TRUSTED_PROXY_CIDRS` the server uses the proxy's overwritten `X-Real-IP`, otherwise it uses the peer address.
 
-- API routes under `/api/v1/` allow 10 requests/s with a burst of 20. Posting to `/messages` must also fit a second bucket of 1 request/s with a burst of 5.
+- API routes under `/api/v1/` allow 10 requests/s with a burst of 20. Posting to `/messages` must also fit a second bucket of 1 request/s with a burst of 5, and posting to `/chat` must also fit a chat bucket of 2 requests/s with a burst of 10.
 - `/health/ready` has a separate limit of 5 requests/s with a burst of 10 across all methods.
 - `/health`, `/metrics` and the LiveKit webhook are exempt. The webhook caps its body at 256 KiB before signature verification.
 

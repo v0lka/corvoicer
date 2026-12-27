@@ -39,11 +39,13 @@ const (
 	// so a client cannot pre-forge the value that reaches the limiter.
 	realIPHeader = "X-Real-IP"
 
-	// roomsPrefix and messagesSuffix detect the chat-post endpoint that
-	// carries the stricter messages bucket:
-	// POST /api/v1/rooms/{room_id}/messages.
+	// roomsPrefix, messagesSuffix and chatSuffix detect the two chat write
+	// endpoints that carry stricter buckets: POST /api/v1/rooms/{room_id}/messages
+	// (the messages bucket) and POST /api/v1/rooms/{room_id}/chat (the chat
+	// bucket).
 	roomsPrefix    = "/api/v1/rooms/"
 	messagesSuffix = "/messages"
+	chatSuffix     = "/chat"
 
 	// rateLimitSweepInterval is how often the background sweeper removes
 	// idle buckets.
@@ -76,6 +78,13 @@ type RateLimits struct {
 	// Messages additionally limits POST /api/v1/rooms/{room_id}/messages:
 	// such a request must pass both buckets.
 	Messages BucketLimits
+	// Chat additionally limits POST /api/v1/rooms/{room_id}/chat: every
+	// chat command — history sync as well as edits, deletions, reactions
+	// and pins — must pass both the general and this chat bucket. It is
+	// more generous than Messages because the same path carries the sync
+	// poll, but it still bounds how fast one participant can drive
+	// room-scoped writes on the single SQLite connection.
+	Chat BucketLimits
 	// Readiness limits every request to /health/ready — GET and HEAD
 	// both reach the readiness handler, and every other verb still hits
 	// the bucket before the mux answers 405 — the only limited path
@@ -121,6 +130,7 @@ func (l BucketLimits) refillTime() time.Duration {
 type clientBuckets struct {
 	general   bucket
 	messages  bucket
+	chat      bucket
 	readiness bucket
 	lastSeen  time.Time
 }
@@ -167,7 +177,7 @@ func NewRateLimiter(limits RateLimits, clock Clock) *RateLimiter {
 		// A bucket idle for Burst/RefillPerSecond seconds has refilled to
 		// capacity, so removing it then is behavior-neutral. Keep the
 		// entry while any of its buckets could still be refilling.
-		idleTTL: max(limits.General.refillTime(), limits.Messages.refillTime(), limits.Readiness.refillTime()),
+		idleTTL: max(limits.General.refillTime(), limits.Messages.refillTime(), limits.Chat.refillTime(), limits.Readiness.refillTime()),
 		stopCh:  make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -178,8 +188,9 @@ func NewRateLimiter(limits RateLimits, clock Clock) *RateLimiter {
 // Middleware returns the rate-limiting middleware. Requests to paths under
 // /api/v1/ — except the LiveKit webhook — must pass the per-client general
 // bucket; POST /api/v1/rooms/{room_id}/messages must additionally pass the
-// stricter messages bucket; every request to /health/ready, whatever its
-// method, must pass its own generous readiness bucket. Everything else
+// stricter messages bucket and POST /api/v1/rooms/{room_id}/chat must
+// additionally pass the chat bucket; every request to /health/ready, whatever
+// its method, must pass its own generous readiness bucket. Everything else
 // (/health, /metrics, the SPA) is unlimited. Rejected requests are
 // answered with 429 RATE_LIMITED.
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
@@ -214,6 +225,7 @@ func (rl *RateLimiter) limited(r *http.Request) bool {
 	now := rl.clock.Now()
 	key := rl.clientKey(r)
 	strict := isMessagePost(path, r.Method)
+	chat := isChatPost(path, r.Method)
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -222,6 +234,7 @@ func (rl *RateLimiter) limited(r *http.Request) bool {
 		cb = &clientBuckets{
 			general:   bucket{tokens: rl.limits.General.Burst, last: now},
 			messages:  bucket{tokens: rl.limits.Messages.Burst, last: now},
+			chat:      bucket{tokens: rl.limits.Chat.Burst, last: now},
 			readiness: bucket{tokens: rl.limits.Readiness.Burst, last: now},
 		}
 		rl.clients[key] = cb
@@ -230,6 +243,7 @@ func (rl *RateLimiter) limited(r *http.Request) bool {
 
 	cb.general.refill(now, rl.limits.General)
 	cb.messages.refill(now, rl.limits.Messages)
+	cb.chat.refill(now, rl.limits.Chat)
 	cb.readiness.refill(now, rl.limits.Readiness)
 
 	if readiness {
@@ -242,14 +256,17 @@ func (rl *RateLimiter) limited(r *http.Request) bool {
 		return false
 	}
 
-	// Check both buckets first and consume only when both pass, so a
-	// request rejected by one bucket does not drain the other.
-	if cb.general.tokens < 1 || (strict && cb.messages.tokens < 1) {
+	// Check every applicable bucket first and consume only when all pass,
+	// so a request rejected by one bucket does not drain the others.
+	if cb.general.tokens < 1 || (strict && cb.messages.tokens < 1) || (chat && cb.chat.tokens < 1) {
 		return true
 	}
 	cb.general.tokens--
 	if strict {
 		cb.messages.tokens--
+	}
+	if chat {
+		cb.chat.tokens--
 	}
 	return false
 }
@@ -261,6 +278,15 @@ func isMessagePost(path, method string) bool {
 	return method == http.MethodPost &&
 		strings.HasPrefix(path, roomsPrefix) &&
 		strings.HasSuffix(path, messagesSuffix)
+}
+
+// isChatPost reports whether the request targets the chat command endpoint
+// that carries the chat bucket: POST plus the
+// /api/v1/rooms/{room_id}/chat path shape.
+func isChatPost(path, method string) bool {
+	return method == http.MethodPost &&
+		strings.HasPrefix(path, roomsPrefix) &&
+		strings.HasSuffix(path, chatSuffix)
 }
 
 // clientIP extracts the host part of the transport-level peer address.

@@ -231,6 +231,38 @@ describe('ChatPanel autoscroll', () => {
   })
 })
 
+describe('ChatPanel visibility', () => {
+  it('restores the reading position after the panel is shown again (display:none resets scrollTop)', () => {
+    seed([msg('m2'), msg('m1')], false)
+    const panel = renderPanel()
+    const el = scrollContainer()
+    mockGeometry(el, { scrollHeight: 500, clientHeight: 200 })
+    el.scrollTop = 120
+    fireEvent.scroll(el)
+
+    panel.rerender(<ChatPanel onSend={vi.fn()} disabled={false} visible={false} />)
+    el.scrollTop = 0 // a hidden (display:none) subtree loses its scroll offset
+    panel.rerender(<ChatPanel onSend={vi.fn()} disabled={false} visible />)
+
+    expect(el.scrollTop).toBe(120)
+  })
+
+  it('follows the latest message on reveal when the reader was at the bottom', () => {
+    seed([msg('m2'), msg('m1')], false)
+    const panel = renderPanel()
+    const el = scrollContainer()
+    mockGeometry(el, { scrollHeight: 500, clientHeight: 200 })
+    el.scrollTop = 300
+    fireEvent.scroll(el)
+
+    panel.rerender(<ChatPanel onSend={vi.fn()} disabled={false} visible={false} />)
+    el.scrollTop = 0
+    panel.rerender(<ChatPanel onSend={vi.fn()} disabled={false} visible />)
+
+    expect(el.scrollTop).toBe(500)
+  })
+})
+
 it('counts live rows once, preserves reading position and clears only at the visible end', () => {
   const store = useChatStore.getState()
   seed([msg('old')])

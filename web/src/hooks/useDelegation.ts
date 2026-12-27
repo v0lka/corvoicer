@@ -63,8 +63,12 @@ export function useDelegation(): Access {
   const [busy, setBusy] = useState(false)
   const request = useRef<(action: Action, version?: number, target?: string) => void>()
   const mutedGrant = useRef<{ session: string; version: number }>()
+  // A snapshot belongs to one room/participant session: drop it only when the
+  // identity changes, never on a failed poll or a transient reconnect.
   useEffect(() => {
     setSnapshot(undefined)
+  }, [roomId, participantId])
+  useEffect(() => {
     setFailed(false)
     setBusy(false)
     if (!connected || !roomId || !participantId) return
@@ -108,7 +112,6 @@ export function useDelegation(): Access {
       } catch {
         if (controller !== active) return
         failures++
-        setSnapshot(undefined)
         setFailed(true)
       } finally {
         clearTimeout(timeout)
@@ -133,7 +136,7 @@ export function useDelegation(): Access {
       window.removeEventListener('focus', refresh)
     }
   }, [connected, roomId, participantId])
-  const view = connected && snapshot?.session === participantId ? snapshot.view : undefined
+  const view = snapshot?.session === participantId ? snapshot.view : undefined
   return {
     view,
     wasAssigned: assignedSession === participantId,

@@ -70,7 +70,7 @@ POST /api/v1/rooms/{id}/stream/start {participant_session_id, version?}
   ├─ StreamService.StartWithVersion: verify current authority and version (mandatory for a delegate)
   ├─ require open room (410 ROOM_UNAVAILABLE) and valid lifetime (410 ROOM_EXPIRED)
   ├─ fast pre-check: room.active_stream_session_id == NULL (else 409 STREAM_SLOT_OCCUPIED)
-  ├─ ClaimActiveStream: insert provisioning row atomically with conditional UPDATE for a free slot, current authority, version and active membership
+  ├─ ClaimActiveStream: insert provisioning row atomically with conditional UPDATE for a free slot, current authority, version and active membership; a lost claim is classified by re-reading the room and participant (closed or expired → 410, departed, kicked or foreign → 403 NOT_OWNER, stale version or lost control → 409 BROADCAST_CHANGED, else 409 STREAM_SLOT_OCCUPIED)
   ├─ CreateWHIPIngress -> ingress_id, key, URL, identity "stream:<room_id>"
   │   failure -> reconcile matching room ingress before release, queue recovering on uncertainty
   ├─ finalize provisioning as starting with the Ingress ID

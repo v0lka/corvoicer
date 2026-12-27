@@ -1,4 +1,4 @@
-import { useContext, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 
 import { DelegationContext } from '../hooks/useDelegation'
 import { useText } from '../stores/preferences'
@@ -10,8 +10,15 @@ import { usePeople } from './Team'
 export function OfferBroadcast({ id, name }: { id: string; name: string }) {
   const t = useText()
   const { view, busy, change } = useContext(DelegationContext)
-  const [confirm, setConfirm] = useState<number>()
-  if (view?.state !== 'owner' || !view.can_broadcast) return null
+  // Confirmation is keyed to the target member, not to broadcast_version: an
+  // unrelated version bump must not close the dialog, while leaving the owner
+  // state does.
+  const offerable = view?.state === 'owner' && !!view.can_broadcast
+  const [confirm, setConfirm] = useState(false)
+  useEffect(() => {
+    if (!offerable) setConfirm(false)
+  }, [offerable])
+  if (!view || view.state !== 'owner' || !view.can_broadcast) return null
   return (
     <>
       <IconButton
@@ -21,12 +28,12 @@ export function OfferBroadcast({ id, name }: { id: string; name: string }) {
         label={t('Offer broadcast to ', 'Передать эфир · ') + name}
         hint={view.occupied ? t('Stop the broadcast first', 'Сначала остановите эфир') : undefined}
         aria-haspopup="dialog"
-        onClick={() => setConfirm(view.version)}
+        onClick={() => setConfirm(true)}
       />
-      {confirm === view.version && !view.occupied && (
+      {confirm && !view.occupied && (
         <Dialog
           title={t('Offer broadcast to ', 'Передать эфир · ') + name + '?'}
-          close={() => setConfirm(undefined)}
+          close={() => setConfirm(false)}
         >
           <p>
             {t(
@@ -37,7 +44,7 @@ export function OfferBroadcast({ id, name }: { id: string; name: string }) {
           <button
             className="primary"
             onClick={() => {
-              setConfirm(undefined)
+              setConfirm(false)
               change('offer', id)
             }}
           >
@@ -54,7 +61,13 @@ export function Delegation() {
   const { view, busy, failed, change } = useContext(DelegationContext)
   const owner = useRoomStore((s) => s.role === 'owner')
   const people = usePeople()
-  const [confirm, setConfirm] = useState<number>()
+  const [confirm, setConfirm] = useState(false)
+  // Keep the confirmation across an unrelated broadcast_version bump; close it
+  // only when the assignment itself (state or target) changes.
+  const assignment = `${view?.state ?? ''}:${view?.target_id ?? ''}`
+  useEffect(() => {
+    setConfirm(false)
+  }, [assignment])
   if (!view)
     return (
       <span className="hint" role="status">
@@ -95,6 +108,14 @@ export function Delegation() {
       <span className="min-w-0 break-words text-mocha-subtext1" role="status">
         {label}
       </span>
+      {failed && (
+        <span className="hint" role="status">
+          {t('Showing the last verified rights.', 'Показаны последние подтверждённые права.')}{' '}
+          <button className="btn" onClick={() => change('sync')}>
+            {t('Retry', 'Повторить')}
+          </button>
+        </span>
+      )}
       {pending && view.selected && (
         <>
           <p className="hint">
@@ -116,14 +137,14 @@ export function Delegation() {
           <button
             className="btn"
             disabled={busy}
-            onClick={() => (pending ? change('revoke') : setConfirm(view.version))}
+            onClick={() => (pending ? change('revoke') : setConfirm(true))}
           >
             {pending ? t('Cancel offer', 'Отменить предложение') : t('Revoke access', 'Отозвать право')}
           </button>
-          {!pending && confirm === view.version && (
+          {!pending && confirm && (
             <Dialog
               title={t('Revoke access · ', 'Отозвать право · ') + name + '?'}
-              close={() => setConfirm(undefined)}
+              close={() => setConfirm(false)}
             >
               <p>
                 {t(
@@ -134,7 +155,7 @@ export function Delegation() {
               <button
                 className="danger"
                 onClick={() => {
-                  setConfirm(undefined)
+                  setConfirm(false)
                   change('revoke')
                 }}
               >

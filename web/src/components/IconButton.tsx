@@ -124,6 +124,12 @@ export function IconButton({
   badge,
   shortcut,
   onClick,
+  onFocus,
+  onBlur,
+  onMouseEnter,
+  onMouseLeave,
+  onPointerEnter,
+  onPointerLeave,
   className = '',
   ...props
 }: Props) {
@@ -185,12 +191,30 @@ export function IconButton({
         aria-label={label}
         aria-keyshortcuts={keyName || undefined}
         className={'icon-button ' + (badge ? 'has-badge ' : '') + className}
-        onPointerEnter={props.disabled ? () => show(true) : undefined}
-        onPointerLeave={props.disabled ? () => show(false) : undefined}
-        onMouseEnter={() => show(true)}
-        onMouseLeave={() => show(false)}
-        onFocus={() => show(true)}
-        onBlur={() => show(false)}
+        onPointerEnter={(event) => {
+          if (props.disabled) show(true)
+          onPointerEnter?.(event)
+        }}
+        onPointerLeave={(event) => {
+          if (props.disabled) show(false)
+          onPointerLeave?.(event)
+        }}
+        onMouseEnter={(event) => {
+          show(true)
+          onMouseEnter?.(event)
+        }}
+        onMouseLeave={(event) => {
+          show(false)
+          onMouseLeave?.(event)
+        }}
+        onFocus={(event) => {
+          show(true)
+          onFocus?.(event)
+        }}
+        onBlur={(event) => {
+          show(false)
+          onBlur?.(event)
+        }}
         onClick={(event) => {
           show(false)
           onClick?.(event)

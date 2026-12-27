@@ -207,6 +207,270 @@ func TestStartStreamIngressFailureReleasesSlot(t *testing.T) {
 	if len(ingress.created) != 1 {
 		t.Fatalf("want one ingress attempt, got %d", len(ingress.created))
 	}
+	// A lost response can leave an endpoint behind, so the room's ingress is
+	// retired before the claim is released.
+	if len(ingress.retired) != 1 || ingress.retired[0] != "room-a" {
+		t.Fatalf("want one room ingress retirement attempt, got %v", ingress.retired)
+	}
+}
+
+// TestStartStreamIngressFailureRetainsSlotWhenIngressRetirementFails pins the
+// retirement-failure branch: RetireRoomIngress fails in production on a
+// ListIngress or DeleteIngress error or an incomplete record, and an
+// unconfirmed retirement must keep the slot claimed for the worker instead of
+// releasing a slot whose ingress may still exist, while the interrupted
+// preparation is queued as `recovering`.
+func TestStartStreamIngressFailureRetainsSlotWhenIngressRetirementFails(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	streams := &stubStreamRepo{}
+	var events []string
+	rooms := &stubRoomRepo{
+		rooms:        map[string]*domain.Room{"room-a": room},
+		claimStreams: streams,
+		events:       &events,
+	}
+	ingress := &stubIngress{
+		createErr: errors.New("livekit unavailable"),
+		retireErr: errors.New("list ingress: unavailable"),
+		events:    &events,
+	}
+	svc := NewStreamService(rooms, activeParticipantRepo("room-a", "owner-1"), streams, ingress, "")
+
+	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); err == nil {
+		t.Fatal("StartStream must fail when ingress creation fails")
+	}
+	if len(ingress.retired) != 1 || ingress.retired[0] != "room-a" {
+		t.Fatalf("want one room ingress retirement attempt, got %v", ingress.retired)
+	}
+	if len(streams.created) != 1 {
+		t.Fatalf("want only the claim row, got %v", streams.created)
+	}
+	if room.ActiveStreamSessionID == nil || *room.ActiveStreamSessionID != streams.created[0].StreamSessionID {
+		t.Fatal("an unconfirmed ingress retirement must keep the slot claimed for the worker")
+	}
+	for _, event := range events {
+		if event == "clear_active_stream" {
+			t.Fatalf("the slot must not be released while the ingress may still exist, events = %v", events)
+		}
+	}
+	if streams.created[0].State != "recovering" {
+		t.Fatalf("claim row must be queued as recovering, got %q", streams.created[0].State)
+	}
+}
+
+// TestStartStreamIngressFailureReleasesSlotWhenEndFails guards the
+// compensation path: a failed streams.End must still release the slot instead
+// of leaving the room stuck at 409 STREAM_SLOT_OCCUPIED, and the interrupted
+// preparation must end up visible to the retirement worker as `recovering`.
+func TestStartStreamIngressFailureReleasesSlotWhenEndFails(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	streams := &stubStreamRepo{endErr: errors.New("database is locked")}
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}, claimStreams: streams}
+	ingress := &stubIngress{createErr: errors.New("livekit unavailable")}
+	svc := NewStreamService(rooms, activeParticipantRepo("room-a", "owner-1"), streams, ingress, "")
+
+	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); err == nil {
+		t.Fatal("StartStream must fail when ingress creation fails")
+	}
+	if room.ActiveStreamSessionID != nil {
+		t.Fatalf("a failed End must not keep the slot claimed, got %q", *room.ActiveStreamSessionID)
+	}
+	if len(streams.ended) != 1 {
+		t.Fatalf("releasePreparation must attempt End, got %v", streams.ended)
+	}
+	// The claim recorded its `provisioning` row atomically, so recovery marks
+	// that row `recovering` instead of creating a second one.
+	if len(streams.created) != 1 {
+		t.Fatalf("want only the claim row, got %v", streams.created)
+	}
+	if streams.created[0].State != "recovering" {
+		t.Fatalf("claim row must be marked recovering, got %q", streams.created[0].State)
+	}
+}
+
+// TestStartStreamRecordsRecoveryRowForLegacyClaimWithoutRow guards the
+// defensive branch of queueRecovery: a claim recorded without a row (a legacy
+// claim, or a row removed outside the service) still becomes visible to the
+// retirement worker. A claim taken through the real repository always records
+// its `provisioning` row in the same transaction.
+func TestStartStreamRecordsRecoveryRowForLegacyClaimWithoutRow(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	// claimStreams is nil on purpose: the claim takes the slot but records no
+	// row, reproducing the legacy state this fallback exists for.
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
+	streams := &stubStreamRepo{endErr: errors.New("database is locked")}
+	ingress := &stubIngress{createErr: errors.New("livekit unavailable")}
+	svc := NewStreamService(rooms, activeParticipantRepo("room-a", "owner-1"), streams, ingress, "")
+
+	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); err == nil {
+		t.Fatal("StartStream must fail when ingress creation fails")
+	}
+	if len(streams.created) != 1 || streams.created[0].State != "recovering" {
+		t.Fatalf("recovery must record a recovering row for a row-less claim, got %v", streams.created)
+	}
+}
+
+// TestStartStreamLeavesEndedRowForRecoveryWhenSlotReleaseFails pins the case
+// where the preparation row already ended but releasing the slot failed: the
+// row keeps its terminal state and the retirement worker still selects it
+// through the room's slot, so recovery must not mark it `recovering`.
+func TestStartStreamLeavesEndedRowForRecoveryWhenSlotReleaseFails(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	streams := &stubStreamRepo{}
+	rooms := &stubRoomRepo{
+		rooms:        map[string]*domain.Room{"room-a": room},
+		claimStreams: streams,
+		clearErr:     errors.New("database is locked"),
+	}
+	ingress := &stubIngress{createErr: errors.New("livekit unavailable")}
+	svc := NewStreamService(rooms, activeParticipantRepo("room-a", "owner-1"), streams, ingress, "")
+
+	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); err == nil {
+		t.Fatal("StartStream must fail when ingress creation fails")
+	}
+	if room.ActiveStreamSessionID == nil {
+		t.Fatal("a failed slot release must keep the slot for the retirement worker")
+	}
+	if len(streams.created) != 1 {
+		t.Fatalf("want only the claim row, got %v", streams.created)
+	}
+	if row := streams.created[0]; row.State != "stopped" || row.EndedAt == nil {
+		t.Fatalf("ended preparation must keep its terminal state, got state=%q ended_at=%v", row.State, row.EndedAt)
+	}
+}
+
+// TestStartStreamClassifiesLostClaim pins the error mapping for a lost claim:
+// only a genuinely occupied slot (or an unreadable room) yields
+// ErrStreamSlotOccupied; a closed or expired room, a departed, kicked or
+// foreign participant, or a stale version surfaces the matching domain error.
+//
+// Room state and membership are checked before the broadcast version because
+// the broadcast_close and broadcast_exit triggers bump broadcast_version in
+// the same commit as a room close, an owner leave and a kick. The cases below
+// bump the version the way those triggers do, so they would fail if the
+// version check came first.
+func TestStartStreamClassifiesLostClaim(t *testing.T) {
+	cases := []struct {
+		name    string
+		setup   func(room *domain.Room, participants *stubParticipantRepo)
+		atClaim func(room *domain.Room, participants *stubParticipantRepo)
+		want    error
+	}{
+		{
+			name:    "stale broadcast version",
+			setup:   func(room *domain.Room, _ *stubParticipantRepo) { room.BroadcastVersion = 2 },
+			atClaim: func(room *domain.Room, _ *stubParticipantRepo) { room.BroadcastVersion = 3 },
+			want:    domain.ErrBroadcastVersion,
+		},
+		{
+			name: "broadcast control revoked",
+			atClaim: func(room *domain.Room, _ *stubParticipantRepo) {
+				room.BroadcastState = "revoking"
+				room.BroadcastVersion++
+			},
+			want: domain.ErrBroadcastVersion,
+		},
+		{
+			name: "room closed",
+			atClaim: func(room *domain.Room, _ *stubParticipantRepo) {
+				room.Status = "closed"
+				// The broadcast_close trigger bumps the version in the same
+				// commit as the status change.
+				room.BroadcastVersion++
+			},
+			want: domain.ErrRoomClosed,
+		},
+		{
+			name: "room expired",
+			atClaim: func(room *domain.Room, _ *stubParticipantRepo) {
+				room.ExpiresAt = time.Now().UTC().Add(-time.Hour)
+			},
+			want: domain.ErrRoomExpired,
+		},
+		{
+			name: "broadcaster departed",
+			atClaim: func(room *domain.Room, participants *stubParticipantRepo) {
+				left := time.Now().UTC()
+				participants.byID["owner-1"].LeftAt = &left
+				// The broadcast_exit trigger bumps the version in the same
+				// commit as the leave.
+				room.BroadcastVersion++
+			},
+			want: domain.ErrNotOwner,
+		},
+		{
+			name: "broadcaster kicked",
+			atClaim: func(room *domain.Room, participants *stubParticipantRepo) {
+				participants.byID["owner-1"].Kicked = true
+				room.BroadcastVersion++
+			},
+			want: domain.ErrNotOwner,
+		},
+		{
+			name: "foreign participant",
+			atClaim: func(_ *domain.Room, participants *stubParticipantRepo) {
+				participants.byID["owner-1"].RoomID = "room-b"
+			},
+			want: domain.ErrNotOwner,
+		},
+		{
+			name: "genuinely occupied",
+			want: domain.ErrStreamSlotOccupied,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			room := newRoomWithOwner("room-a", "owner-1")
+			participants := activeParticipantRepo("room-a", "owner-1")
+			if tc.setup != nil {
+				tc.setup(room, participants)
+			}
+			rooms := &stubRoomRepo{
+				rooms:    map[string]*domain.Room{"room-a": room},
+				claimErr: domain.ErrStreamSlotOccupied,
+				onClaim: func() {
+					if tc.atClaim != nil {
+						tc.atClaim(room, participants)
+					}
+				},
+			}
+			svc := NewStreamService(rooms, participants, &stubStreamRepo{}, &stubIngress{}, "")
+
+			version := room.BroadcastVersion
+			_, err := svc.StartWithVersion(context.Background(), "room-a", "owner-1", &version)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("StartWithVersion error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestStartStreamStreamRowFailureQueuesRecoveryWhenStopRecordAlsoFails pins
+// the last resort of the stream-row failure path: when the pending-retirement
+// row cannot be recorded either, the interrupted preparation is handed to the
+// worker as `recovering` instead of vanishing while the slot stays claimed.
+func TestStartStreamStreamRowFailureQueuesRecoveryWhenStopRecordAlsoFails(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	streams := &stubStreamRepo{createErr: errors.New("database is locked"), createErrAfter: 1}
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}, claimStreams: streams}
+	ingress := &stubIngress{deleteErr: errors.New("livekit unavailable")}
+	svc := NewStreamService(rooms, activeParticipantRepo("room-a", "owner-1"), streams, ingress, "")
+
+	if _, err := svc.StartStream(context.Background(), "room-a", "owner-1"); err == nil {
+		t.Fatal("StartStream must fail when the stream row cannot be inserted")
+	}
+	if len(ingress.deleted) != 1 {
+		t.Fatalf("want one ingress deletion attempt, got %v", ingress.deleted)
+	}
+	if len(streams.created) != 1 {
+		t.Fatalf("want only the claim row, got %v", streams.created)
+	}
+	if row := streams.created[0]; row.State != "recovering" {
+		t.Fatalf("claim row must be queued as recovering, got %q", row.State)
+	}
+	if room.ActiveStreamSessionID == nil {
+		t.Fatal("the slot must stay claimed while the ingress may still exist")
+	}
 }
 
 func TestStartStreamStreamRowFailureDeletesIngressAndReleasesSlot(t *testing.T) {
@@ -547,6 +811,36 @@ func assertEventOrder(t *testing.T, got []string, want ...string) {
 		if got[i] != want[i] {
 			t.Fatalf("event sequence = %v, want %v", got, want)
 		}
+	}
+}
+
+// TestRetryStopEndsRecoveringRowWhoseSlotWasReleased covers the recovering
+// branch after releasePreparation released the slot while streams.End failed:
+// the row keeps ended_at NULL with no room pointing at it, so the worker must
+// close it — without retiring an Ingress a newer broadcast may own by then.
+func TestRetryStopEndsRecoveringRowWhoseSlotWasReleased(t *testing.T) {
+	room := newRoomWithOwner("room-a", "owner-1")
+	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{"room-a": room}}
+	streams := &stubStreamRepo{streams: map[string]*domain.StreamSession{
+		"s1": {
+			StreamSessionID:      "s1",
+			RoomID:               "room-a",
+			ParticipantSessionID: "owner-1",
+			State:                "recovering",
+			IngressID:            strPtr("ing-1"),
+		},
+	}}
+	ingress := &stubIngress{}
+	svc := NewStreamService(rooms, &stubParticipantRepo{}, streams, ingress, "")
+
+	if err := svc.retryStop(context.Background(), "s1"); err != nil {
+		t.Fatalf("retryStop returned error: %v", err)
+	}
+	if len(streams.ended) != 1 || streams.ended[0] != "s1" {
+		t.Fatalf("retryStop must end the orphaned recovering row, ended = %v", streams.ended)
+	}
+	if len(ingress.retired) != 0 {
+		t.Fatalf("retryStop must not retire the room ingress of a newer broadcast, retired = %v", ingress.retired)
 	}
 }
 

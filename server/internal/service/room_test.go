@@ -327,9 +327,9 @@ func moderationFixture() (*stubRoomRepo, *stubParticipantRepo, *stubLiveKit, *Ro
 	room.OwnerSessionID = "owner-1"
 	rooms := &stubRoomRepo{rooms: map[string]*domain.Room{room.RoomID: room}}
 	participants := &stubParticipantRepo{byID: map[string]*domain.ParticipantSession{
-		"owner-1":  {ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
-		"member-1": {ParticipantSessionID: "member-1", RoomID: room.RoomID, DisplayName: "Bob", Role: "member"},
-		"other-1":  {ParticipantSessionID: "other-1", RoomID: "room-b", DisplayName: "Eve", Role: "member"},
+		"owner-1":  {PublicID: "p_owner-1", ParticipantSessionID: "owner-1", RoomID: room.RoomID, DisplayName: "Alice", Role: "owner"},
+		"member-1": {PublicID: "p_member-1", ParticipantSessionID: "member-1", RoomID: room.RoomID, DisplayName: "Bob", Role: "member"},
+		"other-1":  {PublicID: "p_other-1", ParticipantSessionID: "other-1", RoomID: "room-b", DisplayName: "Eve", Role: "member"},
 	}}
 	lk := &stubLiveKit{}
 	svc := newRoomServiceForTest(rooms, participants, &stubStreamRepo{}, lk, &stubIngress{})
@@ -339,7 +339,7 @@ func moderationFixture() (*stubRoomRepo, *stubParticipantRepo, *stubLiveKit, *Ro
 func TestMuteRequiresOwner(t *testing.T) {
 	_, _, lk, svc := moderationFixture()
 
-	err := svc.MuteParticipant(context.Background(), "room-a", "member-1", "owner-1", true)
+	err := svc.MuteParticipant(context.Background(), "room-a", "member-1", "p_owner-1", true)
 	if !errors.Is(err, domain.ErrNotOwner) {
 		t.Fatalf("expected ErrNotOwner, got %v", err)
 	}
@@ -351,7 +351,7 @@ func TestMuteRequiresOwner(t *testing.T) {
 func TestMuteRejectsSelf(t *testing.T) {
 	_, _, lk, svc := moderationFixture()
 
-	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "owner-1", true); err == nil {
+	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "p_owner-1", true); err == nil {
 		t.Fatal("expected the owner self-mute to be rejected")
 	}
 	if len(lk.muteCalls) != 0 {
@@ -362,7 +362,7 @@ func TestMuteRejectsSelf(t *testing.T) {
 func TestMuteRejectsTargetInOtherRoom(t *testing.T) {
 	_, _, lk, svc := moderationFixture()
 
-	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "other-1", true); err == nil {
+	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "p_other-1", true); err == nil {
 		t.Fatal("expected a target in another room to be rejected")
 	}
 	if len(lk.muteCalls) != 0 {
@@ -375,7 +375,7 @@ func TestMuteRejectsInactiveTarget(t *testing.T) {
 	left := time.Now().UTC()
 	participants.byID["member-1"].LeftAt = &left
 
-	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "member-1", true); err == nil {
+	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "p_member-1", true); err == nil {
 		t.Fatal("expected an inactive target to be rejected")
 	}
 	if len(lk.muteCalls) != 0 {
@@ -387,7 +387,7 @@ func TestMuteIsIdempotent(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 	participants.byID["member-1"].MutedByOwner = true
 
-	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "member-1", true); err != nil {
+	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "p_member-1", true); err != nil {
 		t.Fatalf("unexpected error on idempotent mute: %v", err)
 	}
 	if len(lk.muteCalls) != 0 {
@@ -398,11 +398,14 @@ func TestMuteIsIdempotent(t *testing.T) {
 func TestMuteMirrorsMetadata(t *testing.T) {
 	_, _, lk, svc := moderationFixture()
 
-	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "member-1", true); err != nil {
+	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "p_member-1", true); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(lk.muteCalls) != 1 {
 		t.Fatalf("expected one LiveKit mute call, got %d", len(lk.muteCalls))
+	}
+	if lk.muteCalls[0] != "p_member-1" {
+		t.Fatalf("mute must target the public_id identity, got %v", lk.muteCalls)
 	}
 	if len(lk.metadata) != 1 || !strings.Contains(lk.metadata[0], `"muted_by_owner":true`) {
 		t.Fatalf("expected metadata {\"muted_by_owner\":true}, got %v", lk.metadata)
@@ -413,7 +416,7 @@ func TestMuteRollsBackOnLiveKitFailure(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 	lk.muteErr = errors.New("livekit down")
 
-	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "member-1", true); err == nil {
+	if err := svc.MuteParticipant(context.Background(), "room-a", "owner-1", "p_member-1", true); err == nil {
 		t.Fatal("expected an error when the LiveKit mute fails")
 	}
 	if got := participants.mutedSetOrder; len(got) != 2 || got[0] != true || got[1] != false {
@@ -960,7 +963,7 @@ func TestJoinRoomAfterClose(t *testing.T) {
 func TestKickRequiresOwner(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 
-	err := svc.KickParticipant(context.Background(), "room-a", "member-1", "owner-1")
+	err := svc.KickParticipant(context.Background(), "room-a", "member-1", "p_owner-1")
 	if !errors.Is(err, domain.ErrNotOwner) {
 		t.Fatalf("expected ErrNotOwner, got %v", err)
 	}
@@ -972,7 +975,7 @@ func TestKickRequiresOwner(t *testing.T) {
 func TestKickRejectsSelf(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 
-	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "owner-1")
+	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "p_owner-1")
 	if err == nil {
 		t.Fatal("expected the owner self-kick to be rejected")
 	}
@@ -987,7 +990,7 @@ func TestKickRejectsSelf(t *testing.T) {
 func TestKickRejectsTargetInOtherRoom(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 
-	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "other-1")
+	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "p_other-1")
 	if err == nil {
 		t.Fatal("expected a target in another room to be rejected")
 	}
@@ -1002,11 +1005,11 @@ func TestKickRejectsTargetInOtherRoom(t *testing.T) {
 func TestKickRemovesParticipantAndMarksKicked(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 
-	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1"); err != nil {
+	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "p_member-1"); err != nil {
 		t.Fatalf("KickParticipant returned error: %v", err)
 	}
-	if len(lk.removeCalls) != 1 || lk.removeCalls[0] != "member-1" {
-		t.Fatalf("expected one RemoveParticipant for member-1, got %v", lk.removeCalls)
+	if len(lk.removeCalls) != 1 || lk.removeCalls[0] != "p_member-1" {
+		t.Fatalf("expected one RemoveParticipant for the public id p_member-1, got %v", lk.removeCalls)
 	}
 	if len(participants.kickCalls) != 1 || participants.kickCalls[0] != "member-1" {
 		t.Fatalf("expected one repo Kick for member-1, got %v", participants.kickCalls)
@@ -1025,7 +1028,7 @@ func TestKickIsIdempotentWhenTargetAlreadyLeft(t *testing.T) {
 	left := time.Now().UTC()
 	participants.byID["member-1"].LeftAt = &left
 
-	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1"); err != nil {
+	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "p_member-1"); err != nil {
 		t.Fatalf("a repeated kick must be an idempotent success, got %v", err)
 	}
 	if len(lk.removeCalls) != 0 || len(participants.kickCalls) != 0 {
@@ -1036,10 +1039,10 @@ func TestKickIsIdempotentWhenTargetAlreadyLeft(t *testing.T) {
 func TestKickIsIdempotentOnRepeat(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 
-	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1"); err != nil {
+	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "p_member-1"); err != nil {
 		t.Fatalf("first kick: %v", err)
 	}
-	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1"); err != nil {
+	if err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "p_member-1"); err != nil {
 		t.Fatalf("second kick: %v", err)
 	}
 	if len(lk.removeCalls) != 1 || len(participants.kickCalls) != 1 {
@@ -1051,7 +1054,7 @@ func TestKickFailsWhenLiveKitRemoveFails(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 	lk.removeErr = errors.New("livekit down")
 
-	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "member-1")
+	err := svc.KickParticipant(context.Background(), "room-a", "owner-1", "p_member-1")
 	if err == nil {
 		t.Fatal("expected an error when the LiveKit removal fails")
 	}
@@ -1078,7 +1081,7 @@ func TestKickMissingTargetIsNotFound(t *testing.T) {
 func TestKickUnknownRoomIsNotFound(t *testing.T) {
 	_, _, lk, svc := moderationFixture()
 
-	err := svc.KickParticipant(context.Background(), "room-missing", "owner-1", "member-1")
+	err := svc.KickParticipant(context.Background(), "room-missing", "owner-1", "p_member-1")
 	if !errors.Is(err, domain.ErrRoomNotFound) {
 		t.Fatalf("expected ErrRoomNotFound for an unknown room, got %v", err)
 	}
@@ -1147,7 +1150,9 @@ func TestJoinRoomAfterKickCreatesNewSession(t *testing.T) {
 func TestMuteRetryRepairsMetadata(t *testing.T) {
 	_, participants, lk, svc := moderationFixture()
 	lk.metadataErr = errors.New("unavailable")
-	mute := func() error { return svc.MuteParticipant(context.Background(), "room-a", "owner-1", "member-1", true) }
+	mute := func() error {
+		return svc.MuteParticipant(context.Background(), "room-a", "owner-1", "p_member-1", true)
+	}
 	if mute() == nil {
 		t.Fatal("missing failure")
 	}

@@ -162,7 +162,10 @@ func (s *StreamService) retryStop(ctx context.Context, id string) error {
 		return err
 	}
 	if room.ActiveStreamSessionID == nil || *room.ActiveStreamSessionID != id {
-		return nil
+		// The slot was already released while the row stayed `recovering`
+		// (End failed after a successful clear). A newer broadcast may own the
+		// room now, so retire no Ingress; only close the orphaned row.
+		return s.streams.End(ctx, stream.StreamSessionID)
 	}
 	if err = s.ingress.RetireRoomIngress(ctx, room.RoomID); err != nil {
 		return err
@@ -176,14 +179,14 @@ func (s *StreamService) RetryStops(ctx context.Context, source pendingStops) {
 	for {
 		ids, err := source.PendingStops(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
-			slog.Warn("cannot list pending broadcast stops")
+			slog.Warn("cannot list pending broadcast stops", "error", err)
 		}
 		for _, id := range ids {
 			if ctx.Err() != nil {
 				return
 			}
-			if s.retryStop(ctx, id) != nil {
-				slog.Warn("broadcast stop still pending")
+			if retryErr := s.retryStop(ctx, id); retryErr != nil {
+				slog.Warn("broadcast stop still pending", "stream_id", id, "error", retryErr)
 			}
 		}
 		select {

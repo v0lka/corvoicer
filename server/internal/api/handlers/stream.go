@@ -74,7 +74,7 @@ func (h *StreamHandler) StartStream(w http.ResponseWriter, r *http.Request) {
 			api.WriteError(w, http.StatusNotFound, "ROOM_NOT_FOUND", "room not found")
 			return
 		}
-		slog.Error("failed to start stream", "room_id", roomID)
+		slog.Error("failed to start stream", "room_id", roomID, "error", err)
 		api.WriteError(w, http.StatusInternalServerError, "START_STREAM_FAILED", "failed to start stream")
 		return
 	}

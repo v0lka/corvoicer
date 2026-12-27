@@ -2,12 +2,12 @@ package service
 
 import (
 	"context"
-	"github.com/vkochetkov/corvoicer/server/internal/repository"
 	"sync"
 	"time"
 
 	"github.com/vkochetkov/corvoicer/server/internal/domain"
 	lk "github.com/vkochetkov/corvoicer/server/internal/livekit"
+	"github.com/vkochetkov/corvoicer/server/internal/repository"
 )
 
 // stubRoomRepo is an in-memory RoomRepository used by the service-layer tests.
@@ -20,6 +20,13 @@ type stubRoomRepo struct {
 	created       []*domain.Room
 	events        *[]string
 	closedRoomIDs []string
+	claimErr      error
+	clearErr      error
+	onClaim       func()
+	// claimStreams mirrors the SQLite repository, where the conditional slot
+	// claim and the `provisioning` row commit in one transaction. When set,
+	// ClaimActiveStream records that row before returning a successful claim.
+	claimStreams *stubStreamRepo
 }
 
 func (s *stubRoomRepo) Create(ctx context.Context, room *domain.Room) error {
@@ -52,11 +59,31 @@ func (s *stubRoomRepo) ClaimActiveStream(ctx context.Context, roomID, streamSess
 	if !ok {
 		return domain.ErrRoomNotFound
 	}
+	if s.onClaim != nil {
+		s.onClaim()
+	}
+	if s.claimErr != nil {
+		return s.claimErr
+	}
 	if r.ActiveStreamSessionID != nil {
 		return domain.ErrStreamSlotOccupied
 	}
 	id := streamSessionID
 	r.ActiveStreamSessionID = &id
+	if s.claimStreams != nil {
+		// Mirror the SQLite repository: the claim and its `provisioning` row
+		// commit together, so a failed insert rolls the slot claim back.
+		if err := s.claimStreams.Create(ctx, &domain.StreamSession{
+			StreamSessionID:      streamSessionID,
+			RoomID:               roomID,
+			ParticipantSessionID: actor,
+			State:                "provisioning",
+			StartedAt:            time.Now().UTC(),
+		}); err != nil {
+			r.ActiveStreamSessionID = nil
+			return err
+		}
+	}
 	return nil
 }
 
@@ -68,6 +95,9 @@ func (s *stubRoomRepo) ClearActiveStream(ctx context.Context, roomID, streamSess
 	defer s.mu.Unlock()
 	if s.events != nil {
 		*s.events = append(*s.events, "clear_active_stream")
+	}
+	if s.clearErr != nil {
+		return s.clearErr
 	}
 	r, ok := s.rooms[roomID]
 	if !ok {
@@ -238,18 +268,29 @@ func (s *stubParticipantRepo) ListActiveByRoom(ctx context.Context, roomID strin
 
 func (s *stubParticipantRepo) CountActive(ctx context.Context) (int, error) { return 0, nil }
 
-// stubStreamRepo is an in-memory StreamRepository.
+// stubStreamRepo is an in-memory StreamRepository. A mutex guards its maps and
+// slices: ClaimActiveStream of stubRoomRepo writes the claim row while holding
+// that stub's lock, and tests read the recorded calls afterwards.
 type stubStreamRepo struct {
+	mu        sync.Mutex
 	streams   map[string]*domain.StreamSession
 	ended     []string
 	created   []*domain.StreamSession
 	createErr error
-	endErr    error
-	events    *[]string
+	// createErrAfter lets that many Create calls succeed before createErr
+	// applies, modelling a repository that accepted the claim row and fails
+	// later writes. Zero means createErr applies to every call.
+	createErrAfter int
+	createCalls    int
+	endErr         error
+	events         *[]string
 }
 
 func (s *stubStreamRepo) Create(ctx context.Context, st *domain.StreamSession) error {
-	if s.createErr != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.createCalls++
+	if s.createErr != nil && (s.createErrAfter == 0 || s.createCalls > s.createErrAfter) {
 		return s.createErr
 	}
 	if s.streams == nil {
@@ -261,6 +302,8 @@ func (s *stubStreamRepo) Create(ctx context.Context, st *domain.StreamSession) e
 }
 
 func (s *stubStreamRepo) GetByID(ctx context.Context, id string) (*domain.StreamSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	st, ok := s.streams[id]
 	if !ok {
 		return nil, domain.ErrStreamNotActive
@@ -269,6 +312,8 @@ func (s *stubStreamRepo) GetByID(ctx context.Context, id string) (*domain.Stream
 }
 
 func (s *stubStreamRepo) GetByIngressID(ctx context.Context, ingressID string) (*domain.StreamSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, st := range s.streams {
 		if st.IngressID != nil && *st.IngressID == ingressID {
 			return st, nil
@@ -278,6 +323,8 @@ func (s *stubStreamRepo) GetByIngressID(ctx context.Context, ingressID string) (
 }
 
 func (s *stubStreamRepo) GetActiveByRoom(ctx context.Context, roomID string) (*domain.StreamSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, st := range s.streams {
 		if st.RoomID == roomID && st.EndedAt == nil {
 			return st, nil
@@ -287,6 +334,8 @@ func (s *stubStreamRepo) GetActiveByRoom(ctx context.Context, roomID string) (*d
 }
 
 func (s *stubStreamRepo) SetState(ctx context.Context, id string, state string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if st, ok := s.streams[id]; ok {
 		st.State = state
 	}
@@ -297,6 +346,8 @@ func (s *stubStreamRepo) End(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.ended = append(s.ended, id)
 	if s.events != nil {
 		*s.events = append(*s.events, "end_stream")
@@ -349,6 +400,8 @@ func (s *stubLiveKit) RemoveParticipant(ctx context.Context, roomName, identity 
 type stubIngress struct {
 	created   []string
 	createErr error
+	retired   []string
+	retireErr error
 	result    *lk.IngressResult
 	deleted   []string
 	deleteErr error
@@ -405,11 +458,28 @@ func (s *stubStreamEnder) EndActiveStream(ctx context.Context, stream *domain.St
 }
 
 func (r *stubParticipantRepo) GetByPublicID(ctx context.Context, id string) (*domain.ParticipantSession, error) {
-	return r.GetByID(ctx, id)
+	if r.getErr != nil {
+		return nil, r.getErr
+	}
+	for _, p := range r.byID {
+		if p.PublicID == id {
+			return p, nil
+		}
+	}
+	return nil, domain.ErrParticipantNotFound
 }
 
 func (*stubRoomRepo) UpdateBroadcast(context.Context, string, repository.BroadcastUpdate) error {
 	panic("unexpected broadcast update")
 }
 
-func (*stubIngress) RetireRoomIngress(ctx context.Context, room string) error { return ctx.Err() }
+func (s *stubIngress) RetireRoomIngress(ctx context.Context, room string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.retired = append(s.retired, room)
+	if s.events != nil {
+		*s.events = append(*s.events, "retire_room_ingress")
+	}
+	return s.retireErr
+}

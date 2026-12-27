@@ -66,7 +66,7 @@ function App() {
     session
   const delegation = useDelegation()
   const version = delegation.view?.can_broadcast ? delegation.view.version : null
-  const { startStream, stopStream, checkStream } = useStreamActions(version)
+  const { startStream, stopStream, checkStream } = useStreamActions(version, delegation.view !== undefined)
 
   const { room, streamTrack, streamAudioTrack } = useLiveKitRoom(
     lkParams,

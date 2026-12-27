@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 
 	"github.com/vkochetkov/corvoicer/server/internal/api"
@@ -83,13 +84,15 @@ func (h *MessageHandler) Chat(w http.ResponseWriter, r *http.Request) {
 		api.WriteDecodeError(w, err)
 		return
 	}
-	page, err := h.messageService.Chat(r.Context(), r.PathValue("room_id"), cmd)
+	roomID := r.PathValue("room_id")
+	page, err := h.messageService.Chat(r.Context(), roomID, cmd)
 	switch {
 	case errors.Is(err, domain.ErrChatAccess):
 		api.WriteError(w, 403, "CHAT_ACCESS", "chat access denied")
 	case errors.Is(err, domain.ErrChatAction):
 		api.WriteError(w, 400, "CHAT_ACTION", "invalid chat command")
 	case err != nil:
+		slog.Error("chat command failed", "room_id", roomID, "error", err)
 		api.WriteError(w, 500, "CHAT_FAILED", "chat unavailable")
 	default:
 		api.WriteJSON(w, 200, page)

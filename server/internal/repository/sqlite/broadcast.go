@@ -38,12 +38,18 @@ func (r *RoomRepo) UpdateBroadcast(ctx context.Context, id string, update reposi
 }
 
 // A failed deletion must not reopen the slot. Include expired rooms until
-// their keys are gone and retry any interrupted local slot release.
+// their keys are gone and retry any interrupted local slot release. A
+// `recovering` row whose slot was already released is included as well: it
+// still has `ended_at IS NULL`, and nothing else would ever end it.
 func (r *StreamRepo) PendingStops(ctx context.Context) ([]string, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT s.stream_session_id FROM stream_sessions s JOIN rooms r
  ON r.active_stream_session_id=s.stream_session_id AND r.room_id=s.room_id
  WHERE r.status='closed' OR r.broadcast_state='revoking' OR s.state IN ('stopping','stopped','recovering')
- OR r.expires_at<=strftime('%Y-%m-%dT%H:%M:%SZ','now')`)
+ OR r.expires_at<=strftime('%Y-%m-%dT%H:%M:%SZ','now')
+UNION
+ SELECT s.stream_session_id FROM stream_sessions s
+ WHERE s.state='recovering' AND s.ended_at IS NULL
+ AND NOT EXISTS (SELECT 1 FROM rooms r WHERE r.active_stream_session_id=s.stream_session_id)`)
 	if err != nil {
 		return nil, fmt.Errorf("read pending stops: %w", err)
 	}

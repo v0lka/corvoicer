@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -45,6 +46,7 @@ func Cinema(cinema *service.CinemaService) http.HandlerFunc {
 		case errors.Is(err, domain.ErrCinemaPending):
 			api.WriteError(w, http.StatusConflict, "CINEMA_PENDING", "confirmation required")
 		default:
+			slog.Error("cinema command failed", "room_id", roomID, "error", err)
 			api.WriteError(w, http.StatusInternalServerError, "CINEMA_FAILED", "cinema unavailable")
 		}
 	}

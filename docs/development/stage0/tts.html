@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Corvoicer · Проверка локальной речи</title>
+<h1>0.1 · Локальная речь</h1>
+<p>После открытия проверяется запуск до нажатия кнопки. Дождитесь окончания каждой пробы. Для фоновой проверки переключитесь на игру в течение пяти секунд.</p>
+<button id="front">Произнести сейчас</button>
+<button id="back">Произнести через 5 секунд</button>
+<button id="missing">Нет подходящего голоса</button>
+<pre id="report" aria-live="polite"></pre>
+<script>
+const synth = window.speechSynthesis
+const report = document.getElementById('report')
+const record = data => { report.textContent += JSON.stringify(data) + '\n' }
+const russian = () => (synth?.getVoices() || []).filter(v => v.localService && /^ru(-|_|$)/i.test(v.lang))
+let busy = false
+function probe(label) {
+  if (busy) return
+  const voices = russian()
+  const meta = { label, count: voices.length, visibility: document.visibilityState,
+    focus: document.hasFocus(), activated: navigator.userActivation?.hasBeenActive }
+  const voice = label === 'missing' ? undefined : voices[0]
+  if (!voice) return record({ ...meta, result: synth ? 'text-only' : 'unsupported' })
+  busy = true
+  const msg = new SpeechSynthesisUtterance('Проверка звука')
+  msg.voice = voice
+  msg.lang = voice.lang
+  msg.volume = 0.15
+  const t = performance.now()
+  let started = false, done = false
+  msg.onstart = () => { started = true }
+  const finish = result => {
+    if (done) return
+    done = true
+    clearTimeout(timeout)
+    record({ ...meta, voice: voice.name, started, result, ms: Math.round(performance.now() - t) })
+    busy = false
+  }
+  const timeout = setTimeout(() => { finish('timeout'); synth.cancel() }, 10000)
+  msg.onend = () => finish('end')
+  msg.onerror = e => finish(e.error)
+  try { synth.speak(msg) } catch { finish('exception') }
+}
+document.getElementById('front').onclick = () => probe('front')
+document.getElementById('back').onclick = () => setTimeout(() => probe('back'), 5000)
+document.getElementById('missing').onclick = () => probe('missing')
+russian()
+setTimeout(() => probe('initial'), 2000)
+</script>
+</html>

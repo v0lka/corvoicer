@@ -274,16 +274,37 @@ func TestSchemaIndexes(t *testing.T) {
 
 	want := []string{
 		"idx_rooms_expires", "idx_rooms_status", "idx_participants_room",
-		"idx_streams_room", "idx_chat_sequence", "idx_messages_room_time", "idx_messages_retention",
+		"idx_streams_room", "idx_chat_sequence", "idx_chat_changes", "idx_public_id",
+		"idx_messages_room_time", "idx_messages_retention",
 	}
-	for _, name := range want {
-		var count int
-		err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?", name).Scan(&count)
-		if err != nil {
-			t.Fatalf("query index %s: %v", name, err)
+
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'`)
+	if err != nil {
+		t.Fatalf("query indexes: %v", err)
+	}
+	defer rows.Close()
+	got := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan index name: %v", err)
 		}
-		if count != 1 {
+		got[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate indexes: %v", err)
+	}
+
+	wantSet := map[string]bool{}
+	for _, name := range want {
+		wantSet[name] = true
+		if !got[name] {
 			t.Errorf("expected index %s to exist", name)
+		}
+	}
+	for name := range got {
+		if !wantSet[name] {
+			t.Errorf("unexpected index %s in schema", name)
 		}
 	}
 }

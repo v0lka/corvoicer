@@ -173,10 +173,10 @@ func main() {
 	// for every /api/v1/ request except the LiveKit webhook (a trusted
 	// channel from the LiveKit Server whose body is capped before
 	// verification — see livekitWebhook); a stricter bucket additionally
-	// for POST .../messages; a generous bucket for /health/ready (every
-	// method: the "GET /health/ready" route also serves HEAD), the only
-	// limited path outside /api/v1_. /health, /metrics and the SPA
-	// are never limited.
+	// for POST .../messages, a chat bucket for POST .../chat and a generous
+	// bucket for /health/ready (every method: the "GET /health/ready" route
+	// also serves HEAD), the only limited path outside /api/v1_. /health,
+	// /metrics and the SPA are never limited.
 	rateLimiter := middleware.NewRateLimiter(middleware.RateLimits{
 		General: middleware.BucketLimits{
 			RefillPerSecond: cfg.RateLimitGeneralPerSecond,
@@ -185,6 +185,10 @@ func main() {
 		Messages: middleware.BucketLimits{
 			RefillPerSecond: cfg.RateLimitMessagesPerSecond,
 			Burst:           float64(cfg.RateLimitMessagesBurst),
+		},
+		Chat: middleware.BucketLimits{
+			RefillPerSecond: cfg.RateLimitChatPerSecond,
+			Burst:           float64(cfg.RateLimitChatBurst),
 		},
 		Readiness: middleware.BucketLimits{
 			RefillPerSecond: cfg.RateLimitReadinessPerSecond,

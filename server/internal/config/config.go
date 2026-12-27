@@ -34,6 +34,12 @@ type Config struct {
 	RateLimitGeneralBurst      int
 	RateLimitMessagesPerSecond float64
 	RateLimitMessagesBurst     int
+	// RateLimitChat* bounds POST /api/v1/rooms/{room_id}/chat, which
+	// carries the chat history sync poll as well as mutations; it is more
+	// generous than the messages bucket but still limits a single client's
+	// room-scoped writes.
+	RateLimitChatPerSecond float64
+	RateLimitChatBurst     int
 	// RateLimitReadiness* is the generous bucket for every request to
 	// /health/ready (the "GET" route also serves HEAD, and the bucket
 	// does not gate on the method) — the only limited path outside
@@ -77,6 +83,8 @@ func Load() (*Config, error) {
 		RateLimitGeneralBurst:       20,
 		RateLimitMessagesPerSecond:  1,
 		RateLimitMessagesBurst:      5,
+		RateLimitChatPerSecond:      2,
+		RateLimitChatBurst:          10,
 		RateLimitReadinessPerSecond: 5,
 		RateLimitReadinessBurst:     10,
 		LogLevelStr:                 getEnv("LOG_LEVEL", "info"),
