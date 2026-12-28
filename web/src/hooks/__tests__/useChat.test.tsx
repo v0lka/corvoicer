@@ -401,6 +401,20 @@ describe('useChatActions persistence', () => {
 })
 
 describe('live delivery and independent persistence', () => {
+  it('marks only the requested live send for speech and skips local playback', async () => {
+    const { room, sendChatMessage } = makeRoom()
+    const { result } = renderHook(() => useChatActions(useChat(room).sendMessage))
+    await act(async () => {
+      await result.current.sendChat('Привет', true)
+      await result.current.sendChat('Текст', false)
+    })
+    expect(sendChatMessage.mock.calls).toMatchObject([
+      ['Привет', { topic: 'corvoicer.chat.v2', attributes: { tts: '1' } }],
+      ['Текст', { topic: 'corvoicer.chat.v2', attributes: { tts: '0' } }],
+    ])
+    expect(requestSpeech).not.toHaveBeenCalled()
+  })
+
   it.each([true, false])(
     'merges replayed pages, late live data and duplicates, history first = %s',
     async (first) => {

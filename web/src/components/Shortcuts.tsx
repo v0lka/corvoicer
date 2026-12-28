@@ -124,8 +124,8 @@ export function Shortcuts({ controls: c }: { controls: Controls }) {
           )}
           <p className="hint">
             {t(
-              'Esc closes the dialog. Enter sends text, Ctrl/⌘ + Enter requests speech. Speak my messages swaps them. Shift + Enter starts a new line.',
-              'Esc закрывает диалог. Enter отправляет текст, Ctrl/⌘ + Enter запрашивает озвучку. «Озвучивать мои реплики» меняет действия местами. Shift + Enter переносит строку.'
+              'Esc closes the dialog. Enter sends text, Ctrl/⌘ + Enter requests speech. Shift + Enter starts a new line.',
+              'Esc закрывает диалог. Enter отправляет текст, Ctrl/⌘ + Enter запрашивает озвучку. Shift + Enter переносит строку.'
             )}
           </p>
         </Dialog>

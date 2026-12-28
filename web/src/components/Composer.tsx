@@ -6,8 +6,7 @@ import { visibleText } from '../utils/chatText'
 import { EmojiPalette } from './EmojiPalette'
 import { usePreferences, useText } from '../stores/preferences'
 import { useListening } from '../stores/listening'
-import { useSpeech } from '../services/speech'
-import { chatLimit, speechLimit, lengthOf, speakable } from '../utils/chatText'
+import { chatLimit, lengthOf, speakable } from '../utils/chatText'
 import { Dialog } from './Common'
 
 import { usePeople } from './Team'
@@ -25,7 +24,6 @@ interface Props {
 export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }: Props) {
   const t = useText()
   const { font } = usePreferences()
-  const speechLanguage = useSpeech((s) => s.language)
   const muted = useListening((s) => s.ownerMuted)
   const [input, setInput] = useState('')
   const people = usePeople()
@@ -33,7 +31,6 @@ export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }:
   const [mention, setMention] = useState('')
   const [selecting, setSelecting] = useState(false)
   const others = Array.from(people.values()).filter((p) => !p.isLocal)
-  const [always, setAlways] = useState(false)
   const [panel, setPanel] = useState<'emoji' | 'phrases' | 'help' | null>(null)
   const [custom, setCustom] = useState<Record<number, string>>({})
   const phrases = [t('Yes', 'Да'), t('No', 'Нет'), t('Need help', 'Нужна помощь'), t('Away', 'Отхожу')]
@@ -42,7 +39,6 @@ export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }:
   const count = lengthOf(input)
   const canSend = !disabled && !!input.trim() && count <= chatLimit
   const canSpeak = !muted && speakable(input)
-  const primary = always && !muted
   useLayoutEffect(() => {
     const el = field.current!
     const resize = () => {
@@ -98,13 +94,14 @@ export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }:
       el.setSelectionRange(pos, pos)
     })
   }
-  const hint = primary
-    ? t('Enter speaks · Ctrl/⌘ + Enter sends text', 'Enter с озвучкой · Ctrl/⌘ + Enter текст')
-    : t('Enter sends text · Ctrl/⌘ + Enter speaks', 'Enter текст · Ctrl/⌘ + Enter с озвучкой')
   const help = t('Chat shortcuts and formatting', 'Клавиши и форматирование')
   const sendHint = muted
     ? t('Owner muted speech · Enter sends text', 'Владелец отключил озвучку · Enter текст')
-    : hint
+    : t('Enter sends text · Ctrl/⌘ + Enter speaks', 'Enter текст · Ctrl/⌘ + Enter с озвучкой')
+  const speechHint = t(
+    'Other participants hear this message if they allow speech.',
+    'Реплику услышат другие участники, у которых включена озвучка.'
+  )
   const formatHint = t(
     'Shift + Enter for a new line · ||spoiler||',
     'Shift + Enter новая строка · ||спойлер||'
@@ -248,41 +245,28 @@ export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }:
           )
             return
           e.preventDefault()
-          if (!e.repeat) send((e.ctrlKey || e.metaKey) !== primary)
+          if (!e.repeat) send(e.ctrlKey || e.metaKey)
         }}
         style={{ fontSize: font, maxHeight: 'calc(5lh + 0.75rem)' }}
         className="block w-full resize-none overflow-y-auto rounded-lg bg-mocha-surface0 px-2 py-1.5 leading-normal text-mocha-text placeholder-mocha-subtext0"
       />
       <div className="tool-group send-options" role="group" aria-label={t('Send options', 'Отправка')}>
-        <button
-          className={!primary && canSend ? 'primary' : 'btn'}
-          disabled={!canSend}
-          onClick={() => send(false)}
-        >
+        <button className={canSend ? 'primary' : 'btn'} disabled={!canSend} onClick={() => send(false)}>
           {t('Send', 'Отправить')}
-          {!primary && <span aria-hidden="true"> ↵</span>}
+          <span aria-hidden="true"> ↵</span>
         </button>
         <button
-          className={primary && canSend && canSpeak ? 'primary' : 'btn'}
+          className="btn"
           aria-label={t('Send with speech', 'Отправить с озвучкой')}
+          title={speechHint}
           disabled={!canSend || !canSpeak}
           onClick={() => send(true)}
         >
           {t('With speech', 'С озвучкой')}
-          {primary && <span aria-hidden="true"> ↵</span>}
         </button>
       </div>
-      <label className="flex gap-2 items-center">
-        <input
-          type="checkbox"
-          checked={primary}
-          disabled={muted}
-          onChange={(e) => setAlways(e.target.checked)}
-        />
-        {t('Speak my messages', 'Озвучивать мои реплики')} · {speechLanguage.toUpperCase()} · {speechLimit}
-      </label>
       <div id="chat-hint" className="text-mocha-subtext0">
-        <p className={muted || primary ? '' : 'sr-only'}>{sendHint}</p>
+        <p className={muted ? '' : 'sr-only'}>{sendHint}</p>
         <p className="sr-only">{formatHint}</p>
         <p role="status" className="text-mocha-yellow">
           {count > chatLimit
@@ -298,6 +282,7 @@ export function Composer({ onSend, disabled, phraseTarget, onTyping, onSearch }:
       {panel === 'help' && (
         <Dialog title={help} close={() => setPanel(null)}>
           <p>{sendHint}</p>
+          <p>{speechHint}</p>
           <p>{t('Shift + Enter starts a new line.', 'Shift + Enter добавляет новую строку.')}</p>
           <p>
             {t(

@@ -8,7 +8,7 @@ import { speakable, spokenText, visibleText } from '../../utils/chatText'
 
 beforeEach(() => useListening.setState({ ownerMuted: false }))
 
-it('preserves composition, supports multiline and swaps both shortcuts explicitly', () => {
+it('preserves composition and multiline input, and requests speech only with Ctrl or Command + Enter', () => {
   const onSend = vi.fn()
   const { rerender } = render(<Composer disabled={false} onSend={onSend} />)
   const box = screen.getByRole('textbox')
@@ -26,12 +26,34 @@ it('preserves composition, supports multiline and swaps both shortcuts explicitl
   fireEvent.keyDown(box, { key: 'Enter' })
   input()
   fireEvent.keyDown(box, { key: 'Enter', ctrlKey: true })
-  fireEvent.click(screen.getByRole('checkbox'))
   input()
   fireEvent.keyDown(box, { key: 'Enter' })
   input()
   fireEvent.keyDown(box, { key: 'Enter', metaKey: true })
-  expect(onSend.mock.calls.map((args) => args[1])).toEqual([false, true, true, false])
+  expect(onSend.mock.calls.map((args) => args[1])).toEqual([false, true, false, true])
+})
+it('requests speech with a single click and keeps the next plain send silent', () => {
+  const onSend = vi.fn()
+  render(<Composer disabled={false} onSend={onSend} />)
+  expect(screen.queryByRole('checkbox')).toBeNull()
+  const field = screen.getByRole('textbox')
+  fireEvent.change(field, { target: { value: 'Привет' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Send with speech' }))
+  fireEvent.change(field, { target: { value: 'Текст' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+  expect(onSend.mock.calls).toEqual([['Привет', true], ['Текст', false]])
+})
+it('keeps plain text available when the owner mutes speech', () => {
+  useListening.setState({ ownerMuted: true })
+  const onSend = vi.fn()
+  render(<Composer disabled={false} onSend={onSend} />)
+  const field = screen.getByRole('textbox')
+  fireEvent.change(field, { target: { value: 'hello' } })
+  expect((screen.getByRole('button', { name: 'Send with speech' }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.keyDown(field, { key: 'Enter', ctrlKey: true })
+  expect(onSend).not.toHaveBeenCalled()
+  fireEvent.keyDown(field, { key: 'Enter' })
+  expect(onSend).toHaveBeenCalledWith('hello', false)
 })
 it('counts code points without truncating, and offers text-only delivery when needed', () => {
   const onSend = vi.fn()
@@ -48,11 +70,10 @@ it('counts code points without truncating, and offers text-only delivery when ne
   expect(speakable('a'.repeat(160))).toBe(true)
   expect(speakable('a'.repeat(161))).toBe(false)
 })
-it('uses session-only quick phrases and clears edits, draft and speech mode on exit', () => {
+it('uses session-only quick phrases and clears edits and draft on exit', () => {
   const onSend = vi.fn()
   const mount = () => render(<Composer disabled={false} onSend={onSend} />)
   const panel = mount()
-  fireEvent.click(screen.getByRole('checkbox'))
   fireEvent.change(screen.getByRole('textbox'), { target: { value: 'draft' } })
   const open = () => fireEvent.click(screen.getByRole('button', { name: 'Phrases' }))
   open()
@@ -61,7 +82,6 @@ it('uses session-only quick phrases and clears edits, draft and speech mode on e
   expect(onSend).toHaveBeenCalledWith('new', true)
   panel.unmount()
   mount()
-  expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false)
   expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('')
   open()
   expect((screen.getByLabelText('Phrase 1') as HTMLInputElement).value).toBe('Yes')
